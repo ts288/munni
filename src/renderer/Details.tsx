@@ -5,6 +5,7 @@ import { groupPlan, phasePlan } from './plan-tree'
 import { assignedPlan, sessionsFor, type Check, type WorkNode, type Work } from '../shared/work'
 import type { TerminalSession } from '../shared/types'
 import { ContextPanel, Entry, EvidenceView, Stamp } from './Activity'
+import { GitPanel, useWorktree, WorktreeSummary } from './GitPanel'
 import { TestCriteria } from './TestCriteria'
 import { PlanPanel } from './PlanPanel'
 import { usePlanReview } from './PlanReview'
@@ -12,7 +13,7 @@ import { loadPreference, savePreference } from './workspace'
 import { usePlan } from './useWork'
 import { Icon, IconButton } from './icons'
 
-const details = ['Context', 'Plan', 'Tests'] as const
+const details = ['Context', 'Plan', 'Tests', 'Git'] as const
 type Detail = typeof details[number]
 const resultLabels = { passed: 'Passed', failed: 'Failed', skipped: 'Skipped', not_run: 'Not run', stale: 'Retest' }
 
@@ -161,13 +162,19 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
   workspaceId, visible = true, picker, treePlan, phase, group, planNavigation, centered }: Omit<Props, 'collapse'>) {
   const treeChild = tree && !integration && !!(group || phase || (node && node.id !== work?.rootId))
   const initial: Detail = integration ? 'Tests' : node?.worker || phase ? 'Plan' : 'Context'
+  const gitKey = 'gitOpen.' + workspaceId
   const [detail, setDetail] = useState<Detail>(() => {
     if (treeChild) return 'Plan'
-    return loadPreference<Detail>(preference, initial)
+    // Keep Git visible when jumping between agents in the same workspace.
+    const saved = loadPreference<Detail>(preference, initial)
+    if (integration || phase) return saved
+    if (loadPreference(gitKey, saved === 'Git')) return 'Git'
+    return saved === 'Git' ? initial : saved
   })
   function select(name: Detail) {
     setDetail(name)
-    savePreference(preference, name)
+    if (!integration && !phase && !group) savePreference(gitKey, name === 'Git')
+    if (name !== 'Git' || integration || phase) savePreference(preference, name)
   }
   const [own, setOwn] = useState(false)
   // Surface moves the mounted sidebar into Panel. Only reset on entry, so a
@@ -188,6 +195,7 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
   const session = activeSession?.processStatus === 'running' && activeSession.taskId === node?.id
     ? activeSession : live.find(s => s.agent) ?? live[0]
   const unlinked = !!session && !session.taskId && !node
+  const git = useWorktree(node, session, visible && connected && !phase && !group && detail === 'Git')
   const summary = phase?.summary || node?.worker?.role || node?.goal || node?.description
   const controls = <>
     {phase && detail !== 'Plan' && <p className="reason">{phase.title}</p>}
@@ -205,12 +213,18 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
   return <>
     {node && work && <StageSummary node={node} work={work} plan={plan} integration={integration} phase={phase} />}
     {(!picker || unlinked) && <nav aria-label={unlinked ? 'Terminal details' : 'Task detail views'} className="detail-nav">
-      {details.filter(name => !unlinked || name === 'Context').map(name =>
+      {details.filter(name => !unlinked || name === 'Context' || name === 'Git').map(name =>
         <button type="button" key={name} aria-pressed={detail === name} onClick={() => select(name)}>
           {unlinked && name === 'Context' ? 'Tasks' : name}
         </button>)}
     </nav>}
-    {picker ? <div className="task-recovery">{picker}</div> :
+    {connected && detail === 'Git' && (node || unlinked) ?
+      <GitPanel git={git} plannedOnly={!!phase || !!group} node={node} work={work} plan={plan || undefined} error={source?.error}
+        loading={!!node && source?.plan === undefined}>
+        {!phase && !group && <WorktreeSummary view={git.view} task={node?.effectiveWorkingDirectory} initialCwd={session?.initialCwd} />}
+        {controls}
+      </GitPanel> :
+      picker ? <div className="task-recovery">{picker}</div> :
       !connected && tree && node ? <div className="plan-content">
         <strong>{phase?.title ?? node.title}</strong>
         {summary && summary !== (phase?.title ?? node.title) && <p>{summary}</p>}

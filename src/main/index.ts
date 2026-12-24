@@ -1,11 +1,13 @@
 import { Screens } from './screens'
 import type { PageTarget, PaneLink, PaneSplit, TerminalInput } from '../shared/types'
 import { createLinkedTask, linkTask } from '../shared/task-link'
+import { Worktrees } from './git'
 import type { PlanReview, PlanTarget, TestRemoval } from '../shared/plan'
 import { removePlanTest } from './plan-tests'
 import { dataDirectory } from '../runtime/paths'
 import type { WorkerExecution } from '../shared/worker-execution'
 import { WorkerChoices } from '../runtime/worker-choices'
+import type { GitTarget } from '../shared/git'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, MenuItem, nativeTheme, net, Notification, protocol } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -207,6 +209,15 @@ function start(launchInfo?: unknown) {
       }
       return net.fetch(pathToFileURL(join(renderer, asset)).href)
     })
+    const worktrees = new Worktrees(client, join(app.getPath('userData'), 'git-worktrees.json'))
+    handle<[GitTarget, number]>('git:read', (target, limit) => worktrees.read(target, limit))
+    handle<[GitTarget, boolean]>('git:connect', (target, reset) => worktrees.connect(target, reset === true ? undefined : async () => {
+      if (!window) return
+      const selection = await dialog.showOpenDialog(window, {
+        title: 'Connect local Git worktree', buttonLabel: 'Connect', properties: ['openDirectory'],
+      })
+      if (!selection.canceled) return selection.filePaths[0]
+    }))
     handle('server:status', () => client.status)
     handle('settings:test-notification', kind => notifications.test(kind))
     handle('settings:theme', (theme: unknown) => {

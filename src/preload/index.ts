@@ -19,6 +19,10 @@ const api: MunniApi = {
     testNotification: kind => ipcRenderer.invoke('settings:test-notification', kind),
     onNotificationError: listener => subscribe('settings:notification-error', listener),
   },
+  git: {
+    read: (target, limit) => ipcRenderer.invoke('git:read', target, limit),
+    connect: (target, reset) => ipcRenderer.invoke('git:connect', target, reset),
+  },
   ready: () => ipcRenderer.invoke('workbench:ready'),
   work: {
     show: taskId => ipcRenderer.invoke('work:show', taskId),

@@ -461,7 +461,7 @@ test('the centered panel retains the current detail content without a redundant 
     const sidebar = render(DetailSidebar, { ...props, ...mode })
     const center = render(DetailSidebar, { ...props, ...mode, centered: true })
     assert.doesNotMatch(center, /Hide right sidebar/)
-    assert.match(center, /현재 단계.*다음 행동.*Context.*Plan.*Tests/s)
+    assert.match(center, /현재 단계.*다음 행동.*Context.*Plan.*Tests.*Git/s)
     assert.equal(center, sidebar.replace(/<div class="section-bar">.*?<\/div>/, ''))
   }
 })
@@ -560,6 +560,34 @@ test('sidebar selection is independent from the agent state and workspace priori
   assert.deepEqual(states(), ['done', 'running', 'done'])
   sessions[0].agentState = 'waiting'
   assert.deepEqual(states(), ['waiting', 'waiting', 'done'])
+})
+
+test('Git keeps the live graph without a plan and separates main and worker scopes', () => {
+  const { GitPanel, WorktreeSummary } = require('../src/renderer/GitPanel')
+  const { assignedPlan } = require('../src/shared/work')
+  const { work } = fixture()
+  const commits = ['Main commit', 'API change', 'Restore UI'].map((message, i) => ({
+    id: 'c' + i, order: i + 1, message, purpose: '', status: 'pending', plannedFiles: [],
+  }))
+  const plan = { taskId: 'goal', tests: [], prs: [{ id: 'pr-internal', repository: 'team/web', title: 'Title', commits }],
+    workers: [{ taskId: 'api', commitIds: ['c1'] }, { taskId: 'ui', commitIds: ['c2'] }] }
+  const view = { source: 'agent', directory: '/app', status: { root: '/app', head: 'abcd', branch: 'ui', changed: 1 },
+    commits: [{ hash: 'abcd', subject: 'Build', parents: ['base', 'other'], time: 123, author: 'Al', branches: ['ui'] }] }
+  const git = { view }
+  const summary = render(WorktreeSummary, { view, task: '/app', initialCwd: '/initial' })
+  assert.match(summary, /ui.*1 file changed/)
+  const html = render(GitPanel, { git, work, node: work.nodes[2], plan: assignedPlan(plan, 'ui') })
+  assert.match(html, /team\/web.*Title.*Restore UI.*Local commit history.*Build.*HEAD · ui/s)
+  assert.doesNotMatch(html, /Main commit|API change|pr-internal/)
+  assert.match(html, /class="commit-row".*<path .*<path .*<circle /s)
+  const main = render(GitPanel, { git, work, node: work.nodes[0], plan })
+  const plannedOnly = render(GitPanel, { git, work, node: work.nodes[0], plan, plannedOnly: true })
+  assert.match(plannedOnly, /Main commit/)
+  assert.doesNotMatch(plannedOnly, /Local commit history|HEAD · ui|Choose a local worktree/)
+  assert.match(main, /Main commit.*Delegated commits · 2.*API change.*Restore UI/)
+  assert.match(render(GitPanel, { git, work, node: work.nodes[0] }), /No planned pull requests.*HEAD · ui/)
+  assert.match(render(GitPanel, { git, work, node: work.nodes[0], error: 'Plan unavailable' }), /Plan unavailable.*HEAD · ui/)
+  assert.match(render(GitPanel, { git }), /No task linked.*HEAD · ui/)
 })
 
 test('Tests shows unit scenarios in worker order before integration and prioritizes purpose and pass criteria', () => {

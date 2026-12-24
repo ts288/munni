@@ -1,3 +1,4 @@
+import type { WorktreeApi } from './git'
 import type { Work, Evidence } from './work'
 import type { Plan, PlanReview, PlanTarget, TestRemoval } from './plan'
 import type { ServerEvent } from './protocol'
@@ -14,6 +15,7 @@ export interface MunniApi {
     testNotification(kind: 'waiting' | 'done'): Promise<string>
     onNotificationError(listener: (message: string) => void): () => void
   }
+  git: WorktreeApi
   ready(): Promise<string | undefined>
   work: {
     show(taskId: string): Promise<Work>
