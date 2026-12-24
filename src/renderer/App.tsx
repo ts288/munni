@@ -1,0 +1,555 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  Panel, PanelGroup, type ImperativePanelHandle,
+} from 'react-resizable-panels'
+import { containsPane, terminalPanes } from '../shared/layout'
+import type {
+  ConnectionState, LayoutSnapshot, PaneTree, SplitDirection,
+} from '../shared/types'
+import { Icon, IconButton } from './icons'
+import { useLayoutSync } from './useLayoutSync'
+import { DetailSidebar } from './Details'
+import { TreeView } from './TreeView'
+import { treeFeedback } from './plan-feedback'
+import { agentOrder, plannedAgents } from './plan-tree'
+import { Surface, WorkspaceViewSwitch, type WorkspaceView } from './WorkspaceViews'
+import { usePlan, useWork } from './useWork'
+import { ResizeHandle, SessionsSidebar, TerminalTabButton } from './Sidebars'
+import { TerminalTabStrip } from './TerminalTabStrip'
+import { Settings } from './Settings'
+import { TerminalView } from './TerminalView'
+import { PairPrompt, TaskPicker, WorkspaceDialog } from './TaskPicker'
+import { activePane, agentLabel, closePrompt, loadPreference, loadSelection, pageId, pagePane, rememberPageFocus, rememberSelection, savePreference, terminalTabName } from './workspace'
+
+const { terminal, server, layout } = window.munni
+const sidebarSize = Math.max(12, Math.min(28, 256 / window.innerWidth * 100))
+
+function focusedTerminal() {
+  return document.activeElement?.closest('.terminal-surface')?.closest<HTMLElement>('[data-pane-id]')?.dataset.paneId
+}
+
+function PaneLayout({ pane }: { pane: PaneTree }) {
+  if (pane.kind === 'terminal') return <div id={`pane-slot-${pane.id}`} className="h-full" />
+  return <PanelGroup direction={pane.direction} autoSaveId={`munni.split.${pane.id}`} className="split-group">
+    <Panel id={pane.first.id} order={1} minSize={12} defaultSize={50}><PaneLayout pane={pane.first} /></Panel>
+    <ResizeHandle axis={pane.direction} label="Resize terminal panes" />
+    <Panel id={pane.second.id} order={2} minSize={12} defaultSize={50}><PaneLayout pane={pane.second} /></Panel>
+  </PanelGroup>
+}
+
+const statusLabels = { connected: 'Connected', connecting: 'Connecting', disconnected: 'Disconnected' }
+
+export function App() {
+  const [{ status: connection, error: connectionError }, setConnection] = useState<ConnectionState>({ status: 'connecting' })
+  const [{ snapshot: { sessions, tabs, pairing, resumableTasks }, selection, loaded }, setView] = useState(() => ({
+    snapshot: { sessions: [], tabs: [] } as LayoutSnapshot,
+    selection: loadSelection(),
+    loaded: false,
+  }))
+  const shown = useRef(false)
+  const [productName, setProductName] = useState<string>()
+  const [hasFrame, setHasFrame] = useState(false)
+  const onFirstFrame = useCallback(() => setHasFrame(true), [])
+  const [treeTabs, setTreeTabs] = useState(() => loadPreference<Record<string, boolean>>('treeTabs', {}))
+  const [panelTabs, setPanelTabs] = useState(() => loadPreference<Record<string, boolean>>('panelTabs', {}))
+  useEffect(() => { savePreference('panelTabs', panelTabs) }, [panelTabs])
+  const [inspected, setInspected] = useState(() => loadPreference<Record<string, string>>('inspected', {}))
+  useEffect(() => { savePreference('treeTabs', treeTabs) }, [treeTabs])
+  useEffect(() => { savePreference('inspected', inspected) }, [inspected])
+  const [focusRequest, setFocusRequest] = useState<{ tabId: string; paneId?: string; stamp: number }>()
+  const selectionVersion = useRef(0)
+  const workerFromTree = useRef<string | undefined>(undefined)
+  const activeTab = tabs.find(tab => tab.id === selection.tabId)
+  const activePaneId = activeTab && activePane(activeTab, selection)
+  const activeSession = sessions.find(session => session.paneId === activePaneId)
+  const taskId = activeSession?.processStatus === 'running' ? activeSession.taskId : undefined
+  const [visited, setVisited] = useState(() => new Set<string>())
+  useEffect(() => {
+    if (!selection.tabId) return
+    setVisited(current => current.has(selection.tabId) ? current : new Set(current).add(selection.tabId))
+  }, [selection.tabId])
+  const mountedTabs = tabs.filter(tab => tab.id === activeTab?.id || visited.has(tab.id))
+
+  const [error, setError] = useState('')
+  const [creating, setCreating] = useState(false)
+  const [browsing, setBrowsing] = useState(false)
+  const creation = useRef(false)
+  const [reconnecting, setReconnecting] = useState(false)
+  const left = useRef<ImperativePanelHandle>(null)
+  const right = useRef<ImperativePanelHandle>(null)
+  const centerSlot = useRef<HTMLDivElement>(null)
+  const rightSlot = useRef<HTMLDivElement>(null)
+  const [leftCollapsed, setLeftCollapsed] = useState(false)
+  const [rightCollapsed, setRightCollapsed] = useState(true)
+  const connected = connection === 'connected'
+  const sessionById = new Map(sessions.map(session => [session.id, session]))
+  const selectedTerminal = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    selectedTerminal.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [activePaneId, tabs, leftCollapsed, rightCollapsed])
+
+  const report = useCallback((error: unknown) => {
+    setError(error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : String(error))
+  }, [])
+  useEffect(() => window.munni.settings.onNotificationError(report), [report])
+
+  useEffect(() => {
+    let received = false
+    let disposed = false
+    function applyConnection(state: ConnectionState) {
+      setConnection(state)
+      if (state.status !== 'connected') {
+        setView(current => ({ ...current, loaded: false }))
+        setHasFrame(false)
+      }
+    }
+    const unsubscribe = server.onConnectionChanged(state => {
+      received = true
+      applyConnection(state)
+    })
+    void server.status().then(state => {
+      if (!received && !disposed) applyConnection(state)
+    }).catch(report)
+    return () => { disposed = true; unsubscribe() }
+  }, [])
+
+  const choose = useCallback((tabId: string, paneId?: string, keepPanel = false) => {
+    workerFromTree.current = undefined
+    if (paneId) {
+      setTreeTabs(current => current[tabId] ? { ...current, [tabId]: false } : current)
+      if (!keepPanel) setPanelTabs(current => current[tabId] ? { ...current, [tabId]: false } : current)
+    }
+    setView(current => {
+      const panes = current.selection.panes
+      const selection = { tabId, panes: paneId ? { ...panes, [tabId]: paneId } : panes }
+      return { ...current, selection }
+    })
+    setFocusRequest({ tabId, paneId, stamp: ++selectionVersion.current })
+  }, [])
+  const applyLayout = useCallback((snapshot: LayoutSnapshot) => {
+    setView(current => ({
+      loaded: true, snapshot, selection: rememberSelection(snapshot.tabs, current.selection, current.snapshot.tabs),
+    }))
+  }, [])
+  const focusLayout = useCallback((tabId: string, paneId?: string) => {
+    if (paneId) document.querySelector<HTMLDialogElement>('.settings-dialog[open]')?.close()
+    setBrowsing(false)
+    choose(tabId, paneId)
+  }, [choose])
+  const { snapshotFailed, refresh } = useLayoutSync(connected, selectionVersion, applyLayout, focusLayout, report)
+  const families = useWork(sessions, connected, report)
+  // Panel enlarges whatever the user was inspecting, including a Tree node
+  // or integration tests that aren't the active terminal's Task.
+  const panelView = !!activeTab && !!panelTabs[activeTab.id]
+  const treeContext = !!activeTab && !!treeTabs[activeTab.id]
+  const tree = treeContext && !panelView
+  const terminalVisible = !tree && (!panelView || !rightCollapsed)
+  const detailsVisible = panelView || !rightCollapsed
+  useEffect(() => {
+    if (shown.current) return
+    if (connection === 'disconnected' || snapshotFailed || (loaded && (!activeTab || panelView || tree || hasFrame))) {
+      shown.current = true
+      void window.munni.ready().then(setProductName).catch(report)
+    }
+  }, [connection, snapshotFailed, loaded, activeTab, panelView, tree, hasFrame])
+  // Only a visible, focused terminal can acknowledge its own completion.
+  useEffect(() => {
+    if (!connected || !loaded || !terminalVisible || browsing || activeSession?.agentState !== 'done' ||
+        activeSession.agentVersion === undefined) return
+    const id = activeSession.id
+    const version = activeSession.agentVersion
+    let timer: number | undefined
+    function observe() {
+      window.clearTimeout(timer)
+      if (!document.hidden && document.hasFocus()) {
+        timer = window.setTimeout(() => {
+          if (!document.hidden && document.hasFocus()) void terminal.seen(id, version).catch(report)
+        }, 1000)
+      }
+    }
+    observe()
+    window.addEventListener('focus', observe)
+    window.addEventListener('blur', observe)
+    document.addEventListener('visibilitychange', observe)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', observe)
+      window.removeEventListener('blur', observe)
+      document.removeEventListener('visibilitychange', observe)
+    }
+  }, [connected, loaded, terminalVisible, browsing, activeSession?.id, activeSession?.agentState, activeSession?.agentVersion, report])
+  const linked = taskId ?? activeTab?.taskId ?? activeTab?.pages.flatMap(page => [...terminalPanes(page)])
+    .map(leaf => sessionById.get(leaf.sessionId)?.taskId).find(Boolean)
+  const familyTask = treeContext ? linked : taskId
+  const work = familyTask ? families.get(familyTask) : undefined
+  // Preserve the last known phase order and node numbers during a disconnect.
+  const treePlan = usePlan(treeContext ? work?.rootId : undefined, connected, true)
+  const planned = useMemo(() => treePlan?.plan && work ? plannedAgents(treePlan.plan, work) : [], [treePlan, work])
+  const selectionKey = (activeTab?.id ?? '') + '.' + work?.rootId
+  const inspectedId = inspected[selectionKey] ?? work?.rootId
+  const integration = treeContext && !!inspectedId && work?.checks.some(c => c.level === 'integration' &&
+    'integration:' + c.planTaskId === inspectedId) === true
+  const group = treeContext ? treePlan?.plan?.groups?.find(g => 'group/' + g.id === inspectedId) : undefined
+  const phase = planned.find(s => s.id === inspectedId)
+  const assigned = treePlan?.plan?.phases?.find(p => 'phase/' + p.id === inspectedId)?.taskId
+  const nodeId = treeContext ? (integration ? inspectedId!.slice('integration:'.length) : assigned ?? inspectedId) : taskId
+  const selectedTask = work?.nodes.find(n => n.id === nodeId) ?? (treeContext ? work?.nodes[0] : undefined)
+  const order = treeContext && work && !integration ? agentOrder(treePlan?.plan, work, planned) : []
+  const index = order.indexOf(phase?.id ?? selectedTask?.id ?? '')
+  const detailKey = 'detail.' + (treeContext ? selectionKey + '.' + inspectedId : activePaneId + '.' + taskId)
+  const sideKey = (panelView ? 'terminalCollapsed.' : 'rightCollapsed.') + activeTab?.id
+  function rememberSide(collapsed: boolean) {
+    setRightCollapsed(collapsed)
+    if (activeTab) savePreference(sideKey, collapsed)
+  }
+  useLayoutEffect(() => {
+    const side = right.current
+    if (!side || !activeTab) return
+    const collapsed = loadPreference(sideKey, panelView ? false : side.isCollapsed())
+    if (collapsed) side.collapse()
+    else side.expand(panelView ? 26 : undefined)
+  }, [sideKey])
+  useLayoutEffect(() => {
+    if (panelView && focusRequest?.paneId && focusRequest.tabId === activeTab?.id) right.current?.expand(26)
+  }, [panelView, focusRequest, activeTab?.id])
+  const title = phase?.title ?? selectedTask?.title ?? activeTab?.name
+  const windowTitle = [productName, title].filter(Boolean).join(' — ') || 'Terminal'
+  useEffect(() => { document.title = windowTitle }, [windowTitle])
+  function inspect(id: string) {
+    setInspected(current => ({ ...current, [selectionKey]: id }))
+    if (!panelView) right.current?.expand()
+  }
+
+  function switchView(view: WorkspaceView) {
+    if (!activeTab) return
+    const id = activeTab.id
+    const showPanel = view === 'panel'
+    if (showPanel !== panelView) {
+      // Snapshot the outgoing side even if it has never been toggled.
+      rememberSide(rightCollapsed)
+      if (showPanel) savePreference('terminalCollapsed.' + id, false)
+      setPanelTabs(current => ({ ...current, [id]: showPanel }))
+    }
+    if (view === 'terminal') return choose(id, activePaneId)
+    setFocusRequest(undefined)
+    // Clicking a running worker opens its terminal first. If Panel is the
+    // next destination, bring back the same assignment and its Plan controls.
+    if (!treeContext && work && taskId && taskId !== work.rootId && workerFromTree.current === activeSession?.id) {
+      setInspected(current => ({ ...current, [selectionKey]: taskId }))
+      setTreeTabs(current => ({ ...current, [id]: true }))
+    }
+    if (view === 'tree') {
+      setTreeTabs(current => ({ ...current, [id]: true }))
+      if (linked) {
+        savePreference('rightCollapsed.' + id, false)
+        if (!panelView) right.current?.expand()
+      }
+    }
+  }
+
+  const clearFocus = useCallback((stamp: number) => {
+    setFocusRequest(current => current?.stamp === stamp ? undefined : current)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!loaded) return
+    savePreference('tabSelection', selection)
+    if (activeTab && activePaneId) {
+      savePreference('lastPane.' + activeTab.id, activePaneId)
+      rememberPageFocus(activeTab, activePaneId)
+    }
+  }, [loaded, selection])
+
+  // Stamp zero is reserved for a restored terminal. Its delayed attach must
+  // never steal focus from a user already editing a workspace name.
+  useLayoutEffect(() => {
+    if (loaded && !panelView && !tree && activeTab && activePaneId && !focusRequest && document.activeElement === document.body) {
+      setFocusRequest({ tabId: activeTab.id, paneId: activePaneId, stamp: 0 })
+    }
+  }, [loaded])
+
+  async function createSession(action: 'tab' | 'terminal' | { paneId: string; direction: SplitDirection } = 'terminal') {
+    if (creation.current || !connected || !loaded) return
+    creation.current = true
+    setCreating(true)
+    setError('')
+    const version = selectionVersion.current
+    try {
+      const pane = typeof action === 'object'
+        ? await layout.splitPane({ target: { paneId: action.paneId }, direction: action.direction })
+        : action === 'tab' || !activeTab ? await layout.createTab({}) : await layout.addPage(activeTab.id)
+      if (version === selectionVersion.current) choose(pane.tabId, pane.paneId)
+    } catch (error) { report(error) }
+    finally { creation.current = false; setCreating(false) }
+  }
+
+  // Capture focus before React detaches the old split tree. A background
+  // layout change must never pull focus out of a form or another terminal.
+  const previouslyFocused = focusedTerminal()
+  useLayoutEffect(() => {
+    if (!terminalVisible || !previouslyFocused || !activeTab || !activePaneId || focusRequest) return
+    if (document.activeElement !== document.body || document.getElementById(`pane-slot-${previouslyFocused}`)) return
+    setFocusRequest({ tabId: activeTab.id, paneId: activePaneId, stamp: ++selectionVersion.current })
+  }, [tabs])
+
+  useEffect(() => terminal.onCloseShortcut(() => {
+    const settings = document.querySelector<HTMLDialogElement>('.settings-dialog[open]')
+    if (settings) return settings.close()
+    if (!connected || !activePaneId || focusedTerminal() !== activePaneId) return
+    if (activeSession) endSession(activeSession.id)
+  }))
+
+  function confirmClose(ids: string[], tabName?: string) {
+    const targets = ids.flatMap(id => sessionById.get(id) ?? [])
+    if (targets.length !== ids.length) return false
+    const prompt = closePrompt(targets, families, tabName)
+    return !prompt || window.confirm(prompt)
+  }
+
+  function endSession(id: string) {
+    if (!confirmClose([id])) return
+    void terminal.kill(id).catch(report)
+  }
+
+  function renameSession(id: string, name: string) {
+    void terminal.rename(id, name).catch(report)
+  }
+
+  async function selectSession(id: string, fromTree = false) {
+    const session = sessionById.get(id)
+    if (!session || !connected) return
+    const version = ++selectionVersion.current
+    try {
+      const pane = await layout.openSession(id, activeTab?.id)
+      if (version !== selectionVersion.current) return
+      choose(pane.tabId, pane.paneId)
+      if (fromTree) workerFromTree.current = id
+      if (tree) right.current?.expand()
+    } catch (error) { report(error) }
+  }
+
+  async function reconnect(taskId?: string, paneId?: string) {
+    if (reconnecting || connection === 'connecting') return
+    const version = ++selectionVersion.current
+    setReconnecting(true)
+    setError('')
+    try {
+      if (!connected) await server.reconnect()
+      if (!taskId || !activeTab || version !== selectionVersion.current) return
+      // Session IDs change across server restarts. The restored pane keeps its
+      // ID, and its Task can remain unbound while the CLI verifies a resume.
+      const snapshot = await layout.snapshot()
+      if (version !== selectionVersion.current) return
+      const restored = snapshot.sessions.find(session => session.paneId === paneId &&
+        session.processStatus === 'running' && (!session.taskId || session.taskId === taskId))
+      const pane = restored ? await layout.openSession(restored.id, activeTab.id)
+        : await layout.reconnectTask(taskId, activeTab.id)
+      if (version !== selectionVersion.current) return
+      choose(pane.tabId, pane.paneId)
+      workerFromTree.current = pane.sessionId
+    } catch (error) {
+      if (version === selectionVersion.current) report(error instanceof Error && error.message.includes('Unknown terminal server method')
+        ? '서버에 다시 연결했지만 이 터미널을 찾지 못했어요. 저장된 대화를 열려면 터미널 서버를 업데이트해 주세요.' : error)
+    } finally { setReconnecting(false) }
+  }
+
+  async function openWorkspace(taskId: string) {
+    const version = ++selectionVersion.current
+    const result = await window.munni.tasks.openWorkspace(taskId)
+    if (version !== selectionVersion.current) return
+    setBrowsing(false)
+    if (result.restored && loadPreference('rightCollapsed.' + result.tabId, null) === null) {
+      savePreference('rightCollapsed.' + result.tabId, false)
+    }
+    setError(result.warnings.join(' '))
+    choose(result.tabId)
+    refresh()
+  }
+
+  const picker = connected && loaded && activeTab && activeSession?.processStatus === 'running' && !familyTask
+    ? <TaskPicker key={activeSession.id} terminal={activeSession.name} initialCwd={activeSession.initialCwd} openWorkspace={openWorkspace}
+        pane={{ tabId: activeTab.id, sessionId: activeSession.id, paneId: activeSession.paneId }}
+        linked={refresh} />
+    : undefined
+
+  return <div className="app-shell">
+    <Settings />
+    {browsing && connected && <WorkspaceDialog dismiss={() => setBrowsing(false)} openWorkspace={openWorkspace} />}
+    <header className={navigator.platform.startsWith('Mac') ? 'titlebar mac' : 'titlebar'}>
+      <span className="window-title">{windowTitle}</span>
+    </header>
+
+    {(connectionError || error || snapshotFailed) && <div className="error-banner" role="alert">
+      <span>{connectionError || error || 'Could not restore workspaces.'}</span>
+      {connected && snapshotFailed ? <button className="quiet-button" onClick={() => {
+        setError('')
+        refresh()
+      }}>Retry</button> : <IconButton icon="close" label="Dismiss error" onClick={() => {
+        if (connectionError) setConnection(current => ({ ...current, error: undefined }))
+        else setError('')
+      }} />}
+    </div>}
+
+    {loaded && activeTab && activeSession && pairing?.filter(item => item.provider === activeSession.agent)
+      .map(item => <PairPrompt key={item.code} request={item} terminal={activeSession.name} report={report}
+        pane={{ tabId: activeTab.id, paneId: activeSession.paneId, sessionId: activeSession.id }} />)}
+
+    <main className="workbench">
+      <PanelGroup direction="horizontal" autoSaveId="munni.workbench">
+        <Panel ref={left} id="sessions" order={1} defaultSize={sidebarSize} minSize={12} maxSize={34} collapsible
+          onCollapse={() => setLeftCollapsed(true)} onExpand={() => setLeftCollapsed(false)}>
+          <div className="h-full" hidden={leftCollapsed} inert={leftCollapsed}>
+            <SessionsSidebar families={families} sessions={sessions} tabs={tabs} browse={() => setBrowsing(true)}
+              collapse={() => left.current?.collapse()}
+              active={tree ? undefined : activeSession?.id} connection={connected && !loaded ? 'connecting' : connection} activeTab={activeTab}
+              creating={creating} select={id => void selectSession(id)}
+              endSession={endSession} choose={choose} newWorkspace={() => void createSession('tab')}
+              renameTab={(id, name) => void layout.renameTab(id, name).catch(report)}
+              renameSession={renameSession}
+              closeTab={id => void layout.closeTab(id).catch(report)} />
+          </div>
+        </Panel>
+        <ResizeHandle label="Resize left sidebar" />
+        <Panel id="terminal" order={2} minSize={32}>
+          <section className="terminal-workspace" aria-label="Terminal workspace">
+            <div className="terminal-toolbar">
+              {leftCollapsed && <IconButton icon="left" label="Show left sidebar" aria-expanded={false}
+                onClick={() => left.current?.expand()} />}
+              {activeTab && <TerminalTabStrip key={activeTab.id} workspace={activeTab}>
+                {page => {
+                  const panes = [...terminalPanes(page)]
+                  const selected = !tree && !!activePaneId && containsPane(page, activePaneId)
+                  const names = panes.map(({ sessionId }) => {
+                    const session = sessionById.get(sessionId)
+                    return session ? agentLabel(session, families) : 'Terminal'
+                  })
+                  const item = { id: pageId(page), name: terminalTabName(page, activeTab.pages.indexOf(page), sessionById, families) }
+                  const target = { tabId: activeTab.id, pageId: item.id }
+                  const needsUpdate = () => report('탭 이름 변경과 분할 탭 전체 종료는 터미널 서버 업데이트 후 사용할 수 있어요.')
+                  return <TerminalTabButton key={item.id} ref={selected ? selectedTerminal : undefined}
+                    item={item} names={names} selected={selected} connected={connected}
+                    select={() => choose(activeTab.id, pagePane(page, activePaneId))}
+                    rename={(_, name) => {
+                      if (!page.page) return needsUpdate()
+                      void layout.renamePage(target, name).then(() => {
+                        if (/^[1-9]\d*$/.test(name)) savePreference('manualTabNumber.' + item.id, name)
+                      }).catch(report)
+                    }}
+                    remove={() => {
+                      if (panes.length === 1) return endSession(panes[0].sessionId)
+                      if (!page.page) return needsUpdate()
+                      const ids = panes.map(p => p.sessionId)
+                      if (confirmClose(ids, item.name)) void layout.closePage(target, ids).catch(report)
+                    }} />
+                }}
+              </TerminalTabStrip>}
+              {activeTab && <>
+                <IconButton icon="add" className="add-terminal" label="Add terminal to workspace"
+                disabled={!connected || !loaded || creating} onClick={() => void createSession()} />
+                <WorkspaceViewSwitch view={panelView ? 'panel' : tree ? 'tree' : 'terminal'} select={switchView} />
+              </>}
+              {rightCollapsed && <IconButton icon="right" label={panelView ? 'Show terminal sidebar' : 'Show right sidebar'} aria-expanded={false}
+                className="show-details" onClick={() => right.current?.expand(panelView ? 26 : undefined)} />}
+            </div>
+            {tree && activeTab && (work ? <TreeView key={selectionKey} tabId={activeTab.id} workspace={activeTab} connected={connected && loaded}
+              reconnect={reconnect} resumableTasks={resumableTasks} reconnecting={reconnecting || connection === 'connecting' || (connected && !loaded)}
+              work={work} sessions={sessions} planned={planned} selected={integration || phase || group ? inspectedId! : selectedTask?.id ?? work.rootId}
+              plan={treePlan?.plan} viewPlan={id => { inspect(id); switchView('panel') }}
+              inspect={inspect} open={id => void selectSession(id, true)} /> :
+              <div className="workspace-empty task-recovery">
+                <span className="empty-mark"><Icon name="tree" size={26} /></span>
+                <h1>{linked ? 'Loading task tree…' : 'No task linked'}</h1>
+                {picker ?? <p>{linked ? 'Waiting for workspace data.' : 'Select a running terminal to link a task.'}</p>}
+                <button className="text-action" onClick={() => choose(activeTab.id, activePaneId)}>Return to terminal</button>
+              </div>)}
+            <div ref={centerSlot} className="workspace-slot center-slot" hidden={tree} inert={tree} />
+          </section>
+        </Panel>
+        <ResizeHandle label={panelView ? 'Resize terminal sidebar' : 'Resize right sidebar'} />
+        <Panel ref={right} id="details" order={3} defaultSize={0} minSize={16} maxSize={34} collapsible
+          onCollapse={() => rememberSide(true)} onExpand={() => rememberSide(false)}>
+          <div className="side-workspace" hidden={rightCollapsed} inert={rightCollapsed}>
+            {panelView && <div className="section-bar">
+              <h2 className="region-heading">terminal · {activeSession && agentLabel(activeSession, families)}</h2>
+              <IconButton icon="right" label="Hide terminal sidebar" aria-expanded={true}
+                onClick={() => right.current?.collapse()} />
+            </div>}
+            <div ref={rightSlot} className="workspace-slot side-slot" />
+          </div>
+        </Panel>
+      </PanelGroup>
+      <Surface slot={panelView ? rightSlot : centerSlot}>
+        <div className="terminal-stage" hidden={!terminalVisible} inert={!terminalVisible}>
+          {!activeTab && !loaded && <div className="workspace-empty" role="status">
+            <p>{connection === 'disconnected' ? 'The local terminal server is unavailable.'
+              : snapshotFailed ? 'Could not restore workspaces.' : 'Restoring terminals…'}</p>
+          </div>}
+          {!activeTab && loaded && <div className="workspace-empty">
+            <span className="empty-mark"><Icon name="terminal" size={26} /></span>
+            <h1>No workspace open</h1>
+            <p>{connected
+              ? 'Create a workspace or select a running agent.'
+              : 'The local terminal server is unavailable.'}</p>
+            <button type="button" className="primary-button" disabled={!connected || creating}
+              onClick={() => void createSession('tab')}><Icon name="add" />New workspace</button>
+            {connected && <button type="button" className="text-action" onClick={() => setBrowsing(true)}>
+              <Icon name="list" /> Saved workspaces
+            </button>}
+          </div>}
+          {mountedTabs.map(tab => {
+            const visible = terminalVisible && tab.id === activeTab?.id
+            const selected = activePane(tab, selection)
+            return <div key={tab.id} className="tab-content" hidden={!visible} inert={!visible}>
+              {tab.pages.map(page => {
+                const shown = !!selected && containsPane(page, selected)
+                return <div key={page.page?.id ?? page.id} className="tab-content" hidden={!shown} inert={!shown}>
+                  <PaneLayout pane={page} />
+                </div>
+              })}
+            </div>
+          })}
+          {mountedTabs.flatMap(tab => {
+            const selected = activePane(tab, selection)
+            return tab.pages.flatMap(page => {
+              const visible = terminalVisible && tab.id === activeTab?.id && !!selected && containsPane(page, selected)
+              if (!visible && !hasFrame) return []
+              return Array.from(terminalPanes(page), ({ id, sessionId }) => {
+                const session = sessionById.get(sessionId)
+                return <TerminalView key={sessionId} paneId={id} id={sessionId} session={session}
+                  splitLabel={page.kind === 'split' && session ? agentLabel(session, families) : undefined}
+                  onSplit={direction => void createSession({ paneId: id, direction })}
+                  active={selected === id} visible={visible} connected={connected && loaded}
+                  onFirstFrame={hasFrame ? undefined : onFirstFrame}
+                  focusRequest={focusRequest?.tabId === tab.id && (!focusRequest.paneId || focusRequest.paneId === id)
+                    ? focusRequest.stamp : undefined}
+                  onFocused={clearFocus}
+                  onSelect={() => { if (selected !== id || treeContext) choose(tab.id, id, true) }}
+                  onClose={() => endSession(sessionId)} />
+              })
+            })
+          })}
+        </div>
+      </Surface>
+      <Surface slot={panelView ? centerSlot : rightSlot}>
+        <DetailSidebar key={detailKey + '.' + selectedTask?.id + '.' + !!phase} preference={detailKey} work={work} node={selectedTask}
+          treePlan={treePlan} phase={phase} group={group}
+          planNavigation={index >= 0 && work ? { order, index, inspect: id => {
+            treeFeedback(work, treePlan?.plan).acknowledge(id)
+            inspect(id)
+          } } : undefined}
+          centered={panelView} collapse={() => right.current?.collapse()} picker={!tree && detailsVisible ? picker : undefined}
+          sessions={sessions} tree={treeContext} integration={integration} open={id => void selectSession(id)}
+          activeSession={activeSession} workspaceId={activeTab?.id} visible={detailsVisible} connected={connected} />
+      </Surface>
+    </main>
+
+    {!connected && <footer className="status-bar">
+      <span className="status-connection" role="status">
+        <span className={`status-dot ${connection}`} />
+        {statusLabels[connection]}
+      </span>
+      {connection === 'disconnected' && <button type="button" className="status-retry" disabled={reconnecting}
+        onClick={() => void reconnect()}>Reconnect</button>}
+    </footer>}
+  </div>
+}

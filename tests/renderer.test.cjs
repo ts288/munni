@@ -5,7 +5,9 @@ const { createElement } = require('react')
 const { renderToStaticMarkup } = require('react-dom/server')
 
 // Render the same TSX as Electron without starting a window or connecting to a user's server.
+const { TreeView } = require('../src/renderer/TreeView')
 const { DetailSidebar } = require('../src/renderer/Details')
+const { WorkspaceViewSwitch } = require('../src/renderer/WorkspaceViews')
 const { SessionsSidebar, TerminalTabButton } = require('../src/renderer/Sidebars')
 const { TerminalTabStrip, dropIndex } = require('../src/renderer/TerminalTabStrip')
 const { TaskPicker, PairPrompt } = require('../src/renderer/TaskPicker')
@@ -63,6 +65,200 @@ function fixture() {
   const work = { rootId: 'goal', cursor: 2, nodes, events, open: [events[1]], checks: [] }
   return { work, sessions, tabId: 'w', selected: 'ui', connected: true }
 }
+
+test('tree restores the last visible checkpoint and only displays planned integration checks', t => {
+  const props = fixture()
+  global.localStorage = { getItem: key => key === 'munni.lastTree.w.goal' ? '1' : null }
+  t.after(() => { delete global.localStorage })
+  const html = render(TreeView, props)
+  assert.match(html, /Since your last visit · 1/)
+  assert.match(html, /Open UI agent/)
+  assert.match(html, /After · Service ✓/)
+  assert.doesNotMatch(html, /Integration tests/)
+  props.work.checks.push({ level: 'integration', planTaskId: 'goal', status: 'failed', name: 'Restore' })
+  assert.match(render(TreeView, props), /Integration tests/)
+})
+
+test('offline Tree keeps details selectable and offers reconnect without opening a stale session ID', () => {
+  const props = { ...fixture(), connected: false, resumableTasks: ['ui'] }
+  props.sessions[0].agent = 'codex'
+  const html = render(TreeView, props)
+  assert.doesNotMatch(html, /Open UI agent/)
+  assert.match(html, /서버 재연결/)
+  assert.match(html, /title="View details" aria-pressed="true"/)
+  assert.match(html, /aria-label="Client 터미널 재연결"/)
+  const detail = render(DetailSidebar, { ...props, tree: true, node: props.work.nodes[2] })
+  assert.match(detail, /Client.*Restore tabs.*마지막으로 확인/s)
+  props.connected = true
+  assert.doesNotMatch(render(TreeView, props), /터미널 재연결|서버 재연결/)
+  props.sessions = []
+  assert.match(render(TreeView, props), /세션 종료.*Client 터미널 재연결/s)
+  props.resumableTasks = []
+  assert.doesNotMatch(render(TreeView, props), /터미널 재연결/)
+})
+
+test('Tree keeps parallel execution, selection and review signals independent across task updates', () => {
+  const props = fixture()
+  const { work } = props
+  const [, api, ui] = work.nodes
+  work.open = []
+  ui.status = 'in_progress'
+  work.nodes.push({ ...ui, id: 'sync', title: 'Sync', status: 'blocked' },
+    { ...ui, id: 'index', title: 'Index' })
+  const html = render(TreeView, props)
+  assert.match(html, /완료 1 \/ 4.*진행 중 2.*진행 불가 1/s)
+  assert.match(html, /class="tree-node current progress-in_progress"/)
+  assert.match(html, /class="tree-node progress-completed"/)
+  assert.match(html, /class="tree-node progress-blocked"/)
+  assert.match(html, /aria-label="01 · Service · 완료"/)
+  assert.match(html, /aria-label="02 · Client · 진행 중"/)
+  work.open = [work.events[1]]
+  const waiting = render(TreeView, props)
+  assert.match(waiting, /진행 중 1.*개입 필요 1.*진행 불가 1/s)
+  assert.match(waiting, /class="tree-node current progress-waiting".*승인 대기.*Client/s)
+  assert.match(waiting, /aria-label="02 · Client · 승인 대기"/)
+  assert.equal(ui.status, 'in_progress')
+  ui.status = 'completed'
+  api.status = 'pending'
+  work.open = []
+  const updated = render(TreeView, props)
+  assert.match(updated, /class="tree-node current progress-completed"/)
+  assert.match(updated, /aria-label="01 · Service · 대기"/)
+  assert.match(updated, /진행 중 1/)
+})
+
+test('live CLI prompts turn the corresponding Tree card red until input resumes, even without a work note', () => {
+  const props = fixture()
+  const { work, sessions: [session] } = props
+  work.open = []
+  work.nodes[2].status = 'in_progress'
+  Object.assign(session, { agent: 'codex', agentState: 'waiting' })
+  const tree = () => render(TreeView, props)
+  assert.match(tree(), /진행 중 0.*개입 필요 1.*aria-label="02 · Client · 입력·승인 대기".*tree-node current progress-waiting/s)
+  assert.match(tree(), /Attention · 1.*입력·승인 대기 · Client/s)
+  work.open = [work.events[1]]
+  assert.match(tree(), /Attention · 1.*Confirm the new field.*aria-label="02 · Client · 승인 대기"/s)
+  work.open = []
+  assert.match(tree(), /class="tree-node progress-completed"/)
+  props.connected = false
+  assert.doesNotMatch(tree(), /progress-waiting/)
+  props.connected = true
+  session.processStatus = 'exited'
+  assert.doesNotMatch(tree(), /progress-waiting/)
+  session.processStatus = 'running'
+  session.agentState = 'running'
+  assert.match(tree(), /진행 중 1.*tree-node current progress-in_progress/s)
+  work.open = [{ ...work.events[1], kind: 'question' }]
+  assert.match(tree(), /tree-node current progress-waiting.*답변 대기/s)
+  assert.equal(work.nodes[2].status, 'in_progress')
+})
+
+test('Tree follows a confirmed worker before its first Task report without inferring completion from a turn', () => {
+  const props = fixture()
+  const { work, sessions: [session] } = props
+  const worker = work.nodes[2]
+  work.open = []
+  worker.planStatus = 'confirmed'
+  Object.assign(session, { agent: 'codex', agentState: 'idle' })
+  const status = () => render(TreeView, props).match(/aria-label="02 · Client · ([^"]+)"/)[1]
+  assert.equal(status(), '대기')
+  session.agentState = 'running'
+  assert.equal(status(), '진행 중')
+  assert.equal(worker.status, 'pending')
+  props.connected = false
+  assert.equal(status(), '대기')
+  props.connected = true
+  worker.waitingFor = ['api']
+  assert.equal(status(), '대기')
+  worker.waitingFor = []
+  worker.planStatus = 'draft'
+  assert.equal(status(), '대기')
+  worker.planStatus = 'confirmed'
+  worker.status = 'blocked'
+  assert.equal(status(), '진행 불가')
+  worker.status = 'pending'
+  session.agentState = 'done'
+  assert.equal(status(), '대기')
+  worker.status = 'in_progress'
+  assert.equal(status(), '진행 중')
+  worker.status = 'completed'
+  assert.equal(status(), '완료')
+})
+
+test('Tree shows phase progress before and after assignment without treating a phase as a completed Task', () => {
+  const { plannedAgents } = require('../src/renderer/plan-tree')
+  const props = fixture()
+  const { work } = props
+  const [root, worker] = work.nodes
+  work.nodes = [root]
+  work.open = []
+  const plan = { id: 'p', taskId: root.id, revision: 1, status: 'confirmed', workers: [], prs: [], tests: [],
+    phases: [{ id: 'a', title: 'Save data', status: 'in_progress', dependsOn: [] }] }
+  const tree = () => render(TreeView, { ...props, plan, planned: plannedAgents(plan, work) })
+  assert.match(tree(), /진행 중 1.*planned-node progress-in_progress/s)
+  plan.phases[0].taskId = worker.id
+  worker.status = 'pending'
+  worker.planStatus = 'confirmed'
+  plan.workers = [{ ...worker.worker, taskId: worker.id, commitIds: [], files: [] }]
+  work.nodes.push(worker)
+  assert.match(tree(), /진행 중 1.*class="tree-node progress-in_progress"/s)
+  plan.phases[0].status = 'completed'
+  assert.match(tree(), /완료 0 \/ 1.*진행 중 0/s)
+  worker.status = 'completed'
+  assert.match(tree(), /완료 1 \/ 1.*class="tree-node progress-completed"/s)
+})
+
+test('tree scaling keeps manual zoom stable and fits both axes when requested', () => {
+  const { treeZoom } = require('../src/renderer/TreeCanvas')
+  const size = { width: 1548, height: 680, viewWidth: 1160, viewHeight: 810 }
+  assert.equal(treeZoom('auto', size), 74)
+  assert.equal(treeZoom('auto', { ...size, viewWidth: 440 }), 65)
+  for (const [viewWidth, viewHeight] of [[440, 810], [1160, 280], [2000, 1000]]) {
+    const pane = { ...size, viewWidth, viewHeight }
+    const fit = treeZoom('fit', pane)
+    assert.ok(size.width * fit / 100 <= viewWidth)
+    assert.ok(size.height * fit / 100 <= viewHeight)
+    assert.equal(treeZoom(125, pane), 125)
+  }
+  assert.equal(treeZoom(0, size), 10)
+  assert.equal(treeZoom(300, size), 200)
+})
+
+test('tree can pan one scaled graph in all four directions, even while it fits', () => {
+  const { treeFrame, treeZoom } = require('../src/renderer/TreeCanvas')
+  for (const size of [
+    { width: 508, height: 180, viewWidth: 1400, viewHeight: 850 },
+    { width: 1548, height: 980, viewWidth: 440, viewHeight: 375 },
+    { width: 1000, height: 600, viewWidth: 1000, viewHeight: 600 },
+  ]) {
+    for (const zoom of ['auto', 'fit', 10, 100, 200]) {
+      const scale = treeZoom(zoom, size) / 100
+      const f = treeFrame(size, scale)
+      const w = size.width * scale, h = size.height * scale
+      const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, a + ' vs ' + b)
+      close(f.homeX, w)
+      close(f.homeY, h)
+      close(f.width - size.viewWidth - f.homeX, w)
+      close(f.height - size.viewHeight - f.homeY, h)
+      close(f.left - f.homeX + w / 2, size.viewWidth / 2)
+      close(f.top - f.homeY, Math.max(0, (size.viewHeight - h) / 2))
+    }
+  }
+})
+
+test('five peers share one parallel group above integration, with zoom controls outside the graph', () => {
+  const props = fixture()
+  const [root, worker] = props.work.nodes
+  props.work.nodes = [root, ...Array.from({ length: 5 }, (_, i) => ({
+    ...worker, id: 'peer' + i, title: 'Worker ' + i,
+  }))]
+  props.work.checks.push({ level: 'integration', planTaskId: 'goal', status: 'not_run' })
+  const html = render(TreeView, props)
+  assert.match(html, /Zoom out.*Reset zoom to 100%.*Zoom in.*Fit tree to view.*tree-viewport.*tree-graph/s)
+  assert.equal(html.match(/class="tree-branches"/g).length, 1)
+  assert.equal(html.match(/class="tree-branch"/g).length, 5)
+  assert.match(html, /Worker 0.*Worker 1.*Worker 2.*Worker 3.*Worker 4.*Integration tests/s)
+})
 
 test('sidebar offers workspace and session actions in menus and keeps the stop button off session rows', () => {
   const { sessions } = fixture()
@@ -230,6 +426,32 @@ test('existing auto-named tabs use a compact caption and keep the original title
   assert.ok(html.includes('>' + node.tabName + '</span>'))
   page.page.name = '직접 길게 지정한 이름은 그대로 둔다'
   assert.equal(label(0), page.page.name)
+})
+
+test('agents use task titles and Tree selects the agent over a helper shell sharing its task', () => {
+  const props = fixture()
+  const { work, sessions } = props
+  const page = { kind: 'terminal', id: 'p', sessionId: 'agent', page: { id: 'page', name: '2' } }
+  const workspace = { id: 'w', name: 'Project', primarySessionId: 'agent', pages: [page] }
+  const families = new Map([['ui', work]])
+  Object.assign(sessions[0], { agent: 'codex', name: '1' })
+  const sidebar = () => render(SessionsSidebar, { sessions, tabs: [workspace], families, connection: 'connected' })
+  assert.match(sidebar(), /Codex · Client · Project/)
+  assert.doesNotMatch(sidebar(), /Project · (2|Client)/)
+  sessions[0].name = 'Custom worker'
+  assert.match(sidebar(), /Codex · Custom worker · Project · Client/)
+  sessions.unshift({ ...sessions[0], id: 'helper', paneId: 'test', agent: undefined, name: 'Shell' },
+    { ...sessions[0], id: 'another', paneId: 'remote', name: 'Other workspace' })
+  assert.match(render(TreeView, { ...props, workspace }), /title="Open Custom worker"/)
+})
+
+test('the workspace toolbar offers Terminal, Tree and Panel with just the current view pressed', () => {
+  for (const view of ['terminal', 'tree', 'panel']) {
+    const html = render(WorkspaceViewSwitch, { view, select() {} })
+    const buttons = [...html.matchAll(/<button [^>]*aria-pressed="(true|false)"[^>]*>.*?<\/svg>(\w+)<\/button>/g)]
+    assert.deepEqual(buttons.map(button => button[2]), ['Terminal', 'Tree', 'Panel'])
+    assert.deepEqual(buttons.filter(button => button[1] === 'true').map(button => button[2].toLowerCase()), [view])
+  }
 })
 
 test('the centered panel retains the current detail content without a redundant sidebar toggle', () => {
@@ -638,6 +860,40 @@ test('a delegated assignment keeps its own description, prerequisites and depend
   assert.match(child('api'), /Server settings.*Save data.*후속 작업.*Client/s)
 })
 
+test('a draft shows each implementation once and replaces its placeholder when a worker is linked', () => {
+  const { plannedAgents, phasePlan } = require('../src/renderer/plan-tree')
+  const props = fixture()
+  const { work } = props
+  const [root, worker] = work.nodes
+  work.nodes = [root]
+  work.open = work.events = []
+  const plan = { taskId: 'goal', workers: [], phases: [
+    { id: 'a', title: 'Fetch data', status: 'pending', commitIds: ['ca'] },
+    { id: 'b', title: 'Save data', status: 'pending', commitIds: ['cb'], testIds: ['tb'] },
+    { id: 'c', title: 'Full flow', status: 'pending', testIds: ['flow'] },
+  ], prs: [{ id: 'pr', commits: ['ca', 'cb'].map(id => ({ id, changes: [], plannedFiles: [] })) }],
+  tests: [{ id: 'tb', level: 'unit', commitId: 'cb' }, { id: 'flow', level: 'integration' }] }
+  work.checks = [{ id: 'flow', planTaskId: 'goal', level: 'integration', status: 'not_run' }]
+  const planned = plannedAgents(plan, work)
+  assert.deepEqual(planned.map(p => p.id), ['phase/a', 'phase/b'])
+  const html = render(TreeView, { ...props, planned, selected: 'phase/b' })
+  assert.match(html, /완료 0 \/ 2.*Fetch data.*planned-node current.*Save data.*Integration tests/s)
+  assert.equal(html.match(/배정 대기/g).length, 2)
+  const selected = phasePlan(plan, planned[1])
+  assert.deepEqual(selected.phases.map(p => p.id), ['b'])
+  assert.deepEqual(selected.prs[0].commits.map(c => c.id), ['cb'])
+  assert.deepEqual(selected.tests.map(t => t.id), ['tb'])
+  plan.phases[0].taskId = worker.id
+  plan.workers = [{ taskId: worker.id, commitIds: ['ca'] }]
+  work.nodes.push(worker)
+  const remaining = plannedAgents(plan, work)
+  assert.deepEqual(remaining.map(p => p.id), ['phase/b'])
+  const assigned = render(TreeView, { ...props, planned: remaining })
+  assert.match(assigned, /완료 1 \/ 2/)
+  assert.equal(assigned.match(/배정 대기/g).length, 1)
+  assert.doesNotMatch(assigned, /Fetch data/)
+})
+
 test('PR destinations prefer a declared repository and support older scopes without using internal IDs', () => {
   const { prTarget } = require('../src/renderer/PullRequest')
   const pr = { id: 'pr-vector', scope: 'stellaris-worker-server · Schema' }
@@ -926,6 +1182,101 @@ test('long legacy plans use linked purposes and outcomes without replacing prose
   assert.equal(JSON.stringify(plan), initial)
 })
 
+test('Plan shows previous, position and next for mixed assignments in both tree and panel views', t => {
+  const { agentOrder, plannedAgents } = require('../src/renderer/plan-tree')
+  const props = fixture()
+  const { work, sessions } = props
+  const plan = { id: 'ordered', taskId: 'goal', goal: 'Overall', approach: 'Shared', revision: 1, status: 'confirmed',
+    updatedAt: 1, history: [], prs: [], tests: [], workers: ['api', 'ui'].map(taskId => ({ taskId, role: taskId, commitIds: [], dependsOn: [], files: [] })),
+    phases: [
+      { id: 'one', title: 'First', implementation: 'First change', taskId: 'ui', status: 'pending' },
+      { id: 'two', title: 'Second', implementation: 'Middle change', status: 'pending',
+        execution: { model: 'gpt-6.2-sol', effort: 'medium', reason: 'Copy only' } },
+      { id: 'three', title: 'Third', implementation: 'Final change', taskId: 'api', status: 'pending' },
+      { id: 'four', title: 'Also third', implementation: 'Same worker', taskId: 'api', status: 'pending' },
+    ] }
+  const planned = plannedAgents(plan, work)
+  const order = agentOrder(plan, work, planned)
+  assert.deepEqual(order, ['ui', 'phase/two', 'api'])
+  const tree = render(TreeView, { ...props, plan, planned })
+  assert.equal(tree.match(/role="menuitem">계획 보기/g).length, 3)
+  assert.equal(tree.match(/aria-label="다음 실행 설정"/g).length, 3)
+  assert.match(tree, /Codex 모델 · 6.2 Sol/)
+  assert.match(tree, /추론 수준 · Medium/)
+  for (const name of ['6.3 Astra', '6.2 Astra', '6.2 Sol', 'Medium', 'High', 'Extra high']) assert.ok(tree.includes(name))
+  global.localStorage = { getItem: key => key === 'munni.child' ? '"Context"' : key === 'munni.gitOpen.w' ? 'true' : null }
+  t.after(() => { delete global.localStorage })
+  const details = { work, sessions, connected: true, tree: true, treePlan: { plan }, preference: 'child', workspaceId: 'w' }
+  for (const centered of [false, true]) {
+    const page = (index, node, phase, ids = order) => render(DetailSidebar, {
+      ...details, node, phase, centered, planNavigation: { order: ids, index, inspect() {} },
+    })
+    const first = page(0, work.nodes[2])
+    assert.match(first, /First change.*aria-label="이전 작업 계획 보기" disabled="">이전<\/button><span>1\/3<\/span><button [^>]*보기">다음/s)
+    const middle = page(1, work.nodes[0], planned[0])
+    assert.match(middle, /aria-pressed="true">Plan.*Middle change.*aria-label="이전 작업 계획 보기">이전<\/button><span>2\/3<\/span><button [^>]*보기">다음/s)
+    assert.doesNotMatch(middle, /Final change|First change/)
+    const last = page(2, work.nodes[1])
+    assert.match(last, /Final change.*보기">이전<\/button><span>3\/3<\/span><button [^>]*disabled="">다음/s)
+    const single = page(0, work.nodes[0], planned[0], ['phase/two'])
+    assert.match(single, /disabled="">이전<\/button><span>1\/1<\/span><button [^>]*disabled="">다음/)
+    assert.doesNotMatch(page(0, work.nodes[0]), /class="plan-navigation"/)
+  }
+})
+
+test('legacy phases get recommendations for their scope and maintain a stable override key after assignment', () => {
+  const { workerProfile } = require('../src/shared/worker-execution')
+  const plan = { phases: [
+    { id: 'copy', title: '오타 수정' },
+    { id: 'api', title: '조회 필터' },
+    { id: 'move', title: '동시성 제어', commitIds: ['a','b','c'] },
+  ], workers: [] }
+  const profiles = plan.phases.map(p => workerProfile(plan, 'phase/' + p.id))
+  assert.deepEqual(profiles.map(p => [p.recommendation.model, p.recommendation.effort]), [
+    ['gpt-6.2-sol', 'medium'], ['gpt-6.2-astra', 'high'], ['gpt-6.3-astra', 'xhigh'],
+  ])
+  plan.phases[1].taskId = 'child'
+  assert.equal(workerProfile(plan, 'child').key, profiles[1].key)
+})
+
+test('Tree counts pending plan and test comments once per phase and follows a new assignment', async t => {
+  const { treeFeedback, deliverFeedback, updateReview } = require('../src/renderer/plan-feedback')
+  const { plannedAgents } = require('../src/renderer/plan-tree')
+  const props = fixture()
+  const { work } = props
+  const plan = { id: 'tree-reviews', taskId: 'goal', revision: 2, status: 'draft', goal: 'Feature', approach: 'Update',
+    phases: [{ id: 'a', title: 'First', testIds: ['direct', 'unit'], status: 'pending' },
+      { id: 'b', title: 'Second', taskId: 'api', status: 'pending' }],
+    tests: [{ id: 'direct', level: 'integration' }, { id: 'unit', level: 'unit' }, { id: 'extra', level: 'integration' }],
+    prs: [], workers: [{ taskId: 'api', commitIds: [] }] }
+  const comment = section => ({ section, body: 'Update', quote: 'Title', revision: 2, title: 'Feedback' })
+  const comments = ['phase/a', 'test/direct', 'test/unit', 'phase/b', 'test/extra'].map(comment)
+  const root = { id: 's', paneId: 'p', taskId: 'goal', agent: 'codex', processStatus: 'running' }
+  work.checks = [{ level: 'integration', planTaskId: 'goal', id: 'extra', status: 'not_run' }]
+  work.nodes[1].ownPlan = { id: 'own-api', revision: 1 }
+  updateReview(plan.id, { comments, sent: [{ revision: 2, comments }] })
+  updateReview('own-api', { comments: [{ ...comment('task/api'), revision: 1 }] })
+  const feedback = treeFeedback(work, plan)
+  assert.equal(feedback.count, 6)
+  assert.deepEqual(Object.fromEntries(feedback.counts), { 'phase/a': 3, api: 2, 'integration:goal': 1 })
+  const html = render(TreeView, { ...props, plan, planned: plannedAgents(plan, work), sessions: [...props.sessions, root] })
+  assert.match(html, /tree-zoom.*tree-plan-actions.*의견 반영 요청.*계획대로 구현.*tree-viewport/s)
+  assert.match(html, /planned-node has-feedback.*의견 3개/s)
+  assert.match(html, /의견 2개/)
+  assert.equal(html.match(/has-feedback/g).length, 3)
+  plan.phases[0].taskId = 'ui'
+  plan.workers.push({ taskId: 'ui', commitIds: [] })
+  assert.equal(treeFeedback(work, plan).counts.get('ui'), 3)
+  const batch = feedback.batch.map(b => ({ ...b, sessionId: root.id }))
+  global.window = { munni: { plans: { revise: async () => { throw new Error('busy') } } } }
+  t.after(() => { delete global.window })
+  await assert.rejects(deliverFeedback(batch, true), /busy/)
+  assert.equal(treeFeedback(work, plan).count, 6)
+  global.window.munni.plans.revise = async items => assert.deepEqual(items, batch)
+  await deliverFeedback(batch, true)
+  assert.equal(treeFeedback(work, plan).count, 0)
+})
+
 test('Plan lays out a diamond, a long bypass, a join, retry and disconnected steps without overlapping text', () => {
   const { parseFlows } = require('../src/shared/plan-flow')
   const { layoutFlows } = require('../src/renderer/flow-layout')
@@ -947,6 +1298,50 @@ test('Plan lays out a diamond, a long bypass, a join, retry and disconnected ste
       assert.ok(Math.abs(a.x - b.x) >= (a.width + b.width) / 2 || Math.abs(a.y - b.y) >= (a.height + b.height) / 2)
     }
   })
+})
+
+test('a sent request stays red until its passage changes, and viewing a worker only clears its own unread changes', async t => {
+  const { treeFeedback, deliverFeedback, updateReview } = require('../src/renderer/plan-feedback')
+  const { plannedAgents } = require('../src/renderer/plan-tree')
+  const props = fixture()
+  const { work } = props
+  const plan = { id: 'mark-feedback', taskId: 'goal', goal: 'Update', revision: 1, status: 'draft',
+    phases: [{ id: 'a', title: 'First', implementation: '원래 동작\n\n저장한다.' },
+      { id: 'b', taskId: 'api', title: 'Second', implementation: '위치 확인\n\n조회한다.' }],
+    tests: [], history: [], prs: [], workers: [{ taskId: 'api', commitIds: [] }] }
+  const comments = plan.phases.map(p => ({ section: 'phase/' + p.id, body: '예외 처리', quote: p.implementation.split('\n\n')[1],
+    range: { start: p.implementation.indexOf('\n\n') + 2, end: p.implementation.length }, revision: 1, title: p.title }))
+  const sources = Object.fromEntries(plan.phases.map(p => ['phase/' + p.id, p.implementation]))
+  const store = new Map()
+  global.localStorage = { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) }
+  global.window = { munni: { plans: { review: async req => assert.deepEqual(Object.keys(req).sort(),
+    ['comments', 'planId', 'revision', 'sessionId', 'taskId']) } } }
+  t.after(() => { delete global.localStorage; delete global.window })
+  const status = () => treeFeedback(work, plan)
+  const tree = () => render(TreeView, { ...props, plan, planned: plannedAgents(plan, work) })
+  updateReview(plan.id, { comments, sources })
+  await deliverFeedback(status().batch.map(b => ({ ...b, sessionId: 'main' })))
+  assert.equal(status().count, 0)
+  assert.equal(status().batch.length, 0)
+  assert.equal(tree().match(/수정 대기 1개/g).length, 2)
+  plan.revision++
+  plan.phases[0].implementation = '바뀐 배경\n이전과 다른 설명\n\n저장한다.'
+  assert.equal(status().waiting.size, 2)
+  assert.equal(status().unread.size, 0)
+  plan.revision++
+  plan.phases[0].implementation += ' 실패 시 재시도한다.'
+  plan.phases[1].implementation = '위치 확인\n\n조건에 맞춰 조회한다.'
+  assert.equal(tree().match(/has-revision/g)?.length, 2)
+  assert.equal(status().waiting.size, 0)
+  status().acknowledge('phase/a')
+  assert.deepEqual([...status().unread.keys()], ['api'])
+  assert.deepEqual(JSON.parse(store.get('munni.planReview.' + plan.id)).sent[0].seen, [0])
+  plan.revision++
+  plan.phases[0].status = 'completed'
+  assert.deepEqual([...status().unread.keys()], ['api'])
+  status().acknowledge('api')
+  assert.equal(status().unread.size, 0)
+  assert.doesNotMatch(tree(), /has-revision|has-feedback/)
 })
 
 test('older reviews match the right occurrence across revisions and stay folded inside implementation details', () => {
@@ -1019,6 +1414,78 @@ test('test changes ignore reassignment, preserve other pending comments and keep
   plan.history.push({ revision: 3, at: 3, changes: ['Removed Test check · 조회'] })
   plan.revision++
   assert.match(panel(), /삭제됨 · 조회.*삭제 내역.*이전 조건.*수정해 주세요/s)
+})
+
+test('tree displays mixed planned and assigned workers in real dependency waves, without implying missing dependencies', () => {
+  const { plannedAgents, executionRows } = require('../src/renderer/plan-tree')
+  const { treeWires } = require('../src/renderer/TreeLinks')
+  const { previewOrder } = require('../src/shared/plan-order')
+  const props = fixture()
+  const { work } = props
+  work.nodes = work.nodes.slice(0, 2)
+  const plan = {
+    id: 'schedule',
+    taskId: 'goal',
+    revision: 1,
+    status: 'draft',
+    tests: [],
+    prs: [],
+    history: [],
+    workers: [{ taskId: 'api', role: 'Service', dependsOn: [], commitIds: [], files: [] }],
+    phases: [
+      { id: 'a', taskId: 'api' },
+      { id: 'b', dependsOn: [] },
+      { id: 'c', dependsOn: ['a', 'b'] },
+      { id: 'd', dependsOn: ['c'] },
+      { id: 'e', dependsOn: ['c'] },
+    ].map((ph) => ({ ...ph, title: ph.id, status: 'pending' })),
+  }
+  const planned = plannedAgents(plan, work)
+  const { rows } = executionRows(work.nodes.slice(1), planned, plan)
+  assert.deepEqual(
+    rows.map((row) => row.map((n) => n.id)),
+    [['api', 'phase/b'], ['phase/c'], ['phase/d', 'phase/e']]
+  )
+  const html = render(TreeView, { ...props, plan, planned })
+  assert.equal(html.match(/class="tree-level"/g).length, 3)
+  assert.doesNotMatch(html, /level-title|\d+단계/)
+  assert.equal(html.match(/병렬 2개/g).length, 2)
+  assert.match(html, /01 \+ 02 완료 후 시작/)
+  assert.match(html, /data-step="phase\/e" data-row="2"/)
+  assert.equal(previewOrder({ ...plan, approach: '작업 순서 · (01)과 (02) 병렬.' }), undefined)
+  const unknown = {
+    workers: [],
+    phases: [
+      { title: '01 · A', id: 'a' },
+      { title: '02 · B', id: 'b' },
+    ],
+  }
+  for (const approach of [
+    '목표 · (01)과 (02)는 병렬',
+    '작업 순서 · (01)과 (02) 모두 수정한다.',
+    '작업 순서 · (02)와 (01) 병렬.',
+    '작업 순서 · (01) 먼저. (01) 이후 (02).',
+  ]) {
+    assert.equal(previewOrder({ ...unknown, approach }), undefined)
+  }
+  const points = new Map([
+    ['a', { x: 150, row: 0, top: 76, bottom: 290 }],
+    ['b', { x: 450, row: 0, top: 76, bottom: 250 }],
+    ['c', { x: 300, row: 1, top: 366, bottom: 540 }],
+    ['d', { x: 300, row: 2, top: 616, bottom: 800 }],
+  ])
+  const wires = treeWires(
+    points,
+    [
+      { from: 'a', to: 'c' },
+      { from: 'b', to: 'c' },
+      { from: 'b', to: 'd' },
+    ],
+    600
+  )
+  assert.equal(wires[0].d, 'M150 290 V311 H300 V360')
+  assert.equal(wires[1].d, 'M450 250 V311 H300 V360')
+  assert.match(wires[2].d, /H594 V582/)
 })
 
 test('review storage failures are visible and do not discard the draft in memory', t => {
