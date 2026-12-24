@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Munni 아이콘">
+<defs>
+<linearGradient id="g-gloss" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".55"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<linearGradient id="g-bg" x1="0" y1="0" x2=".2" y2="1"><stop offset="0" stop-color="#fffbf7"/><stop offset="1" stop-color="#ffe7d8"/></linearGradient>
+<radialGradient id="g-glow" cx=".5" cy=".5" r=".5"><stop offset=".4" stop-color="#ff9a5c" stop-opacity=".30"/><stop offset="1" stop-color="#ff9a5c" stop-opacity="0"/></radialGradient>
+<filter id="g-clayShadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="22" stdDeviation="22" flood-color="#e0602a" flood-opacity=".28"/></filter>
+<filter id="g-iconShadow" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000" flood-opacity=".18"/></filter>
+<clipPath id="g-sq"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+<radialGradient id="g-clay" gradientUnits="userSpaceOnUse" cx="470" cy="400" r="470"><stop offset="0" stop-color="#ffc48a"/><stop offset=".7" stop-color="#ff9655"/><stop offset="1" stop-color="#f26d3b"/></radialGradient>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g-bg)" filter="url(#g-iconShadow)"/>
+<g clip-path="url(#g-sq)">
+<circle cx="512" cy="512" r="390" fill="url(#g-glow)"/>
+<g transform="rotate(-5 512 525)">
+<ellipse cx="512" cy="832" rx="200" ry="24" fill="#e0602a" fill-opacity=".16"/>
+<g filter="url(#g-clayShadow)">
+<polygon points="444,343 604,331 708,461 686,669 512,717 334,675 298,479" fill="url(#g-clay)" stroke="url(#g-clay)" stroke-width="124" stroke-linejoin="round"/>
+</g>
+<ellipse cx="400" cy="606" rx="36" ry="19" fill="#ff5f86" fill-opacity=".38"/>
+<ellipse cx="624" cy="606" rx="36" ry="19" fill="#ff5f86" fill-opacity=".38"/>
+<rect x="434" y="504" width="34" height="80" rx="17" fill="#6a2614"/>
+<rect x="556" y="504" width="34" height="80" rx="17" fill="#6a2614"/>
+<path d="M748 234 Q748 268 782 268 Q748 268 748 302 Q748 268 714 268 Q748 268 748 234 Z" fill="#ff9a4a" opacity="1"/>
+<path d="M792 320 Q792 336 808 336 Q792 336 792 352 Q792 336 776 336 Q792 336 792 320 Z" fill="#ffb877" opacity="0.8"/>
+</g>
+<rect x="100" y="100" width="824" height="412" rx="185" fill="url(#g-gloss)" opacity=".4"/>
+</g>
+<rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="#ffd7c4" stroke-width="3"/>
+</svg>

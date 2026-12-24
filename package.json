@@ -22,6 +22,8 @@
     "hooks:check": "node scripts/agent-hooks.cjs check",
     "prestart": "npm run build",
     "start": "electron-forge start",
+    "prepackage": "npm run build",
+    "package": "electron-forge package",
     "skill:install": "node scripts/install-skill.cjs",
     "server:stop": "node dist/runtime/server/index.js --stop",
     "postinstall": "node scripts/prepare-pty.cjs"

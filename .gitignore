@@ -25,3 +25,6 @@ coverage/
 docs/
 backups/
 *.bundle
+
+# Icon conversion intermediates
+*.iconset/

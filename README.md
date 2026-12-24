@@ -9,6 +9,8 @@ Run `npm test` to build the runtime and run the regression suite. The test comma
 
 `npm start` builds the project and runs the standard `electron-forge start` command. Development uses the installed Electron executable and its original Dock icon. `npm run build` only compiles the application.
 
+Run `npm run package` to build the app for the current platform and architecture. On Apple silicon, open `out/Munni-darwin-arm64/Munni.app`. [Forge packaging settings](forge.config.ts) use the package's `productName` and the icon in `assets/icon-ingeori`. macOS packages use local ad hoc signing. Public distribution requires a Developer ID signature and notarization.
+
 The desktop app starts the local terminal server. The server answers terminal queries using libghostty-vt even before a terminal is opened in the GUI. Close the window or quit the app with `⌘Q` to leave sessions running. Opening Munni again reconnects to the same processes and shows the last selected workspace, terminal or tree. The selected terminal receives keyboard focus when attached.
 
 Each attached view uses native libghostty-vt in Electron's main process for terminal state, scrollback, keyboard and wheel encoding. React draws the visible rows. If the start of the output stream has fallen out of the server's bounded history, the server sends a snapshot of the live terminal screen when possible. Older scrollback and inactive screen buffers may be unavailable.
