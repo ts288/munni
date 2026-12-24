@@ -1664,6 +1664,225 @@ test('recorded Git status, tracked diff and handoff survive server-side store re
   assert.match(snapshot.status, /api.ts/)
 })
 
+test('agent hooks send only state changes for the bound conversation and acknowledge the exact completion', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const socket = await runtime.connectSocket()
+  t.after(() => socket.destroy())
+  const changes = []
+  readMessages(socket, event => { if (event.event === 'agent.state') changes.push(event) })
+  const state = async () => (await request('layout.snapshot', {})).sessions[0]
+  shells[0].process = 'codex'
+  await hook(pane, 'codex', 'main', 'startup')
+  const signal = (hook_event_name, patch) => sessionStart('codex', Readable.from([JSON.stringify({
+    hook_event_name, session_id: 'main', prompt: 'private text', ...patch,
+  })]))
+  assert.equal((await state()).agentState, 'idle')
+  await signal('UserPromptSubmit')
+  await signal('Stop', { agent_id: 'child' })
+  await signal('Stop', { session_id: 'different' })
+  assert.equal((await state()).agentState, 'running')
+  await signal('PermissionRequest')
+  await signal('PermissionRequest')
+  assert.equal((await state()).agentState, 'waiting')
+  await request('session.write', { sessionId: pane.sessionId, data: '\r' })
+  assert.equal((await state()).agentState, 'running')
+  await signal('Stop')
+  await signal('Stop')
+  const first = await state()
+  await signal('UserPromptSubmit')
+  await signal('Stop')
+  const seen = version => request('agent.seen', { sessionId: pane.sessionId, version })
+  await seen(first.agentVersion)
+  const latest = await state()
+  assert.equal(latest.agentState, 'done')
+  await seen(latest.agentVersion)
+  await signal('Stop')
+  shells[0].output('Working (esc to interrupt)')
+  assert.equal((await state()).agentState, 'idle')
+  assert.ok(changes.every(e => e.workspace === 'Workspace 1'))
+  assert.deepEqual(changes.map(e => e.state), ['running', 'waiting', 'running', 'done', 'running', 'done', 'idle'])
+  assert.doesNotMatch(JSON.stringify(changes), /private text/)
+})
+
+test('opening and resizing a running agent cannot acknowledge it or finish it from the composer alone', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const { sessionId } = pane
+  shells[0].process = 'codex'
+  await hook(pane, 'codex', 'selected', 'startup')
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const signal = hook_event_name => sessionStart('codex', Readable.from([JSON.stringify({
+    hook_event_name, session_id: 'selected',
+  })]))
+  const state = async () => (await request('layout.snapshot', {})).sessions[0]
+  const paint = text => shells[0].output('\x1b[2J\x1b[H' + text)
+  await signal('UserPromptSubmit')
+  paint('• Previous update\r\n• Working (30s • esc to interrupt)\r\n›')
+  const active = await state()
+  assert.equal(active.agentState, 'running')
+  await request('agent.seen', { sessionId, version: active.agentVersion })
+  await request('session.resize', { sessionId, cols: 56, rows: 51, width: cellWidth, height: cellHeight })
+  for (const view of ['›', '• Previous update\r\n─────\r\n› Type a message\r\nusage']) {
+    paint(view)
+    await state()
+    now += 3000
+    assert.equal((await state()).agentState, 'running')
+    assert.equal((await state()).agentVersion, active.agentVersion)
+  }
+  paint('• Working (36s • esc to interrupt)\r\n›')
+  assert.equal((await state()).agentState, 'running')
+  await signal('Stop')
+  const done = await state()
+  assert.equal(done.agentState, 'done')
+  await request('agent.seen', { sessionId, version: active.agentVersion })
+  assert.equal((await state()).agentState, 'done')
+  await request('agent.seen', { sessionId, version: done.agentVersion })
+  assert.equal((await state()).agentState, 'idle')
+})
+
+test('Codex OSC activity supersedes stale permission signals and old forms without duplicate alerts', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  shells[0].process = 'codex'
+  await hook(pane, 'codex', 'moving', 'startup')
+  const socket = await runtime.connectSocket()
+  t.after(() => socket.destroy())
+  const changes = []
+  readMessages(socket, event => { if (event.event === 'agent.state') changes.push(event) })
+  const signal = hook_event_name => sessionStart('codex', Readable.from([JSON.stringify({
+    hook_event_name, session_id: 'moving',
+  })]))
+  const state = async data => {
+    if (data) shells[0].output(data)
+    return (await request('layout.snapshot', {})).sessions[0].agentState
+  }
+  const spinner = '\x1b]2;⠋ Private title\x07'
+  await signal('UserPromptSubmit')
+  assert.equal(await state(spinner + '›'), 'running')
+  await signal('PermissionRequest')
+  assert.equal(await state(), 'running')
+  // Partial writes must not turn a spinner into a blocker.
+  assert.equal(await state('\x1b]0;Action Req'), 'running')
+  assert.equal(await state('uired\x1b\\'), 'waiting')
+  await signal('PermissionRequest')
+  assert.equal(await state('Press enter to confirm or esc to cancel'), 'waiting')
+  // Resume without any keyboard event from the local renderer.
+  assert.equal(await state(spinner), 'running')
+  await signal('PermissionRequest')
+  assert.equal(await state('\x1b]2;⠙ Private title\x07'), 'running')
+  await signal('Stop')
+  assert.equal(await state(spinner), 'done')
+  assert.deepEqual(changes.map(e => e.state), ['running', 'waiting', 'running', 'done'])
+  assert.doesNotMatch(JSON.stringify(changes), /Private title/)
+})
+
+test('Claude title spinners and active controls yield to a real question after the title settles', async t => {
+  const { dir, shells } = fixture(t)
+  await request('tab.create', { cwd: dir })
+  shells[0].process = 'claude'
+  const display = async data => {
+    shells[0].output(data)
+    return (await request('layout.snapshot', {})).sessions[0].agentState
+  }
+  assert.equal(await display('\x1b]0;◐ Agent\x07❯'), 'running')
+  assert.equal(await display('\x1b]0;✳ Agent\x07\r\nEnter to select · arrows to navigate · Esc to cancel'), 'waiting')
+  assert.equal(await display('\x1b]2;⠇ Agent\x07'), 'running')
+})
+
+test('Claude distinguishes real prompts from reminders on a completed turn', async t => {
+  const { dir, shells, last } = fixture(t)
+  const { id } = await request('task.create', { title: 'Linked', projectId: dir })
+  const pane = await request('tab.create', { taskId: id })
+  shells[0].process = 'claude'
+  await hook(pane, 'claude', 'claude-id', 'startup')
+  const state = async () => (await request('layout.snapshot', {})).sessions[0].agentState
+  const signal = (hook_event_name, tool_name) => sessionStart('claude', Readable.from([JSON.stringify({
+    hook_event_name, session_id: 'claude-id', tool_name,
+  })]))
+  await signal('UserPromptSubmit')
+  await signal('PreToolUse', 'Read')
+  assert.equal(await state(), 'running')
+  await signal('PreToolUse', 'AskUserQuestion')
+  assert.equal(await state(), 'waiting')
+  await signal('Interrupt')
+  assert.equal(await state(), 'idle')
+  await signal('UserPromptSubmit')
+  await contextCommand('turn', [id, '--question', 'Which\n  branch?', '--answer', 'Two options', '--action', 'Choose one', '--json'])
+  assert.equal(last().question, 'Which branch?')
+  assert.equal(last().action, 'Choose one')
+  assert.equal(await state(), 'running')
+  await signal('Stop')
+  assert.equal(await state(), 'done')
+  await signal('UserPromptSubmit')
+  await contextCommand('turn', [id, '--question', 'Use main', '--answer', 'Updated'])
+  await signal('Stop')
+  assert.equal(await state(), 'done')
+  const work = await request('work.show', { taskId: id })
+  assert.deepEqual(work.events.filter(e => e.kind === 'turn').map(e => e.summary), ['Two options', 'Updated'])
+  await assert.rejects(contextCommand('turn', [id, '--question', 'Missing answer']), /--answer/)
+})
+
+test('Codex next steps do not raise a waiting alert, while a question or approval persists until resolved', async t => {
+  const { dir, shells, last } = fixture(t)
+  const { id } = await request('task.create', { title: 'Munni Main', projectId: dir })
+  const pane = await request('tab.create', { taskId: id })
+  shells[0].process = 'codex'
+  await hook(pane, 'codex', 'main', 'startup')
+  const signal = hook_event_name => sessionStart('codex', Readable.from([JSON.stringify({
+    hook_event_name, session_id: 'main',
+  })]))
+  const state = async () => (await request('layout.snapshot', {})).sessions[0]
+  const reminder = () => contextCommand('turn', [id, '--question', 'How to start?', '--answer', 'Explained',
+    '--action', 'Run the command locally'])
+  await signal('UserPromptSubmit')
+  await reminder()
+  assert.equal((await state()).agentState, 'running')
+  await signal('Stop')
+  const done = await state()
+  assert.equal(done.agentState, 'done')
+  await reminder()
+  assert.equal((await state()).agentVersion, done.agentVersion)
+  const work = await request('work.show', { taskId: id })
+  assert.deepEqual(work.open, [])
+  assert.equal(work.events.at(-1).action, 'Run the command locally')
+  await request('agent.seen', { sessionId: pane.sessionId, version: done.agentVersion })
+  assert.equal((await state()).agentState, 'idle')
+  for (const kind of ['question', 'approval']) {
+    await signal('UserPromptSubmit')
+    await contextCommand('add', [id, '--kind', kind, '--summary', 'Proceed?', '--json'])
+    const { seq } = last()
+    await reminder()
+    shells[0].output('\x1b]2;⠋ Agent\x07')
+    assert.equal((await state()).agentState, 'waiting')
+    await signal('Stop')
+    assert.equal((await state()).agentState, 'waiting')
+    await contextCommand('resolve', [id, String(seq), '--summary', 'Yes'])
+    assert.equal((await state()).agentState, 'idle')
+  }
+})
+
+test('fallback reads terminal controls without treating a foreground agent as busy or replaying old prompts', async t => {
+  const { dir, shells } = fixture(t)
+  await request('tab.create', { cwd: dir })
+  shells[0].process = 'codex'
+  const display = async text => {
+    if (text) shells[0].output('\x1b[2J\x1b[H' + text)
+    return (await request('layout.snapshot', {})).sessions[0].agentState
+  }
+  assert.equal(await display('› Type a message'), 'idle')
+  assert.equal(await display('• Working (7s • esc to interrupt)\r\n›'), 'running')
+  assert.equal(await display('Enter to submit answer · Tab to add notes · Esc to interrupt'), 'waiting')
+  assert.equal(await display('Press enter to confirm or esc to cancel'), 'waiting')
+  assert.equal(await display('Working (esc to interrupt)'), 'running')
+  assert.equal(await display('Answer\r\n› Type a message'), 'running')
+  await delay(525)
+  assert.equal(await display(), 'done')
+  shells[0].process = 'zsh'
+  assert.equal(await display(), undefined)
+})
+
 test('agents can mark ordered phases independently of plan edits and commit verification', async t => {
   const { taskId, last } = await workspace(t)
   const old = await request('plan.show', { taskId })

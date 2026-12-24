@@ -15,6 +15,9 @@
     "test": "npm run build:runtime && npm run typecheck && node --test tests/*.test.cjs",
     "typecheck": "tsc --noEmit",
     "cli:install": "node scripts/install-cli.cjs",
+    "hooks:install": "node scripts/agent-hooks.cjs install",
+    "hooks:remove": "node scripts/agent-hooks.cjs remove",
+    "hooks:check": "node scripts/agent-hooks.cjs check",
     "server:stop": "node dist/runtime/server/index.js --stop",
     "postinstall": "node scripts/prepare-pty.cjs"
   },

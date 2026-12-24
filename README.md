@@ -75,6 +75,25 @@ For an unlinked terminal, open **Tree** or the right sidebar and select **Link e
 
 For a new plan inside Munni, run `munni pane current --json`, then `munni task create --current --project /absolute/project --title "Goal" --json` in the unlinked terminal. Use `munni task attach TASK_ID --current` instead to recover a saved task. Publishing with `munni plan update TASK_ID --current --file plan.json --json` checks that the target is linked to the calling terminal. The unqualified commands remain available for external automation and creating workers.
 
+### Restore Tasks with Codex or Claude Code
+
+After building, run the following from this checkout to enable automatic linking and agent status updates. Repeat after upgrading from a SessionStart-only installation. The desktop app leaves the provider settings alone until you opt in.
+
+```sh
+npm run hooks:install
+npm run hooks:check
+```
+
+Use `-- codex` or `-- claude` after either command to select one provider. The installer adds [Codex hooks](https://developers.openai.com/codex/hooks/) to `~/.codex/hooks.json` and [Claude Code hooks](https://code.claude.com/docs/en/hooks) to `~/.claude/settings.json`. Both support session linking, prompt submission, permission requests, interruptions and turn completion. Claude also reports failed turns and AskUserQuestion. Only identifiers and a state signal from these lifecycle events reach the server. With missing hooks, Munni uses visible terminal controls as a fallback. Short turns or changed CLI prompts can evade detection. It respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR` and preserves existing hooks. Restart the agents and review the new commands in Codex `/hooks`. The check reports the presence of the command in each file. Trust and execution are controlled by the provider. Run `npm run hooks:remove` to remove the commands for this checkout.
+
+1. Start the agent in a Munni terminal. Creating or attaching a Task with `--current`, publishing a plan with `--current`, or linking a Task in the UI with a paired agent saves its conversation link. An agent with a preassigned Task links on startup.
+2. In a free Munni terminal, run the same provider and use `/resume` to select that conversation. The hook connects the saved Task to this terminal. Tree and Task details load the latest stored plan, decisions and test records. No command is replayed, and the shell stays in its current directory. A conflicting manual assignment is preserved. Use another free terminal if prompted.
+3. Closing a terminal or workspace preserves the link. Explicitly detaching the Task from its paired terminal forgets the association. Deleting a Task removes its links. A new conversation in a free terminal starts without a Task.
+
+The local `conversation-links.json` index records the provider, conversation ID, Task ID and original workspace ID when available. The Task itself remains in the usual stores. The hook skips calls missing either Munni terminal ID and does not store transcripts. For an older conversation with a known ID, register it once using `munni task remember TASK_ID codex CONVERSATION_ID` or substitute `claude`. Otherwise resume it in a free terminal and use **Link existing task** while the hook is active.
+
+If the agent lacks both Munni IDs but supplies a unique `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`, it can run `munni pane pair --json` and show its code. Confirm the matching code in the banner over that agent's terminal, then repeat `munni pane current --json`. The code expires in two minutes. Confirmation can restore a saved conversation link. Pairing expires when the foreground agent leaves. For a shared Codex daemon with missing terminal IDs, start `codex --no-daemon` in the intended pane. Both the server and GUI must support pairing and restore.
+
 ### Workspaces and panes
 
 The CLI uses `munni tab` to manage workspaces. The `--tab` option, `tabId` field and `MUNNI_TAB_ID` variable refer to a workspace ID.
