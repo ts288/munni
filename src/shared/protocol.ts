@@ -77,6 +77,7 @@ export type Response =
   | { id: number; ok: false; error: string }
 
 export type ServerEvent =
+  | { event: 'plan.changed'; taskId: string; revision: number }
   | { event: 'task.changed' }
   | { event: 'layout.changed' }
   | ({ event: 'layout.focus' } & LayoutFocus)
