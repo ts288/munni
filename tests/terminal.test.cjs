@@ -1962,6 +1962,276 @@ test('detailed phase text and ownership survive edits, round trips and invalid r
   assert.deepEqual((await show()).checks.map(c => c.status), ['stale', 'passed', 'stale'])
 })
 
+test('review sends one escaped batch to the main agent only and preserves plan revision', async t => {
+  const { taskId, api, plan, shells } = await workspace(t)
+  const main = await request('tab.create', { taskId })
+  const child = await request('tab.create', { taskId: api.id })
+  shells[0].process = 'codex'
+  shells[1].process = 'claude'
+  await request('layout.snapshot', {})
+  const note = { section: 'task/' + api.id, title: 'API', quote: 'Old code', body: 'Use store', revision: 1 }
+  const batch = { taskId, planId: plan.id, sessionId: main.sessionId, revision: plan.revision,
+    comments: [note, { ...note, body: 'Why?\x1b[201~\r' }] }
+  const review = override => request('plan.review', { ...batch, ...override })
+  await assert.rejects(review({ sessionId: child.sessionId }), /main Codex/)
+  await assert.rejects(review({ comments: [] }), /No review/)
+  await assert.rejects(review({ revision: 8 }), /plan changed/)
+  await request('session.write', { sessionId: main.sessionId, data: 'typing' })
+  await assert.rejects(review(), /current input/)
+  await request('session.write', { sessionId: main.sessionId, data: '\x03' })
+  shells[0].output('\x1b[2J\x1b[HPress enter to confirm or esc to cancel')
+  await request('layout.snapshot', {})
+  await assert.rejects(review(), /finish or answer/)
+  shells[0].output('\x1b[2J\x1b[H› Type a message')
+  await request('session.write', { sessionId: main.sessionId, data: '\x03' })
+  shells[0].process = 'zsh'
+  await assert.rejects(review(), /main Codex/)
+  shells[0].process = 'codex'
+  await request('layout.snapshot', {})
+  await review()
+  assert.deepEqual(shells[1].writes, [])
+  const prompt = shells[0].writes.at(-1)
+  assert.match(prompt, /^\x1b\[200~Munni 계획 검토 요청/)
+  assert.equal((prompt.match(/\x1b\[201~/g) ?? []).length, 1)
+  assert.equal((prompt.match(/\r/g) ?? []).length, 1)
+  assert.match(prompt, /Use store.*Why\?.*\x1b\[201~\r$/s)
+  assert.deepEqual(await request('plan.show', { taskId }), plan)
+})
+
+test('review orders anchors by plan text and puts each comment under its exact lines in one paste', async t => {
+  const { taskId, plan, shells } = await workspace(t)
+  const main = await request('tab.create', { taskId })
+  shells[0].process = 'codex'
+  await request('layout.snapshot', {})
+  const implementation = 'Same line\nMiddle line\nSame line\nLast line'
+  plan.phases = [{ id: 'build', title: 'Build', implementation }]
+  const saved = await request('plan.update', { taskId, plan })
+  const comment = (start, quote, body) => ({
+    revision: saved.revision, section: 'phase/build', title: 'Build', quote, body, range: { start, end: start + quote.length },
+  })
+  const send = comments => request('plan.review', {
+    taskId, planId: plan.id, revision: saved.revision, sessionId: main.sessionId, comments,
+  })
+  const second = comment(implementation.lastIndexOf('Same'), 'Same line', 'Second only')
+  await assert.rejects(send([{ ...second, quote: 'Different' }]), /text changed/)
+  await assert.rejects(send([{ ...second, range: { start: -2, end: 4 } }]), /text changed/)
+  assert.equal(shells[0].writes.length, 0)
+  await send([second, comment(0, 'Same line\nMiddle line', 'Earlier\nMore\x1b[201~')])
+  assert.equal(shells[0].writes.length, 1)
+  const prompt = shells[0].writes[0]
+  assert.match(prompt, /1–2행\n> "Same line"\n> "Middle line"\n↳ 의견 "Earlier"\n  "More\\u001b\[201~"/)
+  assert.match(prompt, /Earlier.*3행 1–9열\n> "Same line"\n↳ 의견 "Second only"/s)
+  assert.equal(prompt.match(/\x1b\[201~/g).length, 1)
+})
+
+test('deleting a test from a worker updates the full plan and blocks its command before spawn', async t => {
+  const { removePlanTest } = require('../dist/runtime/main/plan-tests')
+  const { taskId, plan, api, ui, show, dir, last, report } = await workspace(t)
+  plan.phases = [
+    { id: 'service-phase', title: 'Service', taskId: api.id, commitIds: ['service'], testIds: ['api'] },
+    { id: 'client-phase', title: 'Client', taskId: ui.id, testIds: ['ui'] },
+    { id: 'flow-phase', title: 'Flow', testIds: ['full'] },
+  ]
+  const draft = await request('plan.update', { taskId, plan })
+  const confirmed = await request('plan.confirm', { taskId, revision: draft.revision })
+  await report('api', confirmed.revision)
+  const remove = { taskId, planId: plan.id, revision: confirmed.revision, testId: 'api' }
+  await assert.rejects(removePlanTest(request, { ...remove, revision: 1 }), /변경/)
+  await assert.rejects(removePlanTest(request, { ...remove, planId: 'different' }), /변경/)
+  await assert.rejects(removePlanTest(request, { ...remove, testId: 'missing' }), /없는/)
+  await removePlanTest(request, remove)
+  const current = await request('plan.show', { taskId })
+  assert.equal(current.status, 'draft')
+  assert.equal(current.revision, confirmed.revision + 1)
+  assert.deepEqual(current.tests.map(test => test.id), ['ui', 'full'])
+  assert.deepEqual(current.phases.map(phase => phase.testIds), [[], ['ui'], ['full']])
+  assert.deepEqual(current.prs[0].commits.find(c => c.id === 'service').testIds, [])
+  assert.ok(current.history.at(-1).changes.some(c => c.includes('Removed Test api')))
+  assert.ok((await show()).events.some(e => e.run?.testId === 'api'))
+  assert.equal((await show()).checks.some(c => c.id === 'api'), false)
+  await testCommand('list', [api.id, '--json'])
+  assert.deepEqual(last(), [])
+  await testCommand('list', [taskId, '--json'])
+  assert.deepEqual(last().map(item => item.scenario.id), ['ui', 'full'])
+  assert.ok(last().every(item => item.revision === current.revision))
+  const marker = join(dir, 'must-not-run')
+  const run = (id, rev) => testCommand('run', [taskId, id, '--revision', String(rev), '--json', '--',
+    process.execPath, '-e', 'require("node:fs").writeFileSync(process.argv[1], "ran")', marker])
+  await assert.rejects(run('api', confirmed.revision), /No such test/)
+  await assert.rejects(run('api', current.revision), /No such test/)
+  await assert.rejects(run('ui', confirmed.revision), /current plan revision/)
+  await assert.rejects(report('api', current.revision), /Unknown test/)
+  await assert.rejects(request('plan.update', { taskId, plan: confirmed }), /current revision/)
+  assert.equal(existsSync(marker), false)
+  await run('ui', current.revision)
+  assert.equal(existsSync(marker), true)
+})
+
+test('feedback on specific test IDs travels with implementation feedback and rejects changed or removed tests', async t => {
+  const { testQuote } = require('../dist/runtime/shared/plan-comments')
+  const { removePlanTest } = require('../dist/runtime/main/plan-tests')
+  const { taskId, plan, api, shells } = await workspace(t)
+  const main = await request('tab.create', { taskId })
+  shells[0].process = 'codex'
+  await request('layout.snapshot', {})
+  const comment = { section: 'test/api', title: 'Save', revision: plan.revision,
+    quote: testQuote(plan.tests[0]), body: 'Check concurrent requests' }
+  const submit = (revision, comments) => request('plan.review', {
+    taskId, planId: plan.id, sessionId: main.sessionId, revision, comments,
+  })
+  await assert.rejects(submit(1, [{ ...comment, section: 'test/ui' }]), /테스트가/)
+  assert.equal(shells[0].writes.length, 0)
+  await submit(1, [comment, { section: 'task/' + api.id, revision: 1, title: 'API', quote: 'Backend', body: 'Use queue' }])
+  assert.equal(shells[0].writes.length, 1)
+  assert.match(shells[0].writes[0], /munni plan show .*munni plan update.*Use queue.*테스트 계획 수정 · ID "api".*완료 기준 · Saved"\n↳ 의견 "Check concurrent requests"/s)
+  assert.deepEqual(await request('plan.show', { taskId }), plan)
+  plan.tests[0].then = 'Only one save'
+  const changed = await request('plan.update', { taskId, plan })
+  await assert.rejects(submit(changed.revision, [comment]), /테스트가/)
+  await removePlanTest(request, { taskId, planId: plan.id, revision: changed.revision, testId: 'api' })
+  await assert.rejects(submit(changed.revision + 1, [comment]), /테스트가/)
+  assert.equal(shells[0].writes.length, 1)
+})
+
+test('test runner rechecks membership if deletion lands after the initial work snapshot', async t => {
+  const { taskId, plan, dir } = await workspace(t)
+  const { removePlanTest } = require('../dist/runtime/main/plan-tests')
+  const common = require('../dist/runtime/cli/common')
+  const marker = join(dir, 'removed-while-reading')
+  t.mock.method(common, 'request', async (method, params) => {
+    const response = await request(method, params)
+    if (method === 'work.show') await removePlanTest(request, { taskId, planId: plan.id, revision: 1, testId: 'api' })
+    return response
+  })
+  await assert.rejects(testCommand('run', [taskId, 'api', '--revision', '2', '--json', '--',
+    process.execPath, '-e', 'require("node:fs").writeFileSync(process.argv[1], "ran")', marker]), /current plan revision/)
+  assert.equal((await request('plan.show', { taskId })).revision, 2)
+  assert.equal(existsSync(marker), false)
+})
+
+test('plan launch uses the saved Tree choice in a fresh Codex PTY, preserves approval and rejects duplicate or stale launches', async t => {
+  const { WorkerChoices } = require('../dist/runtime/runtime/worker-choices')
+  const { dir, shells, last } = fixture(t)
+  const choices = new WorkerChoices(dir)
+  const { id: taskId } = await request('task.create', { title: 'Feature', projectId: dir })
+  const { id: workerId } = await request('task.create', { title: 'Backend', parentTaskId: taskId })
+  const { id: ui } = await request('task.create', { title: 'Client', parentTaskId: taskId })
+  const main = await request('tab.create', { taskId })
+  process.env.MUNNI_SESSION_ID = main.sessionId
+  const launch = (id, revision) => planCommand('launch', [taskId, id, '--revision', String(revision), '--json'])
+  const suggestion = { model: 'gpt-6.2-astra', effort: 'high', reason: 'API boundary' }
+  const plan = { goal: 'Feature', approach: 'Two tasks', tests: [], prs: [], phases: [
+    { id: 'backend', title: 'API', tabTitle: '요청별 결과 분리', execution: suggestion },
+    { id: 'client', title: 'UI', execution: { ...suggestion, model: 'gpt-6.2-sol', effort: 'medium' } },
+  ] }
+  const draft = await request('plan.update', { taskId, plan })
+  assert.deepEqual(draft.phases[0].execution, suggestion)
+  assert.equal(draft.phases[0].tabTitle, '요청별 결과 분리')
+  const chosen = { model: 'gpt-6.3-astra', effort: 'xhigh' }
+  choices.set(taskId, 'phase/backend', chosen)
+  const worktree = join(dir, 'worktree')
+  mkdirSync(worktree)
+  const assigned = await request('plan.update', { taskId, plan: { ...draft,
+    phases: [{ ...draft.phases[0], taskId: workerId }, { ...draft.phases[1], taskId: ui }],
+    workers: [{ taskId: workerId, role: 'API', worktree }, { taskId: ui, role: 'UI' }] } })
+  await assert.rejects(launch(workerId, assigned.revision), /confirmed/)
+  const confirmed = await request('plan.confirm', { taskId, revision: assigned.revision })
+  await assert.rejects(launch(workerId, assigned.revision), /confirmed/)
+  await assert.rejects(launch(taskId, confirmed.revision), /Unknown worker/)
+  assert.equal(shells.length, 1)
+  assert.deepEqual(new WorkerChoices(dir).read(taskId)['phase/backend'], chosen)
+  assert.deepEqual(choices.read(workerId), {})
+  await launch(workerId, confirmed.revision)
+  const pane = last()
+  assert.equal(pane.taskId, workerId)
+  assert.equal(pane.tabId, main.tabId)
+  assert.equal(pane.model, chosen.model)
+  assert.equal(pane.effort, chosen.effort)
+  assert.equal(shells[1].options.cwd, worktree)
+  assert.match(shells[1].args.at(-1), /^codex --no-daemon --model gpt-6\.3-astra -c 'model_reasoning_effort="xhigh"'\n/)
+  choices.set(taskId, 'phase/backend', null)
+  assert.deepEqual(choices.read(taskId), {})
+  await assert.rejects(launch(workerId, confirmed.revision), /already has a running terminal/)
+  assert.deepEqual(await request('plan.show', { taskId }), confirmed)
+  await launch(ui, confirmed.revision)
+  const { tabs, sessions } = await request('layout.snapshot', {})
+  assert.equal(tabs.length, 1)
+  assert.deepEqual(tabs[0].pages.map(p => [p.kind, p.page.name]), [
+    ['terminal', '1'], ['terminal', '01 · 요청별 결과 분리'], ['terminal', '02 · Client'],
+  ])
+  assert.deepEqual(sessions.slice(1).map(s => s.name), ['Backend', 'Client'])
+  assert.equal(tabs[0].pages[1].sessionId, pane.sessionId)
+  assert.equal(tabs[0].primarySessionId, main.sessionId)
+  assert.match(shells[2].args.at(-1), /--model gpt-6\.2-sol -c 'model_reasoning_effort="medium"'/)
+  assert.equal(shells.length, 3)
+  assert.ok(shells.every(shell => !shell.writes.length))
+  await request('tab.addPage', { tabId: main.tabId })
+  const after = (await request('layout.snapshot', {})).tabs[0]
+  const expected = ['1', '01 · 요청별 결과 분리', '02 · Client', '2']
+  assert.deepEqual(after.pages.map(p => p.page.name), expected)
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'layout.json'), 'utf8')).tabs[0].pages.map(p => p.page.name),
+    expected)
+  const work = await request('work.show', { taskId })
+  assert.equal(work.nodes.find(n => n.id === workerId).tabName, expected[1])
+  assert.equal(work.nodes.find(n => n.id === ui).tabName, expected[2])
+})
+
+test('invalid worker execution cannot enter a plan, an override or a shell', async t => {
+  const { WorkerChoices } = require('../dist/runtime/runtime/worker-choices')
+  const { dir, shells } = fixture(t)
+  const { id: taskId } = await request('task.create', { title: 'Feature', projectId: dir })
+  for (const choice of [{ model: 'gpt-6.3-astra; exit', effort: 'medium' },
+    { model: 'gpt-6.2-astra', effort: 'low' }, { model: 'constructor', effort: 'high' }]) {
+    assert.throws(() => new WorkerChoices(dir).set(taskId, 'phase/a', choice), /Unsupported Codex/)
+    await assert.rejects(request('plan.update', { taskId, plan: {
+      goal: 'Feature', approach: 'Check', prs: [], tests: [], phases: [
+        { id: 'a', title: 'Work', execution: { ...choice, reason: 'Test' } },
+      ],
+    } }), /Unsupported Codex/)
+  }
+  assert.equal(shells.length, 0)
+})
+
+test('Tree revises multiple plans in one paste only after all revisions and the main destination are verified', async t => {
+  const { taskId, api, plan, shells, show } = await workspace(t)
+  const { sessionId } = await request('tab.create', { taskId })
+  shells[0].process = 'codex'
+  await request('layout.snapshot', {})
+  const own = await request('plan.update', { taskId: api.id, plan: { goal: 'API', approach: 'Store', tests: [], prs: [] } })
+  assert.deepEqual((await show()).nodes.find(n => n.id === api.id).ownPlan, { id: own.id, revision: own.revision })
+  const batch = [plan, own].map(p => ({ taskId: p.taskId, planId: p.id, revision: p.revision, sessionId,
+    comments: [{ section: 'task/' + api.id, title: 'API', quote: 'Text', body: 'Fix ' + p.goal, revision: p.revision }] }))
+  await assert.rejects(request('plan.revise', [batch[0], { ...batch[1], revision: 10 }]), /plan changed/)
+  await assert.rejects(request('plan.revise', [batch[0], { ...batch[1], sessionId: 'other' }]), /워크스페이스/)
+  assert.deepEqual(shells[0].writes, [])
+  await request('plan.revise', batch)
+  assert.equal(shells[0].writes.length, 1)
+  assert.match(shells[0].writes[0], /Munni 계획 수정 요청.*munni plan update.*Fix Save settings.*Fix API/s)
+  assert.deepEqual(await request('plan.show', { taskId }), plan)
+})
+
+test('Tree implementation sends the selected revision and launch instructions only to the idle main agent', async t => {
+  const { taskId, api, plan, shells } = await workspace(t)
+  const { sessionId } = await request('tab.create', { taskId })
+  const child = await request('tab.create', { taskId: api.id })
+  shells[0].process = 'claude'
+  shells[1].process = 'codex'
+  await request('layout.snapshot', {})
+  const req = { taskId, planId: plan.id, sessionId, revision: plan.revision }
+  await assert.rejects(request('plan.implement', { ...req, planId: 'other' }), /plan changed/)
+  await assert.rejects(request('plan.implement', { ...req, revision: 2 }), /plan changed/)
+  await assert.rejects(request('plan.implement', { ...req, sessionId: child.sessionId }), /main Codex/)
+  assert.deepEqual(shells[1].writes, [])
+  assert.deepEqual(shells[0].writes, [])
+  await request('plan.implement', req)
+  await assert.rejects(request('plan.implementAssigned', req), /already sent/)
+  assert.equal(shells[0].writes.length, 1)
+  const prompt = shells[0].writes[0]
+  assert.match(prompt, /^\x1b\[200~Munni 계획대로 구현 요청.*munni plan show.*munni plan confirm.*munni plan launch.*추론 수준.*\x1b\[201~\r$/s)
+  assert.ok(prompt.includes('munni plan confirm ' + taskId + ' --revision ' + plan.revision))
+  assert.deepEqual(await request('plan.show', { taskId }), plan)
+})
+
 test('a real zsh command and interactive consent prompt notify the correct Munni workspace', {
   skip: !existsSync('/bin/zsh'), timeout: 12000,
 }, async t => {
@@ -2003,6 +2273,170 @@ test('a real zsh command and interactive consent prompt notify the correct Munni
   assert.doesNotMatch(JSON.stringify(events), /printf|Allow this test/)
   await write('exit 0\r')
   await waitFor(() => exited)
+})
+
+test('Tree implementation binds the reviewed phases once, gates both launch and dispatch, and delivers the original document', async (t) => {
+  const { dir, shells, last } = fixture(t)
+  const { id: taskId } = await request('task.create', { title: 'Goal', projectId: dir })
+  const main = await request('tab.create', { taskId })
+  process.env.MUNNI_SESSION_ID = main.sessionId
+  shells[0].process = 'codex'
+  await request('layout.snapshot', {})
+  const phases = ['read', 'write', 'api', 'client', 'worker'].map((id, index) => ({
+    id,
+    title: String(index + 1).padStart(2, '0') + ' · ' + id,
+    summary: 'Summary ' + id,
+    implementation: '## 구현 계획\n원문 ' + id + '\n\n#### 상세 구현\n세부\x1b[201~\x9b',
+    execution: { model: 'gpt-6.2-astra', effort: 'high', reason: id },
+    commitIds: ['commit-' + id],
+    testIds: index === 2 ? ['unit', 'flow', 'local'] : [],
+  }))
+  const plan = {
+    goal: 'Clean input',
+    phases,
+    approach:
+      '작업 순서 · 읽기(01)와 쓰기(02)는 병행한다. 이후 API(03)를 정한다. 화면(04)과 워커(05)를 병렬로 수정한다.',
+    prs: [
+      {
+        id: 'pr',
+        title: 'PR',
+        purpose: 'Purpose',
+        scope: 'Scope',
+        commits: phases.map((p) => ({
+          id: p.commitIds[0],
+          message: p.title,
+          purpose: p.summary,
+          plannedFiles: [p.id + '.ts'],
+          changes: [p.implementation],
+        })),
+      },
+    ],
+    tests: ['unit', 'flow', 'local'].map((id) => ({
+      id,
+      name: id,
+      type: 'Check',
+      level: id === 'flow' ? 'integration' : 'unit',
+      commitId: id === 'local' ? undefined : 'commit-api',
+      purpose: 'why',
+      given: 'condition',
+      when: 'action',
+      then: 'expectation',
+    })),
+  }
+  const draft = await request('plan.update', { taskId, plan, reason: 'earlier-deleted-text' })
+  const implement = { taskId, planId: draft.id, revision: draft.revision, sessionId: main.sessionId }
+  await request('plan.implementAssigned', implement)
+  const prompt = shells[0].writes[0]
+  assert.match(prompt, /--assign.*plan dispatch/s)
+  const dependencies = JSON.parse(prompt.match(/--dependencies '([^']+)'/)[1])
+  assert.deepEqual(dependencies, { read: [], write: [], api: ['read', 'write'], client: ['api'], worker: ['api'] })
+  const prepare = (revision, map) =>
+    planCommand('confirm', [
+      taskId,
+      '--revision',
+      String(revision),
+      '--assign',
+      '--json',
+      ...(map ? ['--dependencies', JSON.stringify(map)] : []),
+    ])
+  await assert.rejects(prepare(draft.revision), /dependencies/)
+  await assert.rejects(prepare(draft.revision, { ...dependencies, api: ['client'] }), /cycle/)
+  assert.equal((await request('task.list', {})).length, 1)
+  await prepare(draft.revision, dependencies)
+  const assigned = last()
+  assert.equal(assigned.status, 'confirmed')
+  assert.equal(assigned.revision, draft.revision + 1)
+  assert.equal(assigned.workers.length, 5)
+  assert.equal(assigned.tests.length, 3)
+  assert.deepEqual(assigned.phases[2].testIds, ['unit', 'local'])
+  assert.deepEqual(
+    assigned.phases.map((p) => p.implementation),
+    phases.map((p) => p.implementation)
+  )
+  assert.deepEqual(assigned.workers[2].files, ['api.ts'])
+  await assert.rejects(prepare(draft.revision, dependencies), /current revision/)
+  await prepare(assigned.revision)
+  assert.deepEqual(last(), assigned)
+  assert.equal((await request('task.list', {})).length, 6)
+  const [a, b, c, d, e] = assigned.phases.map((p) => p.taskId)
+  const ctx = await request('work.show', { taskId: c })
+  assert.equal(ctx.checks.find((t) => t.id === 'flow').taskId, taskId)
+  assert.equal(ctx.checks.find((t) => t.id === 'local').taskId, c)
+  const launch = async (id) => {
+    await planCommand('launch', [taskId, id, '--revision', String(assigned.revision), '--json'])
+    shells.at(-1).process = 'codex'
+    return last()
+  }
+  const finish = (id) => request('task.update', { taskId: id, revision: 1, patch: { status: 'completed' } })
+  const dispatch = (id, sessionId) =>
+    planCommand('dispatch', [
+      taskId,
+      id,
+      '--session',
+      sessionId,
+      '--revision',
+      String(assigned.revision),
+      '--json',
+    ])
+  await launch(a)
+  await launch(b)
+  await assert.rejects(launch(c), /선행 작업/)
+  await finish(a)
+  await assert.rejects(launch(c), /선행 작업/)
+  await finish(b)
+  const api = await launch(c)
+  const shell = shells.at(-1)
+  await assert.rejects(dispatch(d, api.sessionId), /선행 작업/)
+  await assert.rejects(dispatch(c, main.sessionId), /terminal/)
+  await request('session.write', { sessionId: api.sessionId, data: 'typed draft' })
+  await assert.rejects(dispatch(c, api.sessionId), /input/)
+  await request('session.write', { sessionId: api.sessionId, data: '\x03' })
+  await dispatch(c, api.sessionId)
+  await assert.rejects(dispatch(c, api.sessionId), /worker agent/)
+  const input = shell.writes.at(-1)
+  assert.equal(input.match(/\x1b\[201~/g).length, 1)
+  assert.ok(!input.includes('\x9b'))
+  assert.ok(!input.includes('earlier-deleted-text'))
+  const { history, ...exact } = assigned
+  assert.deepEqual(JSON.parse(input.slice(6, -7).split('\n').at(-1)), exact)
+  await finish(c)
+  await launch(d)
+  await launch(e)
+  assert.equal(shells.length, 6)
+  const edited = await request('plan.update', { taskId, plan: { ...assigned, goal: 'A real edit' } })
+  assert.equal(edited.status, 'draft')
+  await assert.rejects(dispatch(c, api.sessionId), /confirmed/)
+})
+
+test('large plan pages preserve every character and refuse a stale continuation', async (t) => {
+  const { dir, last } = fixture(t)
+  const { workerPrompt } = require('../dist/runtime/server/plan-review')
+  const { id: taskId } = await request('task.create', { title: 'Large plan', projectId: dir })
+  const draft = await request('plan.update', {
+    taskId,
+    plan: {
+      goal: 'Long text',
+      approach: '기존 조건 𠮷'.repeat(12000),
+      phases: [],
+      prs: [],
+      tests: [],
+    },
+  })
+  const plan = await request('plan.confirm', { taskId, revision: draft.revision })
+  const prompt = workerPrompt(plan, 'child')
+  assert.match(prompt, /--page 1/)
+  const read = (page) =>
+    planCommand('show', [taskId, '--page', String(page), '--revision', String(plan.revision), '--json'])
+  let raw = ''
+  for (let page = 1; ; page++) {
+    await read(page)
+    raw += last().text
+    if (page === last().pages) break
+  }
+  const { history, ...original } = plan
+  assert.deepEqual(JSON.parse(raw), original)
+  await request('plan.update', { taskId, plan: { ...plan, approach: 'Updated' } })
+  await assert.rejects(read(1), /changed/)
 })
 
 test('partial and unreadable layout restores preserve the exact previous file on the next save', async t => {

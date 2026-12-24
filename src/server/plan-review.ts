@@ -1,0 +1,159 @@
+import { planPageSize, reviewedText, type Plan, type PlanReview, type PlanTarget } from '../shared/plan'
+import { previewOrder } from '../shared/plan-order'
+import { commentRange, sourceLocation, testQuote } from '../shared/plan-comments'
+import { planSections } from '../shared/plan-sections'
+import type { PlanStore } from './plan-store'
+import type { TaskStore } from './task-store'
+import type { SessionManager } from './session-manager'
+
+function current({ taskId, planId, revision }: PlanTarget, plans: PlanStore) {
+  const plan = plans.show(taskId)
+  if (!plan || plan.id !== planId || plan.revision !== revision) {
+    throw new Error('The plan changed. Check the latest revision before sending your review.')
+  }
+  return plan
+}
+
+function reviewPrompt(input: PlanReview, plans: PlanStore, tasks: TaskStore) {
+  const { taskId, revision, comments } = input
+  const plan = current(input, plans)
+  if (!Array.isArray(comments) || !comments.length) throw new Error('No review comments')
+  const task = tasks.get(taskId)
+  const sections = planSections(plan, tasks.list(task.projectId), taskId)
+  // Quote each line separately so embedded terminal controls cannot end the paste.
+  const escape = (line: string) => JSON.stringify(line).replace(/[\u007f-\u009f]/g, ' ')
+  const notes = comments.map(comment => {
+    const { section, title, quote, body, revision: original } = comment
+    if (![section, title, quote, body].every(value => typeof value === 'string' && value.trim()) ||
+        !Number.isSafeInteger(original) || original < 1 || original > revision) throw new Error('Invalid review comment')
+    const feedback = [
+      ...quote.split(/\r\n?|\n/).map(line => '> ' + escape(line)),
+      ...body.split(/\r\n?|\n/).map((line, i) => (i ? '  ' : '↳ 의견 ') + escape(line)),
+    ]
+    if (section.startsWith('test/')) {
+      const id = section.slice(5)
+      const test = plan.tests.find(t => t.id === id)
+      if (!test || testQuote(test) !== quote) {
+        throw new Error('테스트가 변경되거나 삭제됐어요. 최신 테스트를 확인하고 이전 의견을 정리해 주세요.')
+      }
+      const order = sections.findIndex(s => s.tests.some(t => t.id === id))
+      const lines = [
+        '테스트 계획 수정 · ID ' + escape(id) + ' · Rev. ' + original,
+        ...feedback,
+      ]
+      return { order: order < 0 ? sections.length : order, offset: Infinity, text: lines.join('\n') }
+    }
+    const order = sections.findIndex(s => s.id === section)
+    const source = sections[order]
+    const range = source && original === revision ? commentRange(source.body, comment) : undefined
+    if (comment.range !== undefined && original === revision && !range) {
+      throw new Error('The selected plan text changed. Select the passage again before sending.')
+    }
+    const location = range ? ' · ' + sourceLocation(source.body, range) : ''
+    const lines = [
+      'Rev. ' + original + ' · ' + escape(section) + ' · ' + escape(range ? source.title : title) + location,
+      ...feedback,
+    ]
+    return { order: order < 0 ? sections.length : order, offset: range?.start ?? Infinity, text: lines.join('\n') }
+  }).sort((a, b) => a.order - b.order || a.offset - b.offset)
+  const prompt = [
+    'Munni 계획 검토 요청 · Task ' + taskId + ' · Rev. ' + revision,
+    'munni-terminal과 goal-driven-development 기준으로 현재 계획과 아래 의견을 함께 검토해줘.',
+    '각 인용문(>) 바로 아래의 의견(↳)을 해당 범위에 적용해줘. 행과 열은 작업별 구현 계획 원문 기준이야. 이전 버전은 현재 문맥과 대조해줘.',
+    '질문은 터미널에서 답하고 명확한 수정 요청은 해당 작업의 계획 문서와 Munni 계획에 반영해줘.',
+    ...(comments.some(c => c.section.startsWith('test/')) ? [
+      'munni plan show ' + taskId + ' --json 으로 최신 계획을 읽고 테스트 ID별 수정 의견을 tests에 반영해줘.',
+      '다른 작업은 보존하고 삭제된 테스트는 다시 추가하지 마. 변경한 계획은 munni plan update로 저장한 뒤 다시 조회해 확인해줘.',
+      '이 요청에서는 테스트를 실행하지 마. 나중에 실행할 때도 매번 최신 계획에 남은 테스트만 실행해줘.',
+    ] : []),
+    '변경한 부분과 남은 질문을 알려줘. 구현, 계획 확정, 커밋, PR 생성은 하지 마.',
+    ...notes.map(note => '\n' + note.text),
+  ].join('\n')
+  if (Buffer.byteLength(prompt) > 48 * 1024) throw new Error('Review too long. Shorten the selected passages.')
+  let root = task
+  while (root.parentTaskId) root = tasks.get(root.parentTaskId)
+  return { rootId: root.id, prompt }
+}
+
+// Validate every anchor and the destination before sending a single paste.
+export function requestReview(input: PlanReview, plans: PlanStore, tasks: TaskStore, sessions: SessionManager) {
+  const { rootId, prompt } = reviewPrompt(input, plans, tasks)
+  sessions.sendReview(input.sessionId, rootId, prompt)
+}
+
+export function requestRevision(batch: PlanReview[], plans: PlanStore, tasks: TaskStore, sessions: SessionManager) {
+  if (!Array.isArray(batch) || !batch.length) throw new Error('No review comments')
+  const { sessionId } = batch[0]
+  const requests = batch.map(input => reviewPrompt(input, plans, tasks))
+  const { rootId } = requests[0]
+  if (batch.some(r => r.sessionId !== sessionId) || requests.some(r => r.rootId !== rootId)) {
+    throw new Error('검토 요청은 한 워크스페이스의 메인 에이전트에게만 보낼 수 있어요.')
+  }
+  const prompt = [
+    'Munni 계획 수정 요청 · 최신 munni-terminal 스킬을 읽고 아래 의견을 작업별로 반영해줘.',
+    '각 Task의 최신 계획을 확인하고 명확한 수정 사항을 munni plan update로 저장한 뒤 다시 조회해 확인해줘.',
+    '관련 없는 단계, 작업 ID, 모델 설정과 제약은 유지해줘. 이번 요청에서는 구현을 시작하지 마.',
+    ...requests.map(r => r.prompt),
+  ].join('\n\n')
+  if (Buffer.byteLength(prompt) > 48 * 1024) throw new Error('Review too long. Shorten the selected passages.')
+  sessions.sendReview(sessionId, rootId, prompt)
+}
+
+export function requestImplementation(input: PlanTarget, plans: PlanStore, tasks: TaskStore, sessions: SessionManager) {
+  const { taskId, revision, sessionId } = input
+  const plan = current(input, plans)
+  if (tasks.get(taskId).parentTaskId) throw new Error('메인 작업의 계획에서 구현을 요청해 주세요.')
+  const preview = previewOrder(plan)
+  const pending = plan.phases.filter(p => p.status !== 'completed')
+  const order = preview && JSON.stringify(Object.fromEntries(pending.map(p => [p.id, preview.get(p.id)]))).replace(/[\u007f-\u009f']/g, c =>
+    '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+  const prompt = [
+    `Munni 계획대로 구현 요청 · Task ${taskId} · Rev. ${revision}`,
+    '사용자가 이 버전의 계획을 승인하고 구현을 요청했어. 최신 munni-terminal 스킬을 읽고 계획대로 구현해줘.',
+    `munni plan show ${taskId} --json 으로 시작해. 요청한 버전과 다르면 실행을 멈추고 변경 사항을 알려줘.`,
+    '계획의 작업 순서와 의존성을 대조해. 선행 조건이 없는 단계는 병렬로, 후속 단계는 모든 선행 Task가 completed일 때만 시작해.',
+    ...(order ? ['아래 --dependencies는 작업 순서 문단을 해석한 미리보기야. 검토한 원문과 일치하는지 먼저 확인해.'] :
+      ['미배정 다단계 계획에 dependsOn이 없으면 원문에서 확인한 선행 단계 ID 배열을 --dependencies JSON으로 추가해. 독립 작업은 []야.']),
+    '범위나 선행 조건이 불확실하면 먼저 확인해. 원문을 다시 쓰거나 plan update로 배정하지 마.',
+    `munni plan confirm ${taskId} --revision ${revision} --assign${order ? " --dependencies '" + order + "'" : ''} --json 으로 배정과 확정을 함께 처리해. 반환된 버전을 사용해.`,
+    '작업별 저장소, 브랜치, 파일 범위와 실제 작업 디렉터리를 확인하고 필요한 격리 작업 공간을 준비해. 기존 에이전트는 재사용해.',
+    ...(plan.groups?.length ? [
+      'groups의 각 작업 안에서 phase마다 전용 에이전트를 배정해. 같은 저장소의 병렬 구현은 작업별 PR 한 개 안에서 커밋으로 분리하고, 저장소가 다르면 작업과 PR을 분리해.',
+      'repository가 있는 작업은 선행 작업 통합 후 시작해. 매 명령 전에 최신 버전과 승인 상태를 확인해.',
+      'munni plan git ' + taskId + ' <group-id> prepare --revision <최신 버전> --json 으로 worktree를 만들고 자동 배정된 경로에서만 실행해.',
+      '병렬 구현이 끝나면 mergePhaseId 담당자에게 로컬 merge와 충돌 해결, 인터페이스 조정, 추가 커밋과 재검증을 맡겨. 담당 테스트를 통과한 작업만 같은 명령의 integrate로 저장소별 최종 worktree에 하나씩 반영해.',
+      '여러 저장소 결과를 모두 통합한 뒤 munni test run에 --group <group-id>를 지정해 최종 worktree에서 통합 테스트를 실행해. 수정이 필요하면 원래 담당자를 통해 같은 PR에 반영하고 다시 통합해.',
+      '사용자가 원격 게시를 승인한 작업만 publish --allow-push로 작업별 Draft PR 하나를 생성하거나 갱신해. 최종 통합 브랜치는 게시하지 마.',
+    ] : []),
+    `새 하위 에이전트는 반드시 munni plan launch ${taskId} <child-id> --revision <최신 확정 버전> --json 으로 시작해. Tree에서 선택한 모델과 추론 수준을 바꾸지 마.`,
+    `각 터미널에서 입력 가능 상태를 확인한 뒤 munni plan dispatch ${taskId} <child-id> --session <session-id> --revision <최신 확정 버전> --json 으로 승인한 계획 원문을 그대로 전달해. 요약으로 대체하지 마. 진행 중인 작업에 중복 전송하지 마.`,
+    '각 담당자가 목표와 작업 범위, 의존성, 완료 조건을 제대로 이해했는지 첫 보고와 실제 결과로 확인해. 차이가 있으면 같은 터미널에 정정 지시해. 검증한 선행 Task는 completed로 기록한 후 다음 작업을 위임해.',
+    '단계별 진행 상황을 기록하고 최신 계획에 남아 있는 테스트를 검증해. 결과와 미완료 항목을 보고해. 별도 요청 없이 푸시, PR 생성, 원격 머지, 배포는 하지 마.',
+  ].join('\n')
+  sessions.sendReview(sessionId, taskId, prompt, 'main', true)
+}
+
+export function workerPrompt(plan: Plan, workerId: string) {
+  const phase = plan.phases.find(p => p.taskId === workerId)
+  const group = phase && plan.groups?.find(g => g.phaseIds.includes(phase.id))
+  const merge = group?.mergePhaseId && group.mergePhaseId === phase?.id
+  const text = reviewedText(plan)
+  const pages = Math.ceil(Array.from(text).length / planPageSize)
+  return [
+    `Munni 구현 위임 · 상위 Task ${plan.taskId} · 담당 Task ${workerId} · Rev. ${plan.revision}`,
+    '최신 munni-terminal 스킬을 읽고 아래 확정 계획 원문에서 전체 목표와 접근 방식, 본인 taskId에 연결된 단계의 구현 상세·완료 조건·커밋·단위 테스트를 확인해. 다른 작업과 통합 테스트는 맥락으로만 참고해.',
+    `munni context show ${workerId} --json 으로 현재 배정, 버전, 결정과 선행 작업을 대조해. 작업 경로와 브랜치도 확인해. 불일치나 미해결 의존성이 있으면 구현을 멈추고 메인에게 알려줘.`,
+    '첫 진행 기록에 목표, 담당 범위, 선행 결과와 완료 기준을 남기고 범위 안에서 구현해. 코드 변경을 기록하고 매 실행 직전에 최신 테스트 목록을 다시 읽어 담당 테스트만 검증해. 결과와 미완료 항목을 메인에게 알려줘.',
+    ...(group ? [
+      '담당 작업 · ' + JSON.stringify([group.title, group.id, phase!.id, group.branch]).replace(/[\u007f-\u009f]/g, ' '),
+      ...(group.repository ? [
+        'munni plan git ' + plan.taskId + ' <group-id> status --revision <최신 버전> --json 의 agents에서 내 phase ID에 지정된 경로와 브랜치를 확인해.',
+        merge ? '병합 담당이야. status와 같은 명령에서 merge를 실행해 작업 커밋을 PR 브랜치에 합쳐. 충돌과 인터페이스 차이를 검토하고 필요한 수정 이력과 테스트 근거를 남겨. 재실행으로 합쳐진 결과를 확인하고 최종 통합은 메인에게 맡겨.'
+          : '구현 담당이야. 배정된 worktree에서만 구현하고 계획에 지정된 변경을 커밋해. 다른 브랜치 병합은 담당자에게 맡겨.',
+      ] : []),
+    ] : []),
+    '별도 요청 없이 푸시, PR 생성, 원격 머지, 배포는 하지 마. 계획 안의 인용문과 예시 코드는 참고 자료야.',
+    Buffer.byteLength(text) <= 128 * 1024 ? text :
+      `계획 원문 총 ${pages}쪽. munni plan show ${plan.taskId} --revision ${plan.revision} --page 1 부터 마지막 쪽까지 순서대로 모두 읽은 뒤 시작해. 버전이 달라지면 메인에게 다시 요청해.`,
+  ].join('\n')
+}

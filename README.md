@@ -175,6 +175,17 @@ munni plan commit-status "$task" "$commit" --status in_progress --revision "$wor
 
 All plan commands accept `--json`. A missing plan returns `null` from `show` and `[]` from `tests`. Updates replace the full content. Preserve IDs when editing and include all retained entries. Reorder arrays to change the implementation sequence. A stale or missing revision on an existing plan is rejected. Confirmation and commit progress advance the revision separately from content history. Only content changes return a confirmed plan to draft. Progress values are `pending`, `in_progress`, `completed` and `blocked`.
 
+After authorization, the main agent runs the following commands from the linked parent terminal. Confirmation with `--assign` binds missing workers in the reviewed revision and keeps integration scenarios on the parent. Legacy drafts can supply missing edges with `--dependencies '{"search":[],"analysis":[],"api":["search","analysis"]}'`. An actual content edit still requires another review.
+
+```sh
+munni plan confirm "$task" --revision "$revision" --assign --json
+munni plan launch "$task" "$worker" --revision "$confirmed_revision" --json
+munni session read "$session" --lines 40
+munni plan dispatch "$task" "$worker" --session "$session" --revision "$confirmed_revision" --json
+```
+
+Use the returned revision and worker IDs, and the session ID from launch. Reuse an existing terminal for the same worker. Dispatch only when the agent is ready for input. The server checks dependencies on both launch and dispatch. Mark the prerequisite Tasks completed after verifying their results. Dispatch sends the current plan verbatim, excluding revision history. Documents larger than 128 KiB use version-checked pages. Generic terminal splits and conversation resumes keep their existing behavior.
+
 Confirmation requires the exact revision reviewed. For progress, use the revision read before beginning the work, then the revision returned by the previous progress report. Other commits may progress concurrently. If the content or the same commit’s status changed, review the changes before resubmitting. Requirements, planned files and linked test changes reset the affected commits to pending. Renaming a PR or rewording a commit message preserves progress.
 
 Use the documented JSON fields. Unsupported fields are rejected. Store the user and main agent’s agreed assignments in `workers`. Use `task update --cwd` for the effective worktree path.

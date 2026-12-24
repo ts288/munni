@@ -1,4 +1,5 @@
 import { createServer, type Socket } from 'node:net'
+import { launchWorker } from './worker-launch'
 import { constants, copyFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
@@ -10,10 +11,12 @@ import { AgentLinks } from './agent-links'
 import { Workspaces } from './workspaces'
 import { ConversationStore } from '../runtime/conversation-store'
 import { saveLayout } from '../runtime/layout-store'
+import { requestReview, requestRevision, requestImplementation } from './plan-review'
 import { PlanStore } from './plan-store'
 import { SessionManager } from './session-manager'
 import { WorkStore } from './work-store'
 import { TaskStore } from './task-store'
+import { WorkerChoices } from '../runtime/worker-choices'
 
 export function createTerminalServer(dataDirectory: string) {
   const info = { protocolVersion, buildVersion, pid: process.pid, startedAt: Date.now() }
@@ -85,6 +88,7 @@ export function createTerminalServer(dataDirectory: string) {
   }
   const tasks = new TaskStore(join(dataDirectory, 'tasks.json'))
   const plans = new PlanStore(join(dataDirectory, 'plans'), tasks, emit)
+  const choices = new WorkerChoices(dataDirectory)
   const work = new WorkStore(join(dataDirectory, 'work'), tasks, plans, emit)
   function checkWorker(id: string) {
     const parent = tasks.get(id).parentTaskId
@@ -233,8 +237,18 @@ export function createTerminalServer(dataDirectory: string) {
             return respond(work.evidence(request.params.taskId, request.params.seq))
           case 'test.record':
             return respond(work.record(request.params))
+          case 'plan.review':
+            return respond(requestReview(request.params, plans, tasks, sessions))
+          case 'plan.revise':
+            return respond(requestRevision(request.params, plans, tasks, sessions))
+          case 'plan.implement':
+          case 'plan.implementAssigned':
+            return respond(requestImplementation(request.params, plans, tasks, sessions))
           case 'plan.show':
             return respond(plans.show(request.params.taskId))
+          case 'plan.dispatch':
+          case 'plan.launch':
+            return respond(launchWorker(request, { layout, agents, sessions, tasks, plans, choices }))
           case 'plan.tests':
             return respond(plans.show(request.params.taskId)?.tests ?? [])
           case 'plan.update': {
@@ -334,6 +348,7 @@ export function createTerminalServer(dataDirectory: string) {
             try { work.remove(taskId) } catch (error) { console.error('Could not remove Task history', error) }
             // A failed cleanup cannot roll back the already committed Task deletion.
             try { plans.remove(taskId) } catch (error) { console.error('Could not remove Task plan', error) }
+            try { choices.remove(taskId) } catch (error) { console.error('Could not remove worker choices', error) }
             for (const session of linked) layout.assignTask(session.id, undefined)
             emit({ event: 'task.changed' })
             return respond()
