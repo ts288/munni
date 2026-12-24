@@ -8,6 +8,7 @@ import type {
 } from '../shared/types'
 import { Icon, IconButton } from './icons'
 import { useLayoutSync } from './useLayoutSync'
+import { useDev } from './useDev'
 import { DetailSidebar } from './Details'
 import { TreeView } from './TreeView'
 import { treeFeedback } from './plan-feedback'
@@ -190,6 +191,8 @@ export function App() {
   const integration = treeContext && !!inspectedId && work?.checks.some(c => c.level === 'integration' &&
     'integration:' + c.planTaskId === inspectedId) === true
   const group = treeContext ? treePlan?.plan?.groups?.find(g => 'group/' + g.id === inspectedId) : undefined
+  const devSelected = treeContext && !!treePlan?.plan?.dev && inspectedId === 'dev:' + work?.rootId
+  const dev = useDev(treePlan?.plan, devSelected, connected, sessions, work)
   const phase = planned.find(s => s.id === inspectedId)
   const assigned = treePlan?.plan?.phases?.find(p => 'phase/' + p.id === inspectedId)?.taskId
   const nodeId = treeContext ? (integration ? inspectedId!.slice('integration:'.length) : assigned ?? inspectedId) : taskId
@@ -453,7 +456,7 @@ export function App() {
             </div>
             {tree && activeTab && (work ? <TreeView key={selectionKey} tabId={activeTab.id} workspace={activeTab} connected={connected && loaded}
               reconnect={reconnect} resumableTasks={resumableTasks} reconnecting={reconnecting || connection === 'connecting' || (connected && !loaded)}
-              work={work} sessions={sessions} planned={planned} selected={integration || phase || group ? inspectedId! : selectedTask?.id ?? work.rootId}
+              work={work} sessions={sessions} planned={planned} devStatus={dev.label} selected={integration || phase || group || devSelected ? inspectedId! : selectedTask?.id ?? work.rootId}
               plan={treePlan?.plan} viewPlan={id => { inspect(id); switchView('panel') }}
               inspect={inspect} open={id => void selectSession(id, true)} /> :
               <div className="workspace-empty task-recovery">
@@ -532,7 +535,7 @@ export function App() {
       </Surface>
       <Surface slot={panelView ? centerSlot : rightSlot}>
         <DetailSidebar key={detailKey + '.' + selectedTask?.id + '.' + !!phase} preference={detailKey} work={work} node={selectedTask}
-          treePlan={treePlan} phase={phase} group={group}
+          treePlan={treePlan} phase={phase} group={group} devPanel={dev.panel}
           planNavigation={index >= 0 && work ? { order, index, inspect: id => {
             treeFeedback(work, treePlan?.plan).acknowledge(id)
             inspect(id)

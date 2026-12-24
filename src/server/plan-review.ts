@@ -5,6 +5,7 @@ import { planSections } from '../shared/plan-sections'
 import type { PlanStore } from './plan-store'
 import type { TaskStore } from './task-store'
 import type { SessionManager } from './session-manager'
+import { withLocalDev } from '../runtime/dev-link'
 
 function current({ taskId, planId, revision }: PlanTarget, plans: PlanStore) {
   const plan = plans.show(taskId)
@@ -99,6 +100,20 @@ export function requestRevision(batch: PlanReview[], plans: PlanStore, tasks: Ta
   sessions.sendReview(sessionId, rootId, prompt)
 }
 
+export function requestDevFix(input: PlanTarget & { body: string }, plans: PlanStore, tasks: TaskStore, sessions: SessionManager, directory: string) {
+  const plan = withLocalDev(directory, current(input, plans))
+  if (!plan?.dev || plan.status !== 'confirmed' || tasks.get(plan.taskId).parentTaskId ||
+      typeof input.body !== 'string' || !input.body.trim() || Buffer.byteLength(input.body) > 12000) {
+    throw new Error('확정된 상위 계획과 수정 요청 내용을 확인해 주세요.')
+  }
+  sessions.sendReview(input.sessionId, plan.taskId, [
+    'Munni Dev 환경 수정 요청 · Task ' + plan.taskId + ' · Rev. ' + plan.revision,
+    '최신 계획과 Dev 환경에서 발견한 문제를 확인하고 담당 에이전트와 함께 수정해줘.',
+    '해당 작업의 커밋과 검증 기록을 갱신한 뒤 로컬 병합과 통합 테스트를 다시 확인해. 원격 게시와 Dev 재배포는 사용자에게 맡겨.',
+    '사용자 의견 · ' + JSON.stringify(input.body.trim()).replace(/[\u007f-\u009f]/g, ' '),
+  ].join('\n'))
+}
+
 export function requestImplementation(input: PlanTarget, plans: PlanStore, tasks: TaskStore, sessions: SessionManager) {
   const { taskId, revision, sessionId } = input
   const plan = current(input, plans)
@@ -129,6 +144,7 @@ export function requestImplementation(input: PlanTarget, plans: PlanStore, tasks
     `각 터미널에서 입력 가능 상태를 확인한 뒤 munni plan dispatch ${taskId} <child-id> --session <session-id> --revision <최신 확정 버전> --json 으로 승인한 계획 원문을 그대로 전달해. 요약으로 대체하지 마. 진행 중인 작업에 중복 전송하지 마.`,
     '각 담당자가 목표와 작업 범위, 의존성, 완료 조건을 제대로 이해했는지 첫 보고와 실제 결과로 확인해. 차이가 있으면 같은 터미널에 정정 지시해. 검증한 선행 Task는 completed로 기록한 후 다음 작업을 위임해.',
     '단계별 진행 상황을 기록하고 최신 계획에 남아 있는 테스트를 검증해. 결과와 미완료 항목을 보고해. 별도 요청 없이 푸시, PR 생성, 원격 머지, 배포는 하지 마.',
+    ...(plan.dev ? ['통합 테스트 후 Tree의 Dev 환경 배포 및 테스트에서 사용자가 교체 대상을 검토할 수 있도록 안내해. 직접 컨테이너를 교체하지 마.'] : []),
   ].join('\n')
   sessions.sendReview(sessionId, taskId, prompt, 'main', true)
 }

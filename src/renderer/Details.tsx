@@ -88,7 +88,7 @@ export function StageSummary({ work, node, plan, integration, phase }: {
     next = 'Plan 탭 확인'
   } else if (plan && integration) {
     current = '통합 테스트'
-    next = unchecked ? unchecked.name + ' 실행' : '통합 테스트 결과 확인'
+    next = unchecked ? unchecked.name + ' 실행' : plan.dev ? 'Dev 환경 배포 및 테스트' : '통합 테스트 결과 확인'
   } else if (plan && phase?.status === 'pending') {
     current = '하위 에이전트 배정 대기'
     next = plan.status === 'draft' ? '구현 계획 검토' : '하위 에이전트 배정'
@@ -142,6 +142,7 @@ interface Props {
   collapse: () => void
   centered?: boolean
   group?: PlanGroup
+  devPanel?: ReactNode
   treePlan?: ReturnType<typeof usePlan>
   phase?: PlanSection
   planNavigation?: PlanNavigationProps
@@ -151,10 +152,10 @@ interface Props {
 export function DetailSidebar({ collapse, centered, ...props }: Props) {
   return <aside className="sidebar detail-sidebar" aria-label="Task details">
     {!centered && <div className="section-bar">
-      <h2 className="region-heading">{props.integration ? 'integration' : props.tree ? 'node' : 'task'}</h2>
+      <h2 className="region-heading">{props.devPanel ? 'Dev' : props.integration ? 'integration' : props.tree ? 'node' : 'task'}</h2>
       <IconButton icon="right" label="Hide right sidebar" aria-expanded={true} onClick={collapse} />
     </div>}
-    <DetailContent centered={centered} {...props} />
+    {props.devPanel || <DetailContent centered={centered} {...props} />}
   </aside>
 }
 

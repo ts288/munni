@@ -1,8 +1,51 @@
+import type { Plan } from './plan'
+import type { Work } from './work'
+
 export interface DevPlan {
   project: string
   composeFile: string
   services: { name: string; worktree: string; paths?: string[] }[]
   scenarios: string[]
+}
+
+export type DevAction = 'inspect' | 'deploy' | 'logs' | 'verify' | 'manual'
+
+export interface DevInput {
+  taskId: string
+  planId: string
+  revision: number
+  action: DevAction
+  preview?: string
+  initial?: string[]
+  service?: string
+  scenario?: number
+  checked?: boolean
+}
+
+export interface DevContainer {
+  name: string
+  health: 'healthy' | 'running' | 'starting' | 'unhealthy' | 'stopped' | 'missing'
+  image?: string
+}
+
+export interface DevService extends DevContainer {
+  change: 'same' | 'source' | 'image' | 'missing' | 'unknown' | 'workspace'
+  owner?: string
+  builtAt?: number
+  failure?: string
+}
+
+export interface DevStatus {
+  taskId: string
+  planId: string
+  revision: number
+  label: string
+  preview: string
+  services: DevService[]
+  retained: DevContainer[]
+  checks: boolean[]
+  logs?: { service: string; text: string }
+  notice?: string
 }
 
 function fields(value: unknown, allowed: string[]) {
@@ -43,4 +86,29 @@ export function parseDevPlan(raw: unknown): DevPlan {
   const scenarios = dev.scenarios === undefined ? [] : dev.scenarios
   if (!Array.isArray(scenarios)) throw new Error('dev.scenarios에는 목록이 필요해요.')
   return { project, composeFile, services, scenarios: scenarios.map(s => text(s, 'scenarios')) }
+}
+
+export function deployTargets(services: DevService[], initial: string[] = []) {
+  return services.filter(s => s.change === 'unknown' ? initial.includes(s.name) : s.change !== 'same')
+}
+
+export function readyForChecks(services: DevService[]) {
+  return services.length > 0 && services.every(s => s.change === 'same' && !s.failure &&
+    (s.health === 'healthy' || s.health === 'running'))
+}
+
+export function devBlocker(plan: Plan, work: Work) {
+  if (plan.status !== 'confirmed' || work.rootId !== plan.taskId) return '상위 작업의 계획을 먼저 확정해 주세요.'
+  for (const phase of plan.phases) {
+    const task = work.nodes.find(n => n.id === phase.taskId)
+    if ((phase.taskId ? task?.status : phase.status) !== 'completed') return '작업 완료 대기 · ' + phase.title
+  }
+  for (const worker of plan.workers) {
+    if (!work.nodes.some(n => n.id === worker.taskId && n.status === 'completed')) return '작업 완료 대기 · ' + worker.role
+  }
+  for (const test of plan.tests) {
+    if (!work.checks.some(c => c.id === test.id && c.planTaskId === plan.taskId && c.status === 'passed')) {
+      return '테스트 통과 대기 · ' + test.name
+    }
+  }
 }

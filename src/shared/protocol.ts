@@ -29,6 +29,7 @@ export interface Methods {
   'work.add': [Note, Activity]
   'work.evidence': [{ taskId: string; seq: number }, Evidence]
   'test.record': [TestReport, Activity]
+  'plan.devFix': [import('./plan').PlanTarget & { body: string }, undefined]
   'plan.review': [import('./plan').PlanReview, undefined]
   'plan.revise': [import('./plan').PlanReview[], undefined]
   'plan.implement': [import('./plan').PlanTarget, undefined]

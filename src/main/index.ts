@@ -3,6 +3,10 @@ import type { PageTarget, PaneLink, PaneSplit, TerminalInput } from '../shared/t
 import { createLinkedTask, linkTask } from '../shared/task-link'
 import { Worktrees } from './git'
 import type { PlanReview, PlanTarget, TestRemoval } from '../shared/plan'
+import type { DevInput } from '../shared/dev'
+import { DevManager } from './dev'
+import { runDev } from './plan-dev'
+import { withLocalDev } from '../runtime/dev-link'
 import { removePlanTest } from './plan-tests'
 import { dataDirectory } from '../runtime/paths'
 import type { WorkerExecution } from '../shared/worker-execution'
@@ -265,6 +269,9 @@ function start(launchInfo?: unknown) {
     handle<[string]>('work:show', taskId => client.request('work.show', { taskId }))
     handle<[string, number]>('work:evidence', (taskId, seq) => client.request('work.evidence', { taskId, seq }))
     const choices = new WorkerChoices(dataDirectory())
+    const dev = new DevManager(dataDirectory())
+    handle<[DevInput]>('plan:dev', input => runDev(client.request.bind(client), dev, input))
+    handle<[PlanTarget & { body: string }]>('plan:devFix', input => client.request('plan.devFix', input))
     handle<[string]>('plan:choices', taskId => choices.read(taskId))
     handle<[string, string, WorkerExecution | null]>('plan:choose', (taskId, key, value) => choices.set(taskId, key, value))
     handle<[PlanReview]>('plan:review', request => client.request('plan.review', request))
@@ -279,7 +286,7 @@ function start(launchInfo?: unknown) {
     // An older, protocol-compatible daemon cannot prepare or dispatch a plan.
     handle<[PlanTarget]>('plan:implement', request => client.request('plan.implementAssigned', request))
     handle<[TestRemoval]>('plan:removeTest', request => removePlanTest(client.request.bind(client), request))
-    handle<[string]>('plan:show', taskId => client.request('plan.show', { taskId }))
+    handle<[string]>('plan:show', async taskId => withLocalDev(dataDirectory(), await client.request('plan.show', { taskId })))
     handle('task:list', async () => {
       try { return await client.request('workspace.list', undefined) }
       catch (error) {

@@ -2439,6 +2439,134 @@ test('large plan pages preserve every character and refuse a stale continuation'
   await assert.rejects(read(1), /changed/)
 })
 
+test('group planning, worktree handoff, merge, integration test and Dev guards share the approved plan', async t => {
+  const { execFileSync } = require('node:child_process')
+  const { runDev } = require('../dist/runtime/main/plan-dev')
+  const { testCommand } = require('../dist/runtime/cli/test-results')
+  const { dir, shells, last } = fixture(t)
+  const repository = join(dir, 'repo')
+  const worktree = join(dir, 'combined')
+  mkdirSync(repository)
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
+  git(repository, 'init', '-b', 'main')
+  for (const [name, value] of Object.entries({ 'user.name': 'Test', 'user.email': 'test@example.invalid',
+    'core.hooksPath': '/dev/null', 'commit.gpgsign': 'false' })) git(repository, 'config', name, value)
+  git(repository, 'commit', '--allow-empty', '-m', 'base')
+  const { id: taskId } = await request('task.create', { title: 'App', projectId: repository })
+  const main = await request('tab.create', { taskId })
+  process.env.MUNNI_SESSION_ID = main.sessionId
+  shells[0].process = 'codex'
+  await request('layout.snapshot', {})
+  const phases = ['api', 'ui', 'join'].map(id => ({ id, title: 'Task ' + id, summary: 'Details ' + id,
+    commitIds: ['c-' + id], dependsOn: id === 'join' ? ['api', 'ui'] : [], testIds: id === 'api' ? ['unit'] : [],
+    execution: { model: 'gpt-6.3-astra', effort: id === 'join' ? 'xhigh' : 'high', reason: id } }))
+  const group = { id: 'save', title: '저장', repository, worktree, base: 'main', branch: 'feature/save',
+    phaseIds: ['api', 'ui', 'join'], mergePhaseId: 'join', prId: 'pr-save' }
+  const dev = { project: 'dev', composeFile: join(dir, 'compose.yaml'),
+    services: [{ name: 'api', worktree, paths: ['api'] }], scenarios: ['저장 결과 확인'] }
+  const plan = { goal: 'Save', approach: 'Review', phases, groups: [group], dev,
+    prs: [{ id: group.prId, title: '[FEAT] 저장 기능 추가', purpose: 'Save', scope: 'App',
+      commits: phases.map(p => ({ id: p.commitIds[0], message: p.title, purpose: p.summary, changes: [p.title], plannedFiles: [p.id] })) }],
+    tests: ['unit', 'integration'].map(id => ({ id, name: id, type: id, level: id,
+      purpose: 'Save', given: 'input', when: 'submit', then: 'saved' })) }
+  const update = changes => request('plan.update', { taskId, plan: { ...plan, ...changes } })
+  await assert.rejects(update({ groups: [{ ...group, mergePhaseId: undefined }] }), /merge phase/)
+  await assert.rejects(update({ phases: [...phases.slice(0, 2), { ...phases[2], dependsOn: ['ui'] }] }), /depend on every/)
+  await assert.rejects(update({ groups: [group, { id: 'second', title: 'other', phaseIds: ['api'] }] }), /repeated/)
+  await assert.rejects(update({ dev: { ...dev, services: [{ name: 'api', worktree: repository }] } }), /최종 통합/)
+  await assert.rejects(update({ phases: phases.map(p => p.id === 'api' ? { ...p, commitIds: [] } : p) }), /PR commit/)
+  const downstream = { id: 'later', title: '후속 작업', dependsOn: ['api'] }
+  await assert.rejects(update({ phases: [...phases, downstream] }), /merged result/)
+  const draft = await update({})
+  const target = { taskId, sessionId: main.sessionId, planId: draft.id, revision: draft.revision }
+  await request('plan.implementAssigned', target)
+  assert.match(shells[0].writes[0], /prepare.*mergePhaseId.*integrate.*Dev 환경 배포 및 테스트/s)
+  const approved = await request('plan.confirmAssigned', { taskId, revision: draft.revision })
+  const { revision } = approved
+  assert.deepEqual(approved.groups, [group])
+  assert.deepEqual(approved.dev, dev)
+  const [a, b, m] = approved.phases.map(p => p.taskId)
+  assert.deepEqual(approved.workers[2].dependsOn, [a, b])
+  const launch = id => planCommand('launch', [taskId, id, '--revision', String(revision), '--json'])
+  const action = async (name, rev = revision) => {
+    await planCommand('git', [taskId, group.id, name, '--revision', String(rev), '--json'])
+    return last()
+  }
+  await assert.rejects(action('prepare', 1), /확정/)
+  await assert.rejects(launch(a), /prepare/)
+  await assert.rejects(action('publish'), /allow-push/)
+  const marker = join(dir, 'must-not-run')
+  const command = [process.execPath, '-e', 'require("node:fs").writeFileSync(process.argv[1], "ran")', marker]
+  await assert.rejects(testCommand('run', [taskId, 'unit', '--revision', String(revision), '--json', '--', ...command]), /prepare/)
+  assert.equal(existsSync(marker), false)
+  const setup = await action('prepare')
+  assert.equal(new Set(Object.values(setup.agents).map(a => a.worktree)).size, 3)
+  assert.equal((await action('prepare')).agents.api.worktree, setup.agents.api.worktree)
+  git(setup.agents.api.worktree, 'switch', '-c', 'unrelated')
+  await assert.rejects(launch(a), /브랜치/)
+  git(setup.agents.api.worktree, 'switch', setup.agents.api.branch)
+  await launch(a)
+  assert.equal(shells[1].options.cwd, setup.agents.api.worktree)
+  shells[1].process = 'codex'
+  const worker = last()
+  const bind = cwd => request('agent.bind', { ...worker, provider: 'codex', conversationId: 'worker-api', source: 'startup', cwd })
+  await bind(repository)
+  const dispatch = () => request('plan.dispatch', { taskId, workerId: a, revision, link: main, sessionId: worker.sessionId })
+  assert.equal((await request('session.list')).find(s => s.id === worker.sessionId).agentCwd, repository)
+  await assert.rejects(dispatch(), /worktree/)
+  assert.equal(shells[1].writes.length, 0)
+  await bind(setup.agents.api.worktree)
+  await dispatch()
+  assert.equal(shells[1].writes.length, 1)
+  await assert.rejects(launch(m), /선행/)
+  const finish = async id => {
+    const { task } = await request('task.show', { taskId: id })
+    return request('task.update', { taskId: id, patch: { status: 'completed' }, revision: task.revision })
+  }
+  for (const [phase, id] of [['api', a], ['ui', b]]) {
+    const cwd = setup.agents[phase].worktree
+    writeFileSync(join(cwd, phase), phase)
+    git(cwd, 'add', phase)
+    git(cwd, 'commit', '-m', phase)
+    await finish(id)
+  }
+  await assert.rejects(action('merge'), /테스트/)
+  await testCommand('run', [taskId, 'unit', '--revision', String(revision), '--json', '--', 'test', '-f', 'api'])
+  await launch(m)
+  assert.equal(last().effort, 'xhigh')
+  assert.equal(shells[2].options.cwd, setup.worktree)
+  assert.equal((await action('merge')).merged, true)
+  await assert.rejects(action('integrate'), /완료/)
+  await finish(m)
+  await action('integrate')
+  assert.equal(readFileSync(join(worktree, 'ui'), 'utf8'), 'ui')
+  assert.equal(existsSync(join(repository, 'api')), false)
+  const run = rev => runDev(request, { run: async () => 'verified' }, { ...target, action: 'deploy', revision: rev })
+  await assert.rejects(run(1), /최신/)
+  await assert.rejects(run(revision), /테스트/)
+  await testCommand('run', [taskId, 'integration', '--group', group.id, '--revision', String(revision),
+    '--json', '--', 'test', '-f', 'ui'])
+  assert.equal(last().run.cwd, worktree)
+  assert.equal((await action('integrate')).changed, false)
+  assert.equal(await run(revision), 'verified')
+  await assert.rejects(action('cleanup'), /터미널/)
+  await request('plan.devFix', { ...target, revision, body: '다시 확인\x1b[201~' })
+  assert.match(shells[0].writes.at(-1), /Dev 환경 수정 요청.*다시 확인\\u001b/s)
+  writeFileSync(join(worktree, 'ui'), 'changed')
+  await assert.rejects(run(revision), /최종 worktree/)
+  writeFileSync(join(worktree, 'ui'), 'ui')
+  const gitOps = require('../dist/runtime/runtime/group-git')
+  const verify = gitOps.requireIntegrated
+  t.mock.method(gitOps, 'requireIntegrated', async (...args) => {
+    await verify(...args)
+    const { removePlanTest } = require('../dist/runtime/main/plan-tests')
+    await removePlanTest(request, { taskId, planId: draft.id, revision, testId: 'integration' })
+  })
+  await assert.rejects(testCommand('run', [taskId, 'integration', '--group', group.id, '--revision', String(revision),
+    '--json', '--', ...command]), /current plan revision/)
+  assert.equal(existsSync(marker), false)
+})
+
 test('partial and unreadable layout restores preserve the exact previous file on the next save', async t => {
   const { dir, restart } = fixture(t)
   const path = join(dir, 'layout.json')

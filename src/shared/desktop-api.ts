@@ -27,6 +27,8 @@ export interface MunniApi {
     show(taskId: string): Promise<Plan | null>
     review(request: PlanReview): Promise<void>
     revise(requests: PlanReview[]): Promise<void>
+    dev(input: import('./dev').DevInput): Promise<import('./dev').DevStatus>
+    devFix(request: PlanTarget & { body: string }): Promise<void>
     implement(request: PlanTarget): Promise<void>
     removeTest(request: TestRemoval): Promise<void>
   }

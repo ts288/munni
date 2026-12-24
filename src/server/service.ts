@@ -11,12 +11,13 @@ import { AgentLinks } from './agent-links'
 import { Workspaces } from './workspaces'
 import { ConversationStore } from '../runtime/conversation-store'
 import { saveLayout } from '../runtime/layout-store'
-import { requestReview, requestRevision, requestImplementation } from './plan-review'
+import { requestDevFix, requestReview, requestRevision, requestImplementation } from './plan-review'
 import { PlanStore } from './plan-store'
 import { SessionManager } from './session-manager'
 import { WorkStore } from './work-store'
 import { TaskStore } from './task-store'
 import { WorkerChoices } from '../runtime/worker-choices'
+import { removeDevLink } from '../runtime/dev-link'
 
 export function createTerminalServer(dataDirectory: string) {
   const info = { protocolVersion, buildVersion, pid: process.pid, startedAt: Date.now() }
@@ -237,6 +238,8 @@ export function createTerminalServer(dataDirectory: string) {
             return respond(work.evidence(request.params.taskId, request.params.seq))
           case 'test.record':
             return respond(work.record(request.params))
+          case 'plan.devFix':
+            return respond(requestDevFix(request.params, plans, tasks, sessions, dataDirectory))
           case 'plan.review':
             return respond(requestReview(request.params, plans, tasks, sessions))
           case 'plan.revise':
@@ -348,6 +351,7 @@ export function createTerminalServer(dataDirectory: string) {
             try { work.remove(taskId) } catch (error) { console.error('Could not remove Task history', error) }
             // A failed cleanup cannot roll back the already committed Task deletion.
             try { plans.remove(taskId) } catch (error) { console.error('Could not remove Task plan', error) }
+            try { removeDevLink(dataDirectory, taskId) } catch (error) { console.error('Could not remove Dev link', error) }
             try { choices.remove(taskId) } catch (error) { console.error('Could not remove worker choices', error) }
             for (const session of linked) layout.assignTask(session.id, undefined)
             emit({ event: 'task.changed' })

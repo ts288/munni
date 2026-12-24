@@ -26,6 +26,7 @@ type TreeProps = WorkProps & {
   workspace?: TerminalTab
   planned?: PlanSection[]
   plan?: Plan | null
+  devStatus?: string
   viewPlan: (id: string) => void
 }
 
@@ -294,9 +295,11 @@ function Branches({ parent, props, schedule }: { parent: WorkNode; props: Props;
   const testId = 'integration:' + parent.id
   const feedback = nodeFeedback(props, testId)
   const root = parent.id === work.rootId
+  const dev = root && !!props.plan?.dev
+  const devId = 'dev:' + parent.id
   const graph = schedule ?? executionRows(work.nodes.filter(n => n.parentTaskId === parent.id), [])
   const { rows } = graph
-  const tail = tests.length ? [testId] : []
+  const tail = [...(tests.length ? [testId] : []), ...(dev ? [devId] : [])]
   if (!rows.length && !tail.length) return null
   const branches = <TreeLinks edges={treeEdges(rows, tail)} selected={props.selected}>
     <BranchLevels schedule={graph} props={props} />
@@ -307,6 +310,14 @@ function Branches({ parent, props, schedule }: { parent: WorkNode; props: Props;
         <span className={tests.some(t => t.status === 'failed') ? 'failed' : passed === tests.length ? 'passed' : 'stale'}>
           {passed}/{tests.length} passed
         </span>
+      </button>
+    </div>}
+    {dev && <div className="tree-level">
+      <button type="button" className={'tree-node integration-node' + (props.selected === devId ? ' current' : '')}
+        data-row={rows.length + Number(!!tests.length)} data-step={devId}
+        aria-pressed={props.selected === devId} onClick={() => inspect(devId)}>
+        <Icon name="play" /><strong>Dev 환경 배포 및 테스트</strong>
+        {props.devStatus && <span className="node-info">{props.devStatus}</span>}
       </button>
     </div>}
   </TreeLinks>

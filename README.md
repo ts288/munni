@@ -272,6 +272,20 @@ munni test run TASK TEST --group GROUP --revision N --json -- COMMAND ARG
 - Each repository has one final integration checkout per plan. The CLI creates a separate PR branch per group and binds worker directories without revising the plan. Independent work can run concurrently. Prepare dependent groups after upstream integration. Use a preceding PR branch as the base for a stacked change.
 - The merge agent preserves worker commits and records conflict resolutions in the PR checkout. The main agent integrates completed groups locally in dependency order. After a conflict review both sides, finish the merge in the checkout named by the error, and repeat the interrupted action. Use `status` to verify the result.
 - Optional `publish --allow-push` on the same command updates the group branch on GitHub origin and creates or updates its PR via authenticated `gh`. Use it only with explicit permission. `cleanup` removes merged, clean, inactive implementation checkouts and retains branches, PR checkouts and final checkouts.
+- Configure `dev.project` with the existing Compose project, `dev.composeFile` with an absolute path and `dev.services` with only services eligible for replacement. Use a build context inside the corresponding final worktree. Include shared files in each affected service's optional `paths`, or omit paths to fingerprint the full context. Existing projects need at least one container. Docker and the Compose plugin must be available.
+- After integration tests, open **Dev 환경 배포 및 테스트**. Inspect service health and the proposed build and keep lists. Select first builds explicitly when there is no comparison record. **배포 실행** builds and replaces only the selected or changed services with `up --no-deps`. Review logs and recheck health before recording manual scenarios. If deployment stops halfway, completed replacements stay in place. Check the new preview before retrying. The panel can send a correction to the main agent. No production deployment is involved.
+
+### Connecting an existing ungrouped plan to Dev
+
+For a confirmed plan created before groups and Dev were available, run
+`munni plan dev-link <task-id> --revision <number> --file <dev.json>` after the tasks and tests pass.
+The file contains the same `project`, `composeFile`, `services` and `scenarios` as a plan's `dev` block.
+Omit `--file` to inspect the link. It applies only to that local plan revision. The reviewed plan, task assignments and test evidence remain unchanged.
+
+Use a Git checkout root for each Compose build context and a worktree root from the same repository for each target.
+Munni checks the linked branch and uses a separate Compose override for those build contexts. The original Compose file stays unchanged.
+Return to Tree to inspect the preview. The link command never builds images or replaces containers.
+
 ## Task tree and resumption
 
 - Switch between **Terminal**, **Tree** and **Panel** at the right end of the toolbar. **Panel** moves the current details into the center and keeps the live terminal on the right. Drag the divider to resize the terminal or collapse it to read the full document. Select **Terminal** to restore the original layout. A workspace remembers its selected view and terminal. Opening a worker with one live session takes you to that terminal, including a previously closed pane. Use the details icon to inspect it in place. If there are several matching sessions, pick one in the right panel.

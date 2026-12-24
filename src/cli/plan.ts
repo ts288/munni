@@ -1,4 +1,6 @@
 import { createReadStream } from 'node:fs'
+import { linkDev, withLocalDev } from '../runtime/dev-link'
+import { dataDirectory } from '../runtime/paths'
 import { planByteLimit, planPageSize, reviewedText } from '../shared/plan'
 import { parseFlows } from '../shared/plan-flow'
 import type { TaskStatus } from '../shared/types'
@@ -8,6 +10,7 @@ import { currentLink } from './caller'
 import { boolean, parse, parseRevision, readInput, request, string, UsageError } from './common'
 
 const planUsage = {
+  'dev-link': 'dev-link <task-id> --revision <number> [--file <dev.json>] [--json]\n  Read or attach local Dev settings to a completed plan without groups. Does not deploy or change the reviewed plan.',
   git: 'git <task-id> <group-id> prepare|status|merge|integrate|publish|cleanup --revision <number> [--allow-push] [--json]',
   show: 'show <task-id> [--json] [--page <number> --revision <number>]',
   dispatch: 'dispatch <task-id> <worker-id> --session <session-id> --revision <number> [--json]\n  Deliver the original reviewed plan to a ready worker from the parent terminal.',
@@ -33,6 +36,7 @@ export async function planCommand(command: string | undefined, args: string[]) {
     ...(progress ? { status: string } : {}),
     ...(command === 'confirm' ? { assign: boolean, dependencies: string } : {}),
     ...(command === 'git' ? { 'allow-push': boolean } : {}),
+    ...(command === 'dev-link' ? { file: string, revision: string } : {}),
     ...(command === 'dispatch' ? { session: string } : {}),
     ...(command === 'show' ? { page: string } : {}),
     ...(progress || ['git', 'show', 'confirm', 'launch', 'dispatch'].includes(command) ? { revision: string } : {}),
@@ -41,6 +45,15 @@ export async function planCommand(command: string | undefined, args: string[]) {
   if (positionals.length !== (command === 'git' ? 3 : progress || command === 'launch' || command === 'dispatch' ? 2 : 1)) throw new UsageError(help)
   const [taskId, itemId] = positionals
   const print = (value: unknown) => console.log(JSON.stringify(value, null, values.json ? undefined : 2))
+  if (command === 'dev-link') {
+    const revision = parseRevision(values.revision)
+    const plan = await request('plan.show', { taskId })
+    if (!plan || plan.revision !== revision) throw new UsageError('Plan changed. Check the current revision.')
+    if (typeof values.file !== 'string') return print(withLocalDev(dataDirectory(), plan)?.dev ?? null)
+    const raw = JSON.parse(await readInput(createReadStream(values.file)))
+    const work = await request('work.show', { taskId })
+    return print(await linkDev(dataDirectory(), plan, work, raw))
+  }
   if (command === 'git') {
     return print(await runGroupGit(taskId, itemId, positionals[2], parseRevision(values.revision), !!values['allow-push']))
   }

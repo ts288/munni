@@ -145,6 +145,33 @@ test('group toggles persist independently and preserve worker controls, feedback
   assert.doesNotMatch(render(), /data-step="task-a"/)
 })
 
+test('Dev follows all terminal steps or root integration checks exactly once, including without groups', t => {
+  const props = fixture()
+  const inspected = []
+  props.inspect = id => inspected.push(id)
+  props.devStatus = '준비 중'
+  const { render, click } = renderer(t, props)
+  assert.doesNotMatch(render(), /Dev 환경/)
+  props.plan.dev = {}
+  props.plan.phases[5].dependsOn = []
+  assert.deepEqual(treeEdges(rowsOf(props), ['dev:root']).slice(-2), [
+    { from: 'phase/free', to: 'dev:root' }, { from: 'group/ui', to: 'dev:root' },
+  ])
+  assert.match(render(), /data-row="2" data-step="dev:root".*Dev 환경 배포 및 테스트.*준비 중/)
+  props.work.checks.push({ level: 'integration', planTaskId: 'root', status: 'passed' })
+  assert.deepEqual(treeEdges(rowsOf(props), ['integration:root', 'dev:root']).at(-1),
+    { from: 'integration:root', to: 'dev:root' })
+  assert.match(render(), /Integration tests.*data-row="3" data-step="dev:root"/)
+  click('dev:root')
+  assert.deepEqual(inspected, ['dev:root'])
+  delete props.plan.groups
+  const legacy = render()
+  assert.doesNotMatch(legacy, /전체 펼치기|tree-group-toggle/)
+  assert.equal(legacy.match(/Dev 환경 배포 및 테스트/g).length, 1)
+  delete props.plan.dev
+  assert.doesNotMatch(render(), /dev:root/)
+})
+
 test('the selected group scopes the Plan, Tests and PR list while keeping stable phase IDs', () => {
   const { groupPlan } = require('../src/renderer/plan-tree')
   const { plan } = fixture()
