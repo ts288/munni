@@ -1,3 +1,108 @@
+export const taskStatuses = ['pending', 'in_progress', 'completed', 'blocked'] as const
+export type TaskStatus = typeof taskStatuses[number]
+
+export interface Task {
+  id: string
+  revision: number
+  projectId: string
+  parentTaskId: string | null
+  title: string
+  description: string
+  status: TaskStatus
+  workingDirectory: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export type TaskPatch = Partial<Pick<Task, 'title' | 'description' | 'status' | 'workingDirectory' | 'parentTaskId'>>
+export type TaskCreate = TaskPatch & { title: string; projectId?: string; from?: string }
+export type TaskView = Task & { effectiveWorkingDirectory: string }
+
+export type TaskSummary = Pick<TaskView, 'id' | 'title' | 'effectiveWorkingDirectory'>
+export type TaskChoice = TaskSummary & Pick<Task, 'projectId' | 'parentTaskId' | 'updatedAt' | 'status'> & {
+  openTabId?: string
+}
+export type WorkspaceResult = { tabId: string; restored: boolean; warnings: string[] }
+export type PaneLink = Pick<PaneInfo, 'sessionId' | 'paneId' | 'tabId'> & { agent?: AgentIdentity }
+
+export type AgentState = 'idle' | 'running' | 'waiting' | 'done'
+export type AgentSignal = 'submit' | 'permission' | 'stop' | 'interrupt'
+
+export interface TerminalSession {
+  id: string
+  paneId: string
+  name: string
+  agent?: 'codex' | 'claude'
+  agentState?: AgentState
+  agentVersion?: number
+  agentCwd?: string
+  initialCwd: string
+  taskId?: string
+  shell: string
+  pid: number
+  cols: number
+  rows: number
+  createdAt: number
+  processStatus: 'running' | 'exited'
+  exitCode: number | null
+}
+
+export const splitDirections = ['right', 'left', 'up', 'down'] as const
+export type SplitDirection = typeof splitDirections[number]
+export type Axis = 'horizontal' | 'vertical'
+
+export type PaneTree =
+  | { kind: 'terminal'; id: string; sessionId: string }
+  | { kind: 'split'; id: string; direction: Axis; first: PaneTree; second: PaneTree }
+
+// The protocol's "tab" is a workspace. A page is one tab in its terminal strip.
+// Older servers and saved layouts only have the pane tree.
+export type PageInfo = { id: string; name: string }
+export type TerminalPage = PaneTree & { page?: PageInfo }
+export type PageTarget = { tabId: string; pageId: string }
+
+export interface TerminalTab {
+  id: string
+  name: string
+  primarySessionId: string
+  taskId: string | null
+  pages: TerminalPage[]
+}
+
+export interface PaneInfo {
+  paneId: string
+  tabId: string
+  sessionId: string
+  taskId: string | null
+  name: string
+}
+
+export type CurrentPane = Omit<PaneInfo, 'tabId'> & {
+  tabId: string | null
+  initialCwd: string
+  taskCwd: string | null
+}
+
+export type TabInfo = { tabId: string; name: string; taskId: string | null; panes: PaneInfo[] }
+export type AgentIdentity = { provider: NonNullable<TerminalSession['agent']>; conversationId: string }
+export type AgentStart = AgentIdentity & {
+  sessionId: string; paneId: string; source?: 'startup' | 'resume' | 'clear' | 'fork' | 'compact'; cwd?: string
+}
+export type AgentResume = { status: 'restored' | 'conflict'; taskId: string }
+export type PairRequest = { provider: AgentIdentity['provider']; code: string; cwd: string; expiresAt: number }
+export type LayoutSnapshot = {
+  tabs: TerminalTab[]
+  sessions: TerminalSession[]
+  pairing?: PairRequest[]
+  resumableTasks?: string[]
+  incompleteRestore?: boolean
+}
+export type TerminalOptions = { name?: string; cwd?: string }
+export type TabCreate = TerminalOptions & { taskId?: string; fromCwd?: string }
+export type PaneTarget = { paneId: string } | { sessionId: string }
+export type PaneSplit = TerminalOptions & { target: PaneTarget; direction: SplitDirection; taskId?: string }
+export type LayoutFocus = { tabId: string; paneId?: string; taskId: string | null }
+
 export interface TerminalOutput {
   sessionId: string
   sequence: number

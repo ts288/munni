@@ -1,0 +1,87 @@
+import type {
+  Attachment, TerminalOutput, TerminalSession, TaskCreate, TaskPatch, TaskView, TaskStatus,
+  LayoutSnapshot, LayoutFocus, PaneInfo, PaneLink, CurrentPane, PageTarget, PaneSplit, TabCreate, TabInfo, TerminalOptions,
+  AgentSignal, AgentState, AgentIdentity, AgentStart, AgentResume, PairRequest, TaskChoice, WorkspaceResult,
+} from './types'
+
+export const protocolVersion = 3
+export interface ServerInfo {
+  protocolVersion: number
+  buildVersion: string
+  pid: number
+  startedAt: number
+}
+
+const restart = 'Stopping the server ends all sessions. Save your work, quit Munni, run npm run server:stop in the Munni project and reopen the app.'
+
+export function checkServer(info: ServerInfo | undefined) {
+  if (info?.protocolVersion !== protocolVersion) {
+    throw new Error(`Incompatible Munni server protocol (${info?.protocolVersion ?? 'unversioned'}, expected ${protocolVersion}). ${restart}`)
+  }
+  return info
+}
+
+export interface Methods {
+  'session.list': [undefined, TerminalSession[]]
+  'session.create': [TerminalOptions & { taskId?: string; openInGui?: boolean }, TerminalSession]
+  'session.rename': [{ sessionId: string; name: string }, undefined]
+  'session.read': [{ sessionId: string }, string]
+  'session.attach': [{ sessionId: string }, Attachment]
+  'session.detach': [{ sessionId: string }, undefined]
+  'session.write': [{ sessionId: string; data: string }, undefined]
+  'session.resize': [{ sessionId: string; cols: number; rows: number; width: number; height: number }, undefined]
+  'session.kill': [{ sessionId: string }, undefined]
+  'layout.snapshot': [{ watch?: boolean }, LayoutSnapshot]
+  'layout.openSession': [{ sessionId: string; tabId?: string }, PaneInfo]
+  'layout.reconnectTask': [{ taskId: string; tabId: string }, PaneInfo]
+  'workspace.list': [undefined, TaskChoice[]]
+  'workspace.open': [{ taskId: string }, WorkspaceResult]
+  'pane.list': [{ tabId?: string }, PaneInfo[]]
+  'pane.current': [{ sessionId: string; agent?: AgentIdentity }, CurrentPane]
+  'agent.lookup': [AgentIdentity, CurrentPane | null]
+  'agent.pair': [AgentIdentity & { cwd: string }, PairRequest]
+  'agent.accept': [{ link: PaneLink; code: string }, undefined]
+  'agent.signal': [AgentStart & { signal: AgentSignal }, undefined]
+  'agent.seen': [{ sessionId: string; version: number }, undefined]
+  'agent.bind': [AgentStart, AgentResume | undefined]
+  'agent.remember': [AgentIdentity & { taskId: string }, undefined]
+  'pane.split': [PaneSplit, PaneInfo]
+  'pane.focus': [{ paneId: string; reopen?: boolean }, boolean]
+  'pane.close': [{ paneId: string }, undefined]
+  'tab.list': [{ taskId?: string }, TabInfo[]]
+  'tab.create': [TabCreate, PaneInfo]
+  'tab.addPage': [TerminalOptions & { tabId: string }, PaneInfo]
+  'page.rename': [PageTarget & { name: string }, undefined]
+  'page.close': [PageTarget & { sessionIds: string[] }, undefined]
+  'tab.rename': [{ tabId: string; name: string }, undefined]
+  'tab.focus': [{ tabId: string }, boolean]
+  'tab.close': [{ tabId: string }, undefined]
+  'task.list': [{ projectId?: string }, TaskView[]]
+  'task.get': [{ taskId: string }, TaskView]
+  'task.show': [{ taskId: string }, { task: TaskView; children: TaskView[]; sessions: TerminalSession[] }]
+  'task.create': [TaskCreate & { link?: PaneLink }, TaskView]
+  'task.update': [{ taskId: string; patch: TaskPatch; revision?: number }, TaskView]
+  'task.delete': [{ taskId: string }, undefined]
+  'task.attach': [{ taskId: string; sessionId: string; link?: PaneLink }, undefined]
+  'task.detach': [{ taskId: string; sessionId: string }, undefined]
+  'server.info': [undefined, ServerInfo]
+  'server.stop': [undefined, undefined]
+}
+
+export type Request = {
+  [M in keyof Methods]: { id: number; method: M; params: Methods[M][0] }
+}[keyof Methods]
+
+export type Response =
+  | { id: number; ok: true; result?: unknown }
+  | { id: number; ok: false; error: string }
+
+export type ServerEvent =
+  | { event: 'task.changed' }
+  | { event: 'layout.changed' }
+  | ({ event: 'layout.focus' } & LayoutFocus)
+  | { event: 'agent.state'; workspace?: string; sessionId: string; paneId: string; agent: AgentIdentity['provider']; name: string; state: AgentState }
+  | { event: 'shell.state'; workspace?: string; sessionId: string; paneId: string; name: string; state: 'waiting' | 'done' }
+  | { event: 'session.created'; sessionId: string; openInGui?: boolean }
+  | { event: 'session.renamed' | 'session.exited' | 'session.removed'; sessionId: string }
+  | ({ event: 'session.output' } & TerminalOutput)
