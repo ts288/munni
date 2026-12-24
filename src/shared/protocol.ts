@@ -1,3 +1,4 @@
+import type { Plan, TestPlan } from './plan'
 import type {
   Attachment, TerminalOutput, TerminalSession, TaskCreate, TaskPatch, TaskView, TaskStatus,
   LayoutSnapshot, LayoutFocus, PaneInfo, PaneLink, CurrentPane, PageTarget, PaneSplit, TabCreate, TabInfo, TerminalOptions,
@@ -22,6 +23,13 @@ export function checkServer(info: ServerInfo | undefined) {
 }
 
 export interface Methods {
+  'plan.show': [{ taskId: string }, Plan | null]
+  'plan.tests': [{ taskId: string }, TestPlan[]]
+  'plan.update': [{ taskId: string; plan: unknown; reason?: string; link?: PaneLink }, Plan]
+  'plan.confirm': [{ taskId: string; revision: number }, Plan]
+  'plan.confirmAssigned': [{ taskId: string; revision: number; dependencies?: Record<string, string[]> }, Plan]
+  'plan.phaseStatus': [{ taskId: string; phaseId: string; status: TaskStatus; revision: number }, Plan]
+  'plan.commitStatus': [{ taskId: string; commitId: string; status: TaskStatus; revision: number }, Plan]
   'session.list': [undefined, TerminalSession[]]
   'session.create': [TerminalOptions & { taskId?: string; openInGui?: boolean }, TerminalSession]
   'session.rename': [{ sessionId: string; name: string }, undefined]

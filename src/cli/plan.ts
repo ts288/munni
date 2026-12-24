@@ -1,0 +1,94 @@
+import { createReadStream } from 'node:fs'
+import { planByteLimit, planPageSize, reviewedText } from '../shared/plan'
+import { parseFlows } from '../shared/plan-flow'
+import type { TaskStatus } from '../shared/types'
+import { linkedTask } from '../shared/task-link'
+import { currentLink } from './caller'
+import { boolean, parse, parseRevision, readInput, request, string, UsageError } from './common'
+
+const planUsage = {
+  show: 'show <task-id> [--json] [--page <number> --revision <number>]',
+  tests: 'tests <task-id> [--json]',
+  update: 'update <task-id> (--file <path> | --stdin) [--current] [--reason <text>] [--json]\n  Submit goal, approach, ordered phases, prs and tests. Use groups for review units and dev for the local Compose project. Include the latest revision when editing. Use --file - for stdin.\n  In the implementation string use ## sections, ### changes and #### Implementation Details for collapsible technical paragraphs.\n  For diagrams, pair @flow titles in pipeline.asIs and pipeline.toBe. Use one path per line (A -> B or A -> B | condition).',
+  confirm: 'confirm <task-id> --revision <number> [--assign [--dependencies <JSON phase ID map>]] [--json]',
+  'phase-status': 'phase-status <task-id> <phase-id> --status pending|in_progress|completed|blocked --revision <number> [--json]',
+  'commit-status': 'commit-status <task-id> <commit-id> --status pending|in_progress|completed|blocked --revision <number> [--json]',
+} as const
+
+export async function planCommand(command: string | undefined, args: string[]) {
+  if (!command || command === '--help') {
+    console.log('Usage: munni plan <command>\n\n' + Object.values(planUsage).join('\n'))
+    return
+  }
+  if (!Object.hasOwn(planUsage, command)) throw new UsageError('Unknown plan command. See munni plan --help.')
+  const help = `Usage: munni plan ${planUsage[command as keyof typeof planUsage]}`
+  const progress = command === 'commit-status' || command === 'phase-status'
+  const { values, positionals } = parse(args, {
+    help: boolean, json: boolean,
+    ...(command === 'update' ? { file: string, stdin: boolean, reason: string, current: boolean } : {}),
+    ...(progress ? { status: string } : {}),
+    ...(command === 'confirm' ? { assign: boolean, dependencies: string } : {}),
+    ...(command === 'show' ? { page: string } : {}),
+    ...(progress || ['show', 'confirm'].includes(command) ? { revision: string } : {}),
+  })
+  if (values.help) return console.log(help)
+  if (positionals.length !== (progress ? 2 : 1)) throw new UsageError(help)
+  const [taskId, itemId] = positionals
+  const print = (value: unknown) => console.log(JSON.stringify(value, null, values.json ? undefined : 2))
+  if (command === 'show') {
+    const plan = await request('plan.show', { taskId })
+    if (values.page === undefined && values.revision === undefined) return print(plan)
+    if (!plan || plan.revision !== parseRevision(values.revision)) throw new UsageError('Plan changed. Check the current revision.')
+    if (values.page === undefined) return print(plan)
+    const chars = Array.from(reviewedText(plan))
+    const page = Number(values.page)
+    const pages = Math.ceil(chars.length / planPageSize)
+    if (!Number.isSafeInteger(page) || page < 1 || page > pages) throw new UsageError('Invalid plan page')
+    const text = chars.slice((page - 1) * planPageSize, page * planPageSize).join('')
+    return values.json ? print({ page, pages, text }) : console.log(text)
+  }
+  if (command === 'tests') return print(await request('plan.tests', { taskId }))
+
+  let result
+  if (command === 'update') {
+    if (Boolean(values.stdin) === (values.file !== undefined)) throw new UsageError(help)
+    const file = values.file as string | undefined
+    const source = file === undefined || file === '-' ? process.stdin : createReadStream(file)
+    const raw = await readInput(source, planByteLimit)
+    let plan: unknown
+    try { plan = JSON.parse(raw) }
+    catch (error) { throw new UsageError(`Invalid plan JSON: ${(error as Error).message}`) }
+    // Check new diagrams even when connected to a compatible older server.
+    if (plan && typeof plan === 'object' && 'phases' in plan && Array.isArray(plan.phases)) {
+      for (const phase of plan.phases) {
+        const pair = phase?.pipeline
+        if (typeof pair?.asIs !== 'string' || typeof pair.toBe !== 'string') continue
+        try { parseFlows(pair) }
+        catch (error) { throw new UsageError(`Phase ${phase.id}: ${(error as Error).message}`) }
+      }
+    }
+    const link = values.current ? await currentLink() : undefined
+    if (link && await linkedTask(request, link) !== taskId) throw new UsageError('Link the intended Task to this terminal before publishing its plan.')
+    result = await request('plan.update', { taskId, plan, reason: values.reason as string | undefined, link })
+    if (link) {
+      try {
+        if (await linkedTask(request, link) !== taskId) throw new Error('The terminal link changed')
+      } catch (error) {
+        throw new Error(`Plan revision ${result.revision} was saved. Link unverified. ${(error as Error).message}`)
+      }
+    }
+  } else if (command === 'confirm') {
+    const revision = parseRevision(values.revision)
+    if (values.dependencies !== undefined && !values.assign) throw new UsageError(help)
+    const dependencies = typeof values.dependencies === 'string' ? JSON.parse(values.dependencies) : undefined
+    result = values.assign ? await request('plan.confirmAssigned', { taskId, revision, dependencies })
+      : await request('plan.confirm', { taskId, revision })
+  } else {
+    if (!values.status) throw new UsageError(help)
+    const change = { taskId, status: values.status as TaskStatus, revision: parseRevision(values.revision) }
+    result = command === 'phase-status' ? await request('plan.phaseStatus', { ...change, phaseId: itemId })
+      : await request('plan.commitStatus', { ...change, commitId: itemId })
+  }
+  if (values.json) print(result)
+  else console.log(`Plan ${result.id} · ${result.status} · revision ${result.revision}`)
+}

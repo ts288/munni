@@ -19,6 +19,7 @@ const { request } = require('../dist/runtime/cli/common')
 const { layoutCommand } = require('../dist/runtime/cli/layout')
 const { sessionCommand } = require('../dist/runtime/cli/session')
 const { taskCommand } = require('../dist/runtime/cli/task')
+const { planCommand } = require('../dist/runtime/cli/plan')
 const { sessionStart } = require('../dist/runtime/cli/resume')
 
 // Keep the real framing, handshake, handlers and stores. No user socket or login shell.
@@ -615,6 +616,33 @@ test('Tree reconnect resumes one saved conversation in its own tab and reuses pe
   assert.equal(shells.length, 3)
 })
 
+test('reconnected agents and old full-title tabs use plan captions across server restarts', async t => {
+  const { dir, shells, restart } = fixture(t)
+  const root = await request('task.create', { title: 'Parent', projectId: dir })
+  const title = '02 · 노트 분석 요청 직후부터 편집기에서 진행 상태를 표시한다'
+  const task = await request('task.create', { title, parentTaskId: root.id, projectId: dir })
+  await request('plan.update', { taskId: root.id, plan: {
+    goal: 'Analysis', approach: 'API then UI', tests: [], prs: [],
+    phases: [{ id: 'api', title: 'API' }, { id: 'ui', title, taskId: task.id, tabTitle: '노트 분석 추적' }],
+    workers: [{ taskId: task.id, role: 'UI' }],
+  } })
+  const { tabId } = await request('tab.create', { taskId: root.id })
+  await taskCommand('remember', [task.id, 'codex', 'ui-tab'])
+  const agent = await request('layout.reconnectTask', { tabId, taskId: task.id })
+  shells[1].process = 'codex'
+  await hook(agent, 'codex', 'ui-tab', 'resume')
+  const page = async () => (await request('layout.snapshot', {})).tabs[0].pages[1].page
+  assert.equal((await page()).name, '02 · 노트 분석 추적')
+  assert.equal(agent.name, title)
+  // Simulate a tab saved before short captions were supported.
+  await request('page.rename', { tabId, pageId: (await page()).id, name: title })
+  restart()
+  assert.equal((await page()).name, '02 · 노트 분석 추적')
+  await request('page.rename', { tabId, pageId: (await page()).id, name: '내 작업' })
+  restart()
+  assert.equal((await page()).name, '내 작업')
+})
+
 test('Tree reconnect never picks between multiple conversations or overwrites an existing shell', async t => {
   const { dir, shells } = fixture(t)
   const task = await request('task.create', { title: 'Parent', projectId: dir })
@@ -679,6 +707,34 @@ test('only a matching resume restores a saved conversation and changing conversa
   await hook(target, 'codex', 'same-id', 'resume')
   assert.equal(await active(), null)
   assert.ok(!readFileSync(join(dir, 'conversation-links.json'), 'utf8').includes(a.id))
+})
+
+test('protect unrelated assignments on resume, retain identity across terminal close, forget on explicit detach', async t => {
+  const { dir, shells } = fixture(t)
+  const a = await request('task.create', { title: 'A', projectId: dir })
+  const b = await request('task.create', { title: 'B', projectId: dir })
+  const first = await request('tab.create', { cwd: dir })
+  shells[0].process = 'codex'
+  await hook(first, 'codex', 'work', 'startup')
+  await request('task.attach', { taskId: a.id, sessionId: first.sessionId })
+  shells[0].exit({ exitCode: 0 })
+  const second = await request('tab.create', { taskId: b.id })
+  shells[1].process = 'codex'
+  const reply = await hook(second, 'codex', 'work', 'resume')
+  assert.match(reply.systemMessage, /another|already linked/)
+  assert.equal((await request('pane.current', { sessionId: second.sessionId })).taskId, b.id)
+  const agent = { provider: 'codex', conversationId: 'work' }
+  await assert.rejects(request('pane.current', { sessionId: second.sessionId, agent }), /already linked/)
+  await assert.rejects(request('plan.update', {
+    taskId: b.id, link: { ...second, agent }, plan: { goal: 'Wrong', approach: 'Wrong', prs: [], tests: [] },
+  }), /already linked/)
+  assert.equal(await request('plan.show', { taskId: b.id }), null)
+  await request('task.detach', { taskId: b.id, sessionId: second.sessionId })
+  await hook(second, 'codex', 'work', 'resume')
+  assert.equal((await request('pane.current', { sessionId: second.sessionId })).taskId, a.id)
+  await request('task.detach', { taskId: a.id, sessionId: second.sessionId })
+  await hook(second, 'codex', 'work', 'resume')
+  assert.equal((await request('pane.current', { sessionId: second.sessionId })).taskId, null)
 })
 
 test('returning to a shell expires the caller but the next conversation can replace its old context', async t => {
@@ -772,6 +828,59 @@ test('compatible legacy servers link the new Task and verify it without duplicat
   assert.equal(all.length, 2)
   await linkTask(legacy, next, all[1].id)
   assert.equal((await request('task.list', {})).length, 2)
+})
+
+test('linking an existing draft verifies the tab and refuses stale selections or reassignment', async t => {
+  const { dir, last } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  process.env.MUNNI_SESSION_ID = pane.sessionId
+  const first = await request('task.create', { projectId: dir, title: 'First' })
+  const second = await request('task.create', { projectId: dir, title: 'Second' })
+  const file = join(dir, 'draft.json')
+  const plan = { goal: 'Test', approach: 'Check', prs: [], tests: [] }
+  writeFileSync(file, JSON.stringify(plan))
+  await assert.rejects(planCommand('update', [first.id, '--current', '--file', file]), /Link the intended/)
+  assert.equal(await request('plan.show', { taskId: first.id }), null)
+  await request('plan.update', { taskId: first.id, plan })
+  await taskCommand('attach', [first.id, '--current'])
+  await layoutCommand('pane', 'current', ['--json'])
+  assert.equal(last().taskId, first.id)
+  await assert.rejects(taskCommand('attach', [second.id, '--current']), /already linked/)
+  await assert.rejects(request('task.attach', { taskId: second.id, sessionId: pane.sessionId, link: pane }), /already linked/)
+  await assert.rejects(request('task.create', { projectId: dir, title: 'Stale', link: { ...pane, tabId: 'stale' } }), /closed or moved/)
+  assert.equal((await request('task.list', {})).length, 2)
+  assert.equal((await request('plan.show', { taskId: first.id })).revision, 1)
+})
+
+test('CLI and RPC reject missing or stale revisions and retain test plans', async t => {
+  const { dir, last } = fixture(t)
+  await taskCommand('create', ['--title', 'API', '--project', dir, '--json'])
+  const { id } = last()
+  await assert.rejects(taskCommand('update', [id, '--status', 'completed']), /--revision/)
+  await taskCommand('update', [id, '--status', 'in_progress', '--revision', '1', '--json'])
+  assert.equal(last().revision, 2)
+  await assert.rejects(request('task.update', { taskId: id, patch: { status: 'completed' } }), /revision/)
+  await assert.rejects(taskCommand('update', [id, '--status', 'completed', '--revision', '1']), /revision/)
+  const path = join(dir, 'draft.json')
+  writeFileSync(path, JSON.stringify({
+    goal: 'Test', approach: 'Unit tests',
+    prs: [{ id: 'p', title: 'Add', purpose: 'Extend', scope: 'API', commits: [
+      { id: 'c', message: 'Add test', purpose: 'Check contract', changes: [], plannedFiles: [] },
+    ] }],
+    tests: [{ id: 't', name: '선택', type: 'unit', purpose: 'Check', given: 'input', when: 'run', then: 'pass', commitId: 'c' }],
+  }))
+  await planCommand('update', [id, '--file', path, '--json'])
+  assert.equal(last().revision, 1)
+  await planCommand('tests', [id, '--json'])
+  assert.equal(last()[0].name, '선택')
+  await assert.rejects(planCommand('confirm', [id]), /--revision/)
+  await assert.rejects(request('plan.confirm', { taskId: id }), /revision/)
+  await planCommand('confirm', [id, '--revision', '1', '--json'])
+  const args = [id, 'c', '--status', 'in_progress', '--json']
+  await assert.rejects(planCommand('commit-status', args), /--revision/)
+  await assert.rejects(request('plan.commitStatus', { taskId: id, commitId: 'c', status: 'completed' }), /revision/)
+  await planCommand('commit-status', [...args, '--revision', '2'])
+  assert.equal(last().prs[0].commits[0].status, 'in_progress')
 })
 
 test('concurrent send --enter commands submit one complete message each', async t => {

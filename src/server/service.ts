@@ -214,6 +214,42 @@ export function createTerminalServer(dataDirectory: string) {
           case 'tab.close':
             workspaces.capture(request.params.tabId)
             return respond(layout.closeTab(request.params.tabId))
+          case 'plan.show':
+            return respond(plans.show(request.params.taskId))
+          case 'plan.tests':
+            return respond(plans.show(request.params.taskId)?.tests ?? [])
+          case 'plan.update': {
+            const { taskId, plan, reason, link } = request.params
+            const agent = link && agents.caller(link.sessionId, link, taskId)
+            if (link) {
+              layout.checkLink(link, taskId)
+              if (sessions.info(link.sessionId).taskId !== taskId) throw new Error('Terminal no longer linked to the plan Task')
+            }
+            const saved = plans.update(taskId, plan, reason)
+            if (link) {
+              try { agents.remember(agent, link.sessionId, taskId) }
+              catch (error) { throw new Error(`Plan revision ${saved.revision} was saved for Task ${taskId}, but remembering the conversation failed. ${(error as Error).message}`) }
+            }
+            return respond(saved)
+          }
+          case 'plan.confirmAssigned':
+          case 'plan.confirm': {
+            const { taskId, revision } = request.params
+            const plan = request.method === 'plan.confirmAssigned'
+              ? plans.confirm(taskId, revision, true, request.params.dependencies)
+              : plans.confirm(taskId, revision)
+            return respond(plan)
+          }
+          case 'plan.phaseStatus': {
+            const { taskId, phaseId, status, revision } = request.params
+            const updated = plans.setPhaseStatus(taskId, phaseId, status, revision)
+            return respond(updated)
+          }
+          case 'plan.commitStatus': {
+            const { taskId, commitId, status, revision } = request.params
+            const updated = plans.setProgress(taskId, commitId, status, revision)
+            return respond(updated)
+          }
           case 'task.list':
             return respond(tasks.list(request.params.projectId))
           case 'task.get':

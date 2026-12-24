@@ -133,3 +133,31 @@ Quitting the GUI keeps the server and its terminals running. Reopening Munni rec
 If Codex reports that the conversation is open in another app, finish there and close that conversation. During automatic recovery, Munni waits for the writer lock to disappear and sends a single `r` only on the Codex retry screen. Typing in the terminal disables automatic retry. You can still press **R** yourself. Munni never removes the lock or forks the conversation.
 
 The Task reconnects through the SessionStart hook or a confirmed pairing. If Codex misses its hook, Munni can also verify that the process holding the saved conversation's lock shares the restored terminal. For a server that missed this check, run `munni pane list` and then `munni pane recover SESSION_ID` with the unlinked terminal's session ID. Recovery requires a matching saved pane, Task and local Codex writer. If verification is unavailable, use **Link existing task to this terminal**.
+
+## Implementation and test plans
+
+```sh
+munni plan show "$task" --json
+munni plan update "$task" --stdin --reason "First draft" <<'PLAN'
+{"goal":"Support refresh","approach":"Rotate tokens atomically","phases":[{"id":"rotate","title":"Implement rotation"},{"id":"verify","title":"Verify reuse"}],"prs":[],"tests":[]}
+PLAN
+munni plan show "$task" --json
+munni plan tests "$task" --json
+```
+
+Edit the complete document returned by `show --json`, retaining its revision. Then use the relevant commands below. Supply the revision the user reviewed for confirmation and an existing commit plan ID for progress.
+
+```sh
+munni plan update "$task" --file plan.json --reason "Revised after feedback"
+munni plan confirm "$task" --revision "$revision"
+munni plan phase-status "$task" rotate --status completed --revision "$current_revision" --json
+munni plan commit-status "$task" "$commit" --status in_progress --revision "$worker_revision" --json
+```
+
+All plan commands accept `--json`. A missing plan returns `null` from `show` and `[]` from `tests`. Updates replace the full content. Preserve IDs when editing and include all retained entries. Reorder arrays to change the implementation sequence. A stale or missing revision on an existing plan is rejected. Confirmation and commit progress advance the revision separately from content history. Only content changes return a confirmed plan to draft. Progress values are `pending`, `in_progress`, `completed` and `blocked`.
+
+Confirmation requires the exact revision reviewed. For progress, use the revision read before beginning the work, then the revision returned by the previous progress report. Other commits may progress concurrently. If the content or the same commit’s status changed, review the changes before resubmitting. Requirements, planned files and linked test changes reset the affected commits to pending. Renaming a PR or rewording a commit message preserves progress.
+
+Use the documented JSON fields. Unsupported fields are rejected. Store the user and main agent’s agreed assignments in `workers`. Use `task update --cwd` for the effective worktree path.
+
+The server stores each plan in `plans/<task-id>.json` beside `tasks.json` and removes it when the Task is deleted. Input is limited to 3 MiB. When a replacement would exceed the saved plan limit, long change descriptions in the newest history entry may be abbreviated. The current plan body stays complete. The saved plan including history must fit in 3 MiB when encoded as compact JSON. Plan publication never starts workers, runs tests, creates branches, merges PRs or deploys code.
