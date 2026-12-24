@@ -1,5 +1,6 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
 require('./helpers/register-renderer.cjs')
 const { createElement } = require('react')
 const { renderToStaticMarkup } = require('react-dom/server')
@@ -1128,6 +1129,29 @@ test('old vertical drawings retain branches, retries, original text and an escap
   assert.deepEqual(pair, original)
   assert.equal(legacyFlows({asIs:old, toBe:retry.replace('◀', '???')}), undefined)
   assert.equal(legacyFlows({asIs:old, toBe:pair.toBe}), undefined)
+})
+
+test('the skill example renders a skimmable plan with technical details folded and acceptance visible', () => {
+  const { PlanProse, sourceLines, paragraphStarts } = require('../src/renderer/PlanProse')
+  const { implementationOutline } = require('../src/renderer/implementation-outline')
+  const skill = fs.readFileSync(require.resolve('../skills/munni-terminal/SKILL.md'), 'utf8')
+  const phase = JSON.parse(skill.split("<<'PLAN'\n")[1].split('\nPLAN\n')[0]).phases[0]
+  const body = phase.implementation
+  const parts = implementationOutline(body, sourceLines(body))
+  const html = render(PlanProse, { title: phase.title, body, notes: [] })
+  assert.equal(parts.filter(p => p.detail).length, 1)
+  assert.match(html, /<details class="prose-detail"><summary>상세 구현<\/summary>.*<code>src\/tokens.ts<\/code>.*<\/details>/s)
+  const visible = html.replace(/<details.*?<\/details>/gs, '')
+  assert.match(visible, /작업 배경.*현재 동작.*문제점.*동시 요청.*원인.*영향.*구현 계획.*한 번의 연산.*저장소가.*완료 조건.*한 건만 성공/s)
+  assert.doesNotMatch(visible, /src\/tokens.ts|##|상세 모두 펼치기/)
+  const anchors = paragraphStarts(parts.flatMap(p => p.reviewable ? p.lines : []))
+  const quotes = [...anchors.values()].map(({ range }) => body.slice(range.start,range.end))
+  assert.equal(quotes.length, 4)
+  assert.equal(quotes.filter(s => s.startsWith('- ')).length, 3)
+  assert.equal(quotes.filter(s => s.includes('##')).length, 0)
+  assert.doesNotMatch(html.split('<h4>구현 계획')[0], /문단에 의견 추가/)
+  assert.doesNotMatch(html.split('<h4>완료 조건')[1], /문단에 의견 추가/)
+  assert.equal(html.match(/문단에 의견 추가/g).length, quotes.length)
 })
 
 test('only implementation paragraphs allow new comments, retaining notes outside that section', () => {

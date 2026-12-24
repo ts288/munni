@@ -169,6 +169,16 @@ An incompatible protocol blocks normal use and displays recovery instructions. W
 
 **Stopping the server ends all its sessions.** To switch to the bundled server, finish your work, quit the desktop app, run `npm run server:stop` in this checkout and reopen the packaged app. For development, reopen with `npm start`.
 
+## Codex Skill
+
+From the Munni checkout, link the Skill into your user skills directory so Codex can discover it from any project or worktree and pick up updates from this checkout.
+
+```sh
+npm run skill:install
+```
+
+The installer leaves existing registrations intact. In Codex, run `/skills` and look for `munni-terminal`. Restart Codex if the new entry has not appeared. To target the skill explicitly, try `$munni-terminal 지금 내 패인의 오른쪽에 새 셸을 열어줘.` For project-only registration, place the link in that project's `.agents/skills/`.
+
 ## Tasks
 
 Manage Tasks through the CLI. The project ID is the canonical absolute project directory. Select a session to view its Task in the right sidebar. Attaching or detaching keeps the pane, workspace and shell directory in place. Expand the Git panel’s worktree summary to compare the terminal launch directory with the Task directory. A manual Git connection affects only the view. Use `munni pane current --json` to compare `initialCwd`, `taskCwd` and the calling process’s `callerCwd`. Check the actual worktree and branch before editing.
@@ -195,6 +205,8 @@ If Codex reports that the conversation is open in another app, finish there and 
 The Task reconnects through the SessionStart hook or a confirmed pairing. If Codex misses its hook, Munni can also verify that the process holding the saved conversation's lock shares the restored terminal. For a server that missed this check, run `munni pane list` and then `munni pane recover SESSION_ID` with the unlinked terminal's session ID. Recovery requires a matching saved pane, Task and local Codex writer. If verification is unavailable, use **Link existing task to this terminal**.
 
 ## Implementation and test plans
+
+Select a linked terminal to view its Plan and Tests in the right sidebar. The [Munni Skill](skills/munni-terminal/SKILL.md#keep-implementation-and-test-plans-current) includes the full JSON format and an example with PRs, commits and scenarios. For an initial draft, use the intended Task ID in `$task`.
 
 ```sh
 munni plan show "$task" --json
@@ -243,9 +255,11 @@ munni plan dispatch "$task" "$worker" --session "$session" --revision "$confirme
 
 Use the returned revision and worker IDs, and the session ID from launch. Reuse an existing terminal for the same worker. Dispatch only when the agent is ready for input. The server checks dependencies on both launch and dispatch. Mark the prerequisite Tasks completed after verifying their results. Dispatch sends the current plan verbatim, excluding revision history. Documents larger than 128 KiB use version-checked pages. Generic terminal splits and conversation resumes keep their existing behavior.
 
+Write `phases[].implementation` as a single string with [reviewable sections](skills/munni-terminal/SKILL.md#implementation-reading-levels). Use `##` for Background, Current Behavior, Problems, Implementation and Acceptance Criteria as relevant. Use `###` for each problem or change and follow it with its key point. `#### 상세 구현` or `#### Implementation Details` folds technical paragraphs until the next heading. Keep outcomes and constraints visible outside it. Lists use one `- ` line per item. Munni renders this subset as text, with inline code in backticks. Review quotes still use exact offsets into the original string. Expand details before dragging a selection across them.
+
 Opening an older plan never rewrites its body. For long unstructured implementations with a phase summary and linked commit purposes, Plan shows those planned changes and the linked test expectations alongside the expandable original. Reauthoring the implementation through the CLI is a content edit and can reset progress and checks.
 
-Each pipeline string can hold several independently collapsible comparisons. **Plan** draws AS-IS and TO-BE as flowcharts with decision diamonds, labeled branches, joins and return arrows. Start matching sections with `@flow Title` and give the current problem below the AS-IS title using `! Description`. Write the main path first, then additional links, one per line. Use `A -> B -> C` for a chain or `A -> B | condition` for a labeled edge. Use identical names for the same step across both sides.
+Each pipeline string can hold several independently collapsible comparisons. **Plan** draws AS-IS and TO-BE as flowcharts with decision diamonds, labeled branches, joins and return arrows. Start matching sections with `@flow Title` and give the current problem below the AS-IS title using `! Description`. Write the main path first, then additional links, one per line. Use `A -> B -> C` for a chain or `A -> B | condition` for a labeled edge. Use identical names for the same step across both sides. See the [examples and authoring rules](skills/munni-terminal/SKILL.md#text-flowcharts-for-changed-behavior).
 
 **Plan** draws the connections and highlights additions, removals and changes in outgoing links. It aligns shared steps side by side in a wide panel and stacks the two paths in a narrow sidebar. Supported older box drawings are condensed for display only. The original text remains available, and unfamiliar layouts are shown verbatim.
 
@@ -256,6 +270,8 @@ Use the documented JSON fields. Unsupported fields are rejected. Store the user 
 The server stores each plan in `plans/<task-id>.json` beside `tasks.json` and removes it when the Task is deleted. Input is limited to 3 MiB. When a replacement would exceed the saved plan limit, long change descriptions in the newest history entry may be abbreviated. The current plan body stays complete. The saved plan including history must fit in 3 MiB when encoded as compact JSON. Plan publication never starts workers, runs tests, creates branches, merges PRs or deploys code.
 
 ### Grouped implementation, local integration and Dev verification
+
+For new plans see the [grouped planning example](skills/munni-terminal/SKILL.md#group-parallel-agents-for-review). Use a separate review group per change and repository. Tree shows each group as a single task. Select the card to expand its agents in place and inspect their scoped plan on the right. Groups can stay open together. A group with parallel implementation phases has a final merge agent. A single implementer can use the PR checkout directly. Plans without groups keep their existing layout.
 
 After reviewing and confirming with `--assign`, the main agent uses the current confirmed revision for each command.
 
@@ -287,6 +303,8 @@ Munni checks the linked branch and uses a separate Compose override for those bu
 Return to Tree to inspect the preview. The link command never builds images or replaces containers.
 
 ## Task tree and resumption
+
+Ask the main agent to use the Munni skill to publish a plan. It links the current terminal to a goal Task, creates child Tasks and updates the plan through the CLI. The [worker and scenario example](skills/munni-terminal/SKILL.md#publish-the-tree-and-delegate) describes the optional `workers` and test `level` fields. Each worker refers to a child Task, can own commits in multiple PRs and can depend on other workers in the same plan. The CLI checks references and rejects cycles. Existing plans without workers still open.
 
 - Switch between **Terminal**, **Tree** and **Panel** at the right end of the toolbar. **Panel** moves the current details into the center and keeps the live terminal on the right. Drag the divider to resize the terminal or collapse it to read the full document. Select **Terminal** to restore the original layout. A workspace remembers its selected view and terminal. Opening a worker with one live session takes you to that terminal, including a previously closed pane. Use the details icon to inspect it in place. If there are several matching sessions, pick one in the right panel.
 - In **Tree**, peers stay on one row at every scale. Use **−** and **+** to zoom, click the percentage for 100%, or select **Fit tree to view** to recenter and show the whole graph. Drag empty space or a task card to pan up to one scaled tree width left or right and one scaled tree height up or down. You can also scroll with two fingers or zoom around the pointer with a pinch or ⌘/Ctrl + mouse wheel. Only the graph scales. Munni remembers the zoom setting for each workspace and goal.

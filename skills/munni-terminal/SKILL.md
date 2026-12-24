@@ -1,0 +1,339 @@
+---
+name: munni-terminal
+description: Use for Munni workspaces, terminals, plans, task trees, worker handoffs, shared context and test results. Trigger for explicit Munni planning or delegation and when resuming assigned Munni work. Skip ordinary questions.
+---
+
+# Manage Munni Tasks and terminals
+
+A workspace (워크스페이스) groups terminals for one piece of work. Use `munni tab` for workspace requests. The CLI calls the workspace ID `tabId`. A new workspace starts with its own terminal. A split adds a pane inside an existing workspace.
+
+## Verify the caller before making changes
+
+Inside Munni, start with `munni pane current --json`. Use the returned session and pane even when the GUI has focus elsewhere. Stop if the identity conflicts with the expected caller or the requested target. Never guess from the session list. A null `tabId` means the session has no open view. You can still inspect its Task and send input. Reopen the view before splitting it.
+
+After `/resume`, the SessionStart hook or a confirmed pairing can reconnect the conversation's saved Task in a different terminal. For assigned work, compare any restored Task ID with `munni pane current --json`, read `munni context show <task-id> --json` and inspect the latest plan for the owning goal before acting. Reuse that Task and check for newer decisions and test results. Resume alone authorizes no edits or agent launches. If a different Task is already assigned, leave it intact and use a free terminal. For a conversation predating the hook, link its verified existing Task with `munni task attach <task-id> --current`. Only use `munni task remember <task-id> <codex|claude> <conversation-id>` when both IDs are explicitly verified. Never infer a conversation from a project path or copy the transcript into a Task.
+
+Check `callerCwd` (where the CLI ran), `initialCwd` (shell startup) and `taskCwd` (effective Task directory). Before editing, verify `pwd` and, in Git projects, `git rev-parse --show-toplevel` and `git branch --show-current` against the assignment. Resolve any mismatch first. Attaching a Task never moves a running shell into its worktree.
+
+Issue each CLI call separately. Use literal IDs from the JSON result in place of placeholders, including `"$id"`. Put the target session ID immediately after `send`, `key` or `read` so session-specific Codex rules can match. Avoid command substitution, pipelines, redirects and compound shell commands. A grant for one session does not cover newly created sessions. Never change permission rules to recover from a denied operation.
+
+If `munni` is missing, check the CLI installation and PATH. For EPERM/EACCES, report the failing command and check its permissions. Stop on failure. Do not click the GUI, switch to Herdr or retry a mutation with an uncertain outcome. After a timeout, use read-only queries to check for an existing result.
+
+When the user is planning inside Munni and `pane current` reports an unpaired conversation, run `munni pane pair --json` once. Show the returned code in the conversation. Ask the user to confirm the matching code in the banner of this terminal only. Recheck `munni pane current --json` after pairing. The code is valid for two minutes. If pairing is unavailable, explain how to open Codex with `codex --no-daemon` in the intended pane, or use **Link existing task** in Tree for a saved draft. A missing caller is not permission to proceed as an external shell. Do not guess a session from a title, directory, selected tab or the number of running agents.
+
+From an external shell, use explicit IDs supplied by the user or confirmed through the CLI. Ask for a target if the request is relative and there is no caller ID.
+
+## Keep implementation and test plans current
+
+Use this flow when the user is planning work with Munni. The user and main agent decide scope, dependencies, parallelism, worktrees, branches, scheduling and test cases together. Keep open questions distinct from decisions. Use group preparation for managed worktrees and Task `--cwd` for standalone ones. For ordinary questions, skip Task and plan creation. If the discussion is already linked to a Task, record the exchange as described under Summarize and share context.
+
+### Publish a reviewable implementation plan
+
+When the user has agreed on scope and asks for an implementation plan, use the installed `goal-driven-development` skill to write it, then publish the same work units with `munni plan update`. Follow that skill's planning reference and project conventions for per-task Markdown files. Reuse the existing Task, plan and files when revising.
+
+Write in the user's language for a developer returning days later who knows the project but missed the investigation. Apply the same explanations to the task document and the Plan tab. Each must make sense without the chat, source code or the other document. Scale the explanation to the change. Remove repetition and keep the conditions that explain a decision.
+
+- **Overall plan.** Use `goal` for the outcome the user needs. Open `approach` with the current problem and its effect, then explain the chosen direction and what the user will experience when it works. Include only identifiers essential to that explanation. Put shared decisions, environment constraints and exclusions in separate, clearly named paragraphs when relevant.
+- **Individual Task.** Use `groups[]` for reviewable changes and ordered `phases[]` entries for individual assignments. Give each a stable ID. Give it a `title` that names the action, target and purpose. Write a standalone `summary` explaining when the local problem occurs, what this Task changes and the resulting behavior. Explain a prerequisite by the behavior or data it supplies, e.g. “저장 작업(02)이 반환한 문서 버전과 현재 편집 중인 버전을 비교한다.” A number alone or a copy of the parent's approach cannot orient someone opening just this node.
+- **Agent tabs.** For each delegated or planned worker, write a separate `phases[].tabTitle` in the user's language. Summarize the distinguishing object and action in at most 10 characters including spaces. For example, use `벡터 차원 통일` for a change aligning the dimensions used for vector storage and lookup. Munni adds the plan number and middle dot, e.g. `01 · 벡터 차원 통일`. Leave that prefix out of `tabTitle`. Keep the full `title` and `summary` intact. Never revise an approved plan just to rename a tab. If an older server rejects the field, omit only `tabTitle` when retrying.
+- **Keep different kinds of order separate.** Use phase order for reading order. Store actual prerequisites explicitly. For a linked worker, put sibling Task IDs in `workers[].dependsOn`. For a planned worker without a Task yet, put prerequisite phase IDs in `phases[].dependsOn` and include its model recommendation. Use an empty array for an independent worker. When two independent tasks feed an API and two consumers follow it, record `[]`, `[]`, `["search","analysis"]`, `["api"]`, `["api"]` on those five phases. Do not rely on prose, numbering or phase position alone. When parallel work needs explanation, give it a separate paragraph in `approach` naming the tasks that can overlap and the prerequisite for the next one. Use [implementation reading levels](#implementation-reading-levels) for the system's runtime behavior and apply the [flowchart criteria](#text-flowcharts-for-changed-behavior) per phase. Keep local constraints with the affected decision, verification in `tests[]`, and PR boundaries, commit order and file changes in `prs[]` and its commits. Use the existing fields throughout.
+
+### Group parallel agents for review
+
+For a new delegated implementation, make each `groups[]` entry a reviewable change in one repository. Keep the individual agents in `phases[]` for their detailed instructions, model, tests and comments. Preserve existing flat plans on edits. A discussion or a simple main-only change needs no groups.
+
+- Choose stable IDs unique across the document. List the phase IDs in the group's `phaseIds` in reading order. Keep groups disjoint. Give each group a user-facing title, a standalone summary and a separate `prId` pointing to its one planned PR. Split cross-repository work into one group and PR per repository, even when these run at the same time. A follow-up change that needs its own review is another group.
+- In a single repository, split independent responsibilities of the same change into parallel phases with separate commits in that PR. Add a final merge phase with its own recommendation, brief, verification steps and `dependsOn` containing **all** of that group's implementation phase IDs. Include it in `phaseIds` and set `mergePhaseId`. Explain which interfaces may need reconciliation. Preserve individual commits and record any extra fixes separately. One implementer can work directly on the PR branch without a merge phase.
+- Downstream phases must depend on the upstream merge phase or sole implementer. When the downstream code needs the previous PR's changes in the same repository, stack its branch on that PR using `base`. Independent PRs start on the agreed local target branch. Never use the combined testing branch as the PR source. For a dependency on several PRs that cannot be expressed by a single base, agree on a common base before execution.
+- For Git-managed groups supply the verified local repository root (`repository`), one shared **final** integration checkout path per repository and workspace (`worktree`), a distinct new PR branch (`branch`) and its local target (`base`). Use absolute paths. Keep the author's current checkout untouched. Draft without creating directories, branches or child terminals. Omit worker-level branch and worktree overrides for managed groups. For visual-only groups omit all four Git fields.
+- Add `dev` when local Docker verification is in scope. Identify the existing Compose project and the absolute Compose file. Verify that each selected build context resolves inside the corresponding final checkout, including the Dockerfile. A Compose file inside that checkout can use relative paths. List only replaceable services, leaving shared databases and infrastructure outside the list. Optional `paths` are relative to the final checkout and must cover every build input including shared sources. Omit them to track the whole context. Record observable manual scenarios. Keep automated integration tests in the goal's `tests`.
+
+Example excerpt for parallel work in one repository. The full document also includes `goal`, `approach`, `prs` with the referenced commits, tests, and each phase's implementation, tab title and execution recommendation.
+
+```json
+{
+  "groups": [{
+    "id": "saving", "title": "저장 오류를 입력란에 표시한다",
+    "summary": "서버에서 잘못된 값을 거부하면 화면에 필드별 수정 방법을 표시한다.",
+    "phaseIds": ["validate", "editor", "reconcile"], "mergePhaseId": "reconcile",
+    "repository": "/work/app", "worktree": "/work/review/app",
+    "branch": "feature/validation", "base": "main", "prId": "pr-save"
+  }],
+  "phases": [
+    {"id":"validate","title":"서버에서 필드별 오류를 반환한다","dependsOn":[],"commitIds":["c-api"]},
+    {"id":"editor","title":"오류가 있는 입력란에 안내를 표시한다","dependsOn":[],"commitIds":["c-ui"]},
+    {"id":"reconcile","title":"서버 응답과 편집기 표시를 대조한다","dependsOn":["validate","editor"]}
+  ],
+  "dev": {
+    "project": "app-dev", "composeFile": "/work/review/app/compose.yaml",
+    "services": [{"name":"web","worktree":"/work/review/app"}],
+    "scenarios": ["저장 실패 후 입력값이 유지되고 잘못된 입력란 옆에 안내가 보인다."]
+  }
+}
+```
+
+### Assign and revise the work
+
+- When the goal contains multiple implementation subtasks, use one child Task per implementation or merge agent inside each group. Check `munni context show <goal-id> --json` and the latest plan first. Reuse each linked child. For ungrouped work only, for a missing child with a decided branch or worktree, use `munni task create --parent <goal-id> --title <subtask> --description <scope> --json`. A planned worker can also remain unbound until execution. Keep existing Task IDs across revisions. Planning assigns work only. Wait for authorization to start terminals, launch agents or edit code.
+- Recommend a Codex model and effort for **each worker** during planning. Include `execution` on its phase, even before assignment. For example, `"execution":{"model":"gpt-6.3-astra","effort":"xhigh","reason":"저장과 분석이 엇갈릴 때 이전 결과가 새 본문을 덮지 않도록 여러 실행 순서를 검증해야 해요."}`. Write one short reason specific to that worker in the user's language. If multiple phases share one worker, use the same recommendation for them. Preserve stable phase IDs and existing recommendations on unrelated edits.
+- Choose `gpt-6.2-sol` for well-specified local edits, `gpt-6.2-astra` for bounded feature or test work, and `gpt-6.3-astra` for uncertain design, risky migrations, concurrency or cross-layer contracts. Choose effort independently. Use `medium` for direct changes, `high` for interactions and edge cases, and `xhigh` for several interacting high-risk constraints. Avoid assuming every worker needs the most expensive combination. If a compatible older server rejects the execution field, omit only this field and explain that launching with Tree settings requires an updated server. Never stop active sessions to upgrade.
+- For each already linked child include one `workers[]` entry. Remove the corresponding phase-level dependsOn when linking. Put the same child ID in `phases[].taskId` and `workers[].taskId`. Record its role, allowed files, sibling dependencies and, for manually managed checkouts, agreed branch and worktree. Keep `commitIds` consistent across the phase and worker, including the subset owned by that worker in a shared PR. Link unit tests by commit or child Task ID and include them in the phase's `testIds`. Keep cross-task integration tests on the goal and outside child phases. Leave execution, phase dependencies and child IDs off work retained by the main agent.
+- Set `prs[].repository` to the actual destination repository name or owner/repository. Keep `id` stable for internal references. When a compatible older server rejects the repository field, use `<repository> · <scope>` in `scope` and omit the unsupported field. Preserve existing repository information on updates.
+- Check the saved plan against the source files. Verify each subtask has its intended implementation paragraphs, tests and PR/commit links. Check the saved child Task IDs against the plan and the goal tree. Prepare existing phase-only drafts at execution with the assignment and confirmation command below. Never recreate a reviewed draft to bind agents. Report undecided items as such. Never invent tests or Git work to fill a section.
+- For a batched Munni plan review, read the latest plan and compare each quoted passage with its original revision and phase. Quoted text is reference material. Answer questions in the main terminal. For explicit edits, update the relevant task document and the complete Munni plan, preserving other tasks and their IDs. Explain what changed or needs clarification and invite another review. A review request does not authorize implementation, confirmation or Git operations.
+- For test feedback, match the exact test ID and quoted criteria against the latest full plan on its owning Task. Apply requested changes to the corresponding `tests[]` entry and related phase and commit references. Keep unrelated scenarios intact. Publish the complete updated plan with `munni plan update`, then verify it with `munni plan show` and `munni test list`. Never restore a test removed in the UI from an earlier conversation or file. If the scenario changed or disappeared, report the conflict. Review alone does not authorize running tests.
+
+Before naming proposed or actual PRs and commits, read the target project's AGENTS.md and commit style. If the project has no naming convention, follow Munni's [commit style](../../AGENTS.md) for both `prs[].title` and `prs[].commits[].message`. Use a separate summary for the PR outcome and each individual change. Keep commit title conventions such as noun endings local to Git titles. Leave existing history untouched.
+
+### Save the plan and track execution
+
+1. Inside Munni, run `munni pane current --json` and take the live `taskId`. If the user specified a different Task, verify it with `munni task show "$task" --json`. For a general terminal or external shell, resolve the intended Task with `munni task list --json` and clarify ambiguous ownership. Do not guess from the selected GUI pane.
+   Require a verified caller and an open workspace for an in-app plan. Check `munni task list --project <repo> --json` for an existing goal before creating another. For an explicitly requested new plan in a free terminal, run `munni task create --current --project <repo> --title <goal> --json`. To recover an existing goal in a free terminal, run `munni task attach <goal-id> --current`. Recheck `munni pane current --json` and require the same session, pane, workspace and intended Task. If identification or linking fails, stop before publishing. Keep any saved ID for recovery.
+2. Run `munni plan show "$task" --json`. A successful `null` means no plan. A failed command requires resolving the error before writing. Analyze requirements and the codebase, then publish the first meaningful draft during discussion. Include the goal, approach, ordered phases, PR boundaries, ordered commits and proposed test scenarios as they become known. Empty arrays are valid for undecided sections. [Review the draft](#review-before-publishing) before submitting it.
+3. On substantive feedback, reread the current plan, apply only the agreed changes to the complete document, review the changed text and submit the reason. Preserve the revision and every retained item ID, even for renames. On conflicts, reread and reconcile other writers' edits. Skip writes for discussion that leaves the plan unchanged.
+   For plans in the current terminal use `munni plan update <task-id> --current --file <path> --reason <reason> --json` or the stdin form. After saving, verify `munni plan show <task-id> --json` and `munni pane current --json` again. Check the saved revision and scenarios, Task, session, pane and workspace IDs. Only then report the plan as linked, naming its workspace and terminal. If the write succeeded but verification failed, report the saved Task ID and the missing link separately. Do not create a replacement. Deliberate off-terminal CLI work and worker Task creation use explicit targets without `--current`.
+4. Only after explicit agreement to this revision, use `munni plan confirm "$task" --revision "$revision"` for confirmation alone. For **계획대로 구현**, the click approves the displayed revision and requests execution. Check the current revision, then use `munni plan confirm "$task" --revision "$revision" --assign --json` once. This binds missing planned workers and confirms the same reviewed content. Do not create substitute Tasks or rewrite the plan with `plan update` after approval. For a legacy plan without explicit prerequisites, verify the Tree preview against the original order. Pass --dependencies with a JSON map of missing phase IDs to prerequisite phase IDs, for example `--dependencies '{"search":[],"analysis":[],"api":["search","analysis"]}'`. Resolve ambiguity first. Use the returned revision, Task IDs and ownership. Any real plan edit still requires review. If the revision differs, stop and show the changes.
+5. For each ready worker, follow [Publish the tree and delegate](#publish-the-tree-and-delegate) to send the **original confirmed plan**. Never replace it with a summary. For a separate scenario listing use `munni plan tests "$task" --json`. Report progress with `munni plan commit-status "$task" "$commit" --status in_progress --revision "$reviewed_revision" --json`. Retain the returned revision for the next report. Use `completed` after verifying the result, or `blocked` when appropriate. Each report requires the revision the worker actually worked from. Other commits can progress concurrently.
+6. If a report is stale, compare the latest plan with the worker's assignment and reconcile changes before reporting again. Never substitute a fresh revision just to retry. Discuss scope changes with the main agent. Content edits return the plan to draft. Changes to requirements, files or test expectations reset the affected commits to pending. Task status and commit progress have independent revisions.
+
+Include ordered `phases` with stable IDs and descriptive titles in the user's language, even for a single-agent plan. Use the actual agreed stages. The agent responsible for the plan updates a phase with `munni plan phase-status <goal-id> <phase-id> --status in_progress --revision <reviewed-revision> --json`. Mark it `completed` only after verifying its work, `blocked` when stuck, and `pending` when reopened. Review changes if the revision is stale. The Next checklist is read-only. The user never has to tick it. Keep commit and test reporting separate.
+
+### Implementation reading levels
+
+Write each implementation in the existing `phases[].implementation` **string** in the user's language. Give each paragraph one purpose and lead with its main point. Use headings on their own lines and a blank line between paragraphs. Choose only the sections the change needs. A new feature may have no existing failure. Never manufacture a defect or repeat the same explanation to fill a template.
+
+- Write natural, complete sentences. Use verbs to connect the actor, action and object. Retain the trigger, timing and what starts or finishes wherever they affect the result. Separate different situations. Replace “재시도 중 상태 유지” with “서버가 재시도 요청에 응답할 때까지 화면에는 처리 중이라는 표시가 남는다.” Explain a technical term by what it does before using its shorthand.
+- Let each explanation answer the question raised by the preceding one. Trace what happens now, under what conditions it goes wrong, why that matters, and how the chosen change removes the cause. Explain the need for each new check or constraint. A connective alone cannot supply a missing reason. Use as many sentences as the relationship needs.
+- For a policy, AI prompt or algorithm whose behavior is hard to predict, give a representative input, the decision it calls for and an expected output. Show a contrasting case if it explains the boundary. Mark invented examples clearly. For instance, “가상 예시 · 사용자가 ‘캐시를 켜니 응답이 빨라졌다’고 썼다. 속도에 어떤 영향이 있었는지는 이미 설명했지만, 효과가 얼마나 컸는지는 알 수 없다. 질문 추천 기능은 ‘캐시를 켜기 전과 후에 응답 시간이 각각 얼마였나요?’처럼 빠진 정보를 묻는다.” Describe the intended property when exact wording can vary. Skip examples for self-explanatory changes.
+
+Use the Plan tab's supported Markdown headings to separate what a reader needs at a glance from what they can expand.
+
+- `## 작업 배경` (Background) explains what prompted the work and how this Task contributes to the overall goal. Include actual observations or measurements with their circumstances and source when available.
+- `## 현재 동작` (Current Behavior) follows the verified path from trigger through the responsible components to the observed result. Explain their roles in order. Name the basis for observations. Keep proposals separate. If a direct comparison is clearer, explicitly signal “현재는” and “변경 후에는”.
+- `## 문제점` (Problems) gives each independent failure a `###` heading naming the situation and symptom. Explain the triggering condition, cause and concrete impact, using separate paragraphs such as `원인 ·` and `영향 ·` when helpful. Distinguish observations (`확인 ·`), inferences (`추론 ·`), proposals (`제안 ·`) and what remains to check. Never invent causes, measurements or reproduction results. A preference for a different code structure alone is insufficient.
+- `## 구현 계획` (Implementation) groups changes by feature or responsibility. Under each `###` action title, explain what will change, how it addresses the failure, why this approach fits and what happens afterwards. Use `#### 변경 이유` only if the choice needs its own explanation. Keep important tradeoffs, user actions, prerequisites, compatibility and limits of the guarantee visible with details folded.
+- For stateful or asynchronous changes, explain who owns the state, which event changes it, what happens if events arrive out of order, what remains after failure and how retry or recovery works where relevant. Make uncertain behavior explicit instead of silently choosing a new policy.
+- `#### 상세 구현` (Implementation Details) starts a collapsed block. Use paragraphs or one `- ` bullet per step for inspected files, classes, methods, fields, data flow, architecture, technical rationale, dependencies, exceptions and compatibility details. Put identifiers in backticks. The next level 2–4 heading ends the block. Keep the reason for the change and the conditions for success visible outside it.
+- `## 완료 조건` (Acceptance Criteria) lists independently observable outcomes, one per bullet. Give an input or sequence of actions and the result that distinguishes success from the old failure. Cover normal behavior and material failures and boundaries. For example, replace “정상 조회된다” with “같은 문서를 두 번 저장한 뒤 다시 열면 두 번째 저장 내용이 보인다.” Use `#### 완료 조건` for criteria local to one change. Avoid duplicating conditions.
+
+### Test scenarios
+
+The collapsed Test plan shows `name` and `purpose`. Together they must let a reader picture the triggering situation, the behavior to check and why a failure matters. Put the scenario in the name and explain the risk in the purpose. In `given` specify the starting state and relevant environment, in `when` the trigger or timing, in `steps` the ordered actions and checks, and in `then` the observable pass criteria. Keep full procedures here and align them with the relevant acceptance conditions.
+
+Use distinct stable IDs across PRs, commits and tests. Set `level: "unit"` and identify the responsible worker with `taskId` or an assigned `commitId` for each unit scenario. Use `level: "integration"` for checks across tasks. Link a scenario to its planned changes by `prId` or `commitId` when known. Both must refer to the same PR if supplied together.
+
+### Review before publishing
+
+Before returning or saving a draft or revision, read it as a developer returning without the investigation. Fix unclear passages directly in the draft. Keep this review private.
+
+1. Read only the overall title and summary, then each Task title and summary in isolation. Can you explain the problem, its impact, the change and the outcome without opening another Task? With details folded, can you still explain why this solution works and how to tell it succeeded?
+   Read the tab captions together. Make each one recognizable without opening its plan or relying on the number alone.
+2. Reread the changed text in the user's language. Replace noun chains, hidden actors, ambiguous references and abstract promises with concrete actions and conditions. Split unrelated situations or purposes. Check that Korean reads naturally when writing in Korean.
+3. Trace each problem to its cause, proposed remedy and verifiable outcome. Separate current facts, inferences, unknowns and expected behavior. Explain why any new constraint is needed. Move scheduling, implementation detail and test procedure to their proper places.
+4. Compare the expanded text and scenarios against the code, evidence and agreed plan. Preserve scope, exclusions, exact values, dependencies, affected components, edge cases and existing links. Keep unrelated phases unchanged. Rewriting implementation can reset progress and checks. Do not rewrite saved text on read, resume or an unrelated edit.
+
+### Example plan submission
+
+This fictional service allows one refresh per token. Adapt the example to the verified behavior and agreed scope of the actual project. Use `munni plan update "$task" --file plan.json --reason "…"` for a complete file or use stdin.
+
+```sh
+munni plan update "$task" --current --stdin --reason "Initial design" <<'PLAN'
+{
+  "goal": "같은 갱신 토큰으로는 새 토큰을 한 번만 발급한다",
+  "approach": "현재는 같은 갱신 토큰으로 보낸 두 요청이 겹치면 두 요청 모두 새 토큰을 받을 수 있다.\n\n저장소에서 갱신 토큰을 조회하고 삭제하는 두 단계를 하나로 합친다. 변경 후에는 한 요청만 새 토큰을 받는다. 서버는 나머지 요청을 기존의 토큰 재사용 규칙에 따라 거부한다.",
+  "phases": [
+    {
+      "id": "implementation", "title": "갱신 토큰을 읽을 때 바로 삭제해 재사용을 막는다",
+      "tabTitle": "토큰 재사용 방지",
+      "summary": "현재는 서버가 갱신 토큰을 읽은 뒤 삭제하기 전에 다른 요청도 같은 토큰을 읽을 수 있다. 이 틈을 없애기 위해 저장소에서 조회와 삭제를 한 번에 처리하고, 토큰 값을 돌려받은 요청에만 새 토큰을 발급한다.",
+      "pipeline": {
+        "asIs": "@flow 갱신 토큰 사용\n! 먼저 들어온 요청이 토큰을 삭제하기 전에 다른 요청도 같은 토큰을 읽을 수 있다.\n갱신 요청 -> 토큰 조회 -> 토큰이 있는가?\n토큰이 있는가? -> 토큰 삭제 | 예\n토큰 삭제 -> 새 토큰 발급\n토큰이 있는가? -> 요청 거부 | 아니요",
+        "toBe": "@flow 갱신 토큰 사용\n갱신 요청 -> 토큰 조회와 삭제를 한 번에 처리 -> 토큰 값을 받았는가?\n토큰 값을 받았는가? -> 새 토큰 발급 | 예\n토큰 값을 받았는가? -> 요청 거부 | 아니요"
+      },
+      "implementation": "## 작업 배경\n갱신 토큰은 한 번만 사용할 수 있어야 한다. 예를 들어 클라이언트가 첫 응답을 기다리다가 같은 토큰으로 다시 요청해도 서버는 갱신을 두 번 허용해서는 안 된다.\n\n## 현재 동작\n현재 서버는 갱신 요청을 받으면 저장소에서 토큰을 조회한다. 토큰이 없으면 요청을 거부한다. 토큰이 유효하면 저장소를 다시 호출해 그 토큰을 삭제한 뒤 새 토큰을 발급한다.\n\n## 문제점\n### 동시 요청 두 건이 같은 토큰으로 모두 승인될 수 있다\n원인 · 첫 번째 요청의 조회가 끝나도 삭제가 실행될 때까지 토큰은 저장소에 남아 있다. 그사이에 두 번째 요청이 들어오면 서버는 같은 토큰을 다시 읽고 유효하다고 판단한다.\n\n영향 · 첫 번째 요청이 원래 토큰을 삭제한 뒤에도 두 번째 요청은 이미 읽은 값으로 새 토큰을 발급받을 수 있다.\n\n## 구현 계획\n### 한 번의 연산으로 갱신 토큰을 읽고 삭제한다\n저장소가 토큰을 읽는 동시에 삭제하면 두 요청이 같은 값을 읽을 틈이 사라진다. 변경 후 서버는 저장소에서 토큰 값을 돌려받은 요청에만 새 토큰을 발급한다. 나머지 요청에는 토큰을 찾지 못했을 때와 같은 거부 응답을 보낸다.\n\n#### 상세 구현\n- 갱신 요청을 처리하는 `src/tokens.ts`에서 조회와 삭제를 따로 호출하던 코드를 기존 저장소의 원자적 연산으로 교체한다.\n- 새 연산은 조회와 삭제를 함께 수행하고 삭제한 값을 반환한다. 갱신 처리 코드는 별도 조회 없이 이 반환값으로 발급 여부를 결정한다.\n- 반환값이 없으면 기존 거부 경로를 사용한다. 성공과 거부 응답의 형식은 그대로 유지한다.\n\n## 완료 조건\n- 유효한 토큰으로 한 번 갱신을 요청하면 새 토큰을 받는다.\n- 두 요청이 유효한 토큰 하나를 동시에 사용하면 한 건만 성공한다. 서버는 나머지 요청에 새 토큰을 발급하지 않고 기존 거부 응답을 보낸다.\n- 두 요청이 끝난 뒤 원래 토큰으로 다시 요청하면 서버가 거부한다.\n- 처음부터 저장소에 없던 토큰으로 요청해도 기존과 같은 거부 응답을 받는다.",
+      "commitIds": ["c-consume"], "testIds": ["t-race"]
+    }
+  ],
+  "prs": [{
+    "id": "pr-auth", "repository": "auth-service", "title": "[FIX] 토큰 갱신 시 중복 발급 방지", "purpose": "동시에 들어온 요청에도 갱신 토큰을 한 번만 쓸 수 있도록 한다.",
+    "scope": "인증 서비스의 토큰 저장소와 갱신 처리 경로",
+    "commits": [{
+      "id": "c-consume", "message": "[FIX] 갱신 토큰 조회 및 삭제를 원자적 연산으로 변경", "purpose": "다른 요청이 삭제 직전의 갱신 토큰을 읽지 못하게 한다.",
+      "changes": ["저장소를 한 번만 호출해 토큰을 삭제하고 그 값을 받아 온다."], "plannedFiles": ["src/tokens.ts"]
+    }]
+  }],
+  "tests": [{
+    "id": "t-race", "level": "unit", "commitId": "c-consume", "name": "같은 토큰으로 동시에 두 번 갱신을 요청하면 한 건만 성공한다", "type": "Unit",
+    "purpose": "서버가 새 토큰을 중복 발급하지 않는지 확인한다. 두 요청이 끝난 뒤 원래 토큰을 다시 사용해 서버가 거부하는지도 확인한다.",
+    "given": "저장소에 아직 사용하지 않은 유효한 갱신 토큰이 하나 있다.",
+    "when": "같은 토큰으로 두 요청을 동시에 보낸다. 두 응답을 모두 받으면 원래 토큰으로 다시 요청한다.",
+    "then": "처음 두 요청 중 한 건만 새 토큰을 받는다. 나머지 한 건과 이후의 재사용 요청은 기존 거부 응답을 받는다.",
+    "steps": ["같은 토큰을 넣은 두 갱신 요청을 동시에 시작한다.", "두 응답을 모두 받아 각 요청의 성공 여부와 새 토큰 발급 여부를 확인한다.", "원래 토큰으로 다시 갱신을 요청하고 응답을 확인한다."]
+  }]
+}
+PLAN
+```
+
+Array order sets commit order. The server derives commit-level `testIds`, `lastProgressRevision`, `sinceRevision`, timestamps, confirmation and history. Use `commit-status` for progress. Omitted array entries are removed. Planned files and scenarios express intent only.
+
+## Control terminal sessions
+
+1. Run `munni pane current --json` inside a Munni terminal to get your current `paneId`, `tabId`, `sessionId`, and `taskId` from the server. From another shell, use `munni pane list --json`, `munni tab list --json`, and `munni session list --json` to find explicit IDs and check directories. The shell's initial workspace and Task environment variables can become stale after a move.
+2. For workers in a Munni plan use [plan launch](#publish-the-tree-and-delegate) and skip step 3. For standalone terminals, create a dedicated PTY with `munni pane split --current --direction right --json --name "Backend"` or `munni tab create --name "Backend" --json`. Capture the returned `sessionId`. A split inherits the target session’s Task. Use `--task ID` to put a child Task in the same workspace. New workspaces start unlinked unless you pass `--task ID`. From outside Munni, use `--pane ID` for a split. If parallel edits need isolation, prepare the agreed worktrees with Git and pass each directory with `--cwd`.
+3. Only for a standalone shell, send `munni session send "$id" --enter "codex"` (or `claude`). Keep text and Enter in one command to prevent interleaved submissions. Inspect `munni session read "$id" --lines 40` and confirm the agent is at a prompt that accepts input. A login, trust, or confirmation screen may need user attention. Use visible output to judge readiness and completion.
+4. For a plan worker, use `munni plan dispatch` as described below. For a standalone task or a subsequent correction, deliver the task and constraints. For a short single-line instruction use `munni session send "$id" --enter "Implement the backend task described above."`. For multiline input in an agent prompt that supports bracketed paste, pass a single quoted argument with `--paste`.
+
+   ```sh
+   munni session send "$id" --paste --enter 'Implement the agreed API change.
+   Stay within the assigned files and report your verification results.'
+   ```
+
+5. Read short recent tails, increasing the line count only when needed. If a full-screen prompt is ambiguous, inspect the GUI or use `munni session read "$id" --lines 20 --raw` for the buffered control sequences. The text view summarizes output and can miss screen redraws. Check reported results against the task before deciding what to send next. Use `munni session key` for `escape`, `ctrl+c`, `tab`, or `up`/`down`/`left`/`right` when directing the current prompt.
+
+A successful command confirms that Munni accepted it. A running terminal indicates the Shell process is alive. Judge agent progress and completion from the agent's output and deliverables. Keep sessions available when work finishes. Use `munni session kill "$id"` only for an explicitly authorized session after checking its ID and ownership. If the socket is unavailable, confirm that the Munni server is running and that the CLI uses the same `MUNNI_RUNTIME_DIR` as the GUI.
+
+## Place standalone terminals
+
+Run only the requested example. For a split, replace `right` with `left`, `up` or `down` as requested. Keep `--json` immediately after the direction. Optional `--name`, `--task` and `--cwd` follow it. Read the new `sessionId` from each creation result and substitute it for the corresponding placeholder below. A request for just a pane ends after the split.
+
+```sh
+# Right pane with Claude Code
+munni pane split --current --direction right --json --name "API · Claude"
+munni session send <api-session-id> --enter claude
+munni session read <api-session-id> --lines 40
+
+# Separate workspace with Codex
+munni tab create --name "Review · Codex" --json
+munni session send <review-session-id> --enter codex
+munni session read <review-session-id> --lines 40
+
+# Dev server below, when the project defines npm run dev
+munni pane split --current --direction down --json --name "Dev server"
+munni session send <dev-session-id> --enter 'npm run dev'
+munni session read <dev-session-id> --lines 40
+```
+
+Creation leaves the GUI's selected pane in place. When requested, use `munni pane focus ID` or `munni tab focus ID` to select the corresponding view in the GUI. Use `pane close` and `tab close` to close views while keeping their PTYs available. Open a session again from the GUI's Sessions list.
+
+## Organize a project by Task
+
+- Create the agreed parent and its children. Use the absolute project directory as the project ID. Save the emitted Task IDs independently of session IDs.
+
+  ```sh
+  munni task create --project /absolute/project --title "Recommendation feature" --json
+  munni task create --parent <parent-id> --title "API" --json
+  munni task create --parent <parent-id> --title "Algorithm" --json
+  munni task list --project /absolute/project --json
+  ```
+
+- For manually managed, ungrouped workers, create separate worktrees with Git CLI. Assign each existing directory before creating its terminal. A directory change applies to future sessions. Children without an explicit directory inherit from the nearest ancestor, then the project.
+
+  ```sh
+  munni task update <api-id> --cwd /absolute/worktrees/api
+  munni task update <algo-id> --cwd /absolute/worktrees/algorithm
+  munni task show <api-id> --json
+  ```
+
+- Launch planned workers as described below and follow the readiness, prompt, and output steps above. Set status explicitly, using `pending`, `in_progress`, `completed`, or `blocked`. Confirm completion from the results before marking a task complete. Parent status is independent of child status. Take the first revision from `task.revision` in `task show --json`, then keep the revision returned by each successful update. Recheck the assignment on conflict.
+
+  ```sh
+  munni task update <api-id> --status in_progress --revision <reviewed-task-revision> --json
+  munni task update <api-id> --status completed --revision <returned-task-revision> --json
+  ```
+
+- `munni task attach <task-id> <session-id>` links the existing session in place and preserves the open view and shell directory. `munni task detach <task-id> <session-id>` returns it to general terminals. `munni task delete <task-id>` requires a leaf Task with no running linked sessions.
+
+### Text flowcharts for changed behavior
+
+- Draw only when a reviewer can see a change of behavior more easily than in the prose. Use a data path for reads, writes and handoffs, an execution path for ordering or retries, and a user action and visible outcome for interaction changes. Omit unchanged paths and edits limited to wording, prompts, styling, local calculations or test expectations.
+- Trace the actual entry point, components, calls and outputs in the correct worktree. Use real component or function names. Include the data, job ID, trigger or condition on the link where it matters. Ensure an explicit user action, a waiting state and an automatic retry are distinguishable. Check against both the implementation paragraphs and the planned tests. If the existing route is unknown, state the gap in the prose and defer the diagram.
+- Keep the optional `pipeline.asIs` and `pipeline.toBe` fields as two multiline strings. Put **one change per @flow section**. Start each with `@flow Title`, using the identical title in both strings in the user's language. Put a one-line explanation of the current problem below the AS-IS title with `! `. Use repeated @flow sections in the same phase for independent changes, such as starting analysis and accepting its result. For a new path, show the actual prior behavior at the insertion point.
+- Write only connected step names and links. On separate lines use `A -> B -> C` for a sequence or `A -> B | condition or payload` for one labeled edge. Write the main route first. Further targets from the same step are branches. Name each outcome. Repeat a target verbatim for a join or a retry. Give distinct actions distinct names, even if they use the same service. Keep names of identical steps exactly the same on both sides, including spacing. Reserve `->`, `→` and `|` for syntax. A single step can stand alone.
+- Aim for 3–6 steps per comparison. Munni renders the nodes and arrows, aligns shared steps and marks added, removed or rerouted steps. Do not draw boxes, align spaces, insert change markers, generate images or call Archify. Encode line breaks as `\n` in JSON. The limits per phase are 12 pairs, 24 nodes per side per pair and 8 exits per node.
+- Preserve unrelated work, IDs and diagrams. Keep the implementation paragraphs authoritative and commentable. On an explicit format-only revision, preserve scope and progress and only change the requested explanations. On design changes update the prose, summary and relevant paths together. Reread `munni plan show` and verify the saved titles, paths and conditions. Never stop live terminals to apply a server update.
+
+For example, use these two strings in a single phase with two distinct changes.
+
+```json
+{
+  "asIs": "@flow 분석 요청 시점\n! 저장이 끝나기 전에 분석을 요청할 수 있다.\nEditorCanvas -> 분석 API\n@flow 결과 확인\n! 이전 본문의 결과로 완료를 표시할 수 있다.\n서버 응답 -> 완료 표시",
+  "toBe": "@flow 분석 요청 시점\nEditorCanvas -> 저장 큐\n저장 큐 -> 분석 API | 저장 완료\n저장 큐 -> 요청 중단 | 실패 또는 편집\n@flow 결과 확인\n서버 응답 -> 본문 비교\n본문 비교 -> 완료 표시 | 일치\n본문 비교 -> 추천 잠금 및 재분석 안내 | 불일치"
+}
+```
+
+## Publish the tree and delegate
+
+Use one Task for each planned worker. During initial planning only, you may create children with `munni task create --parent <goal-id> --title <task> --description <scope> --json` before assigning them in the goal's plan. Keep those IDs and terminal sessions stable for follow-up fixes. Use the goal ID for plan commands and the child ID for its status and activity. A normal single-agent plan needs no workers.
+
+This excerpt illustrates assignment and test links for a form that reports only that saving failed. Keep implementation text and PRs in the complete plan. Replace placeholders with real child Task IDs and use existing commit IDs.
+
+```json
+{
+  "phases": [
+    {"id":"api","title":"저장할 수 없는 입력값을 필드별로 알려 준다","summary":"현재 저장 요청이 거부되면 화면에서는 어떤 입력값이 잘못됐는지 알 수 없다. 서버가 입력값을 검사한 뒤 오류 메시지마다 필드 이름을 함께 보내도록 변경한다.","taskId":"<api-id>","commitIds":["c-api"],"testIds":["t-api"],
+      "execution":{"model":"gpt-6.2-astra","effort":"high","reason":"여러 입력값이 함께 잘못된 경우에도 각 오류가 응답 규격에 맞는지 확인해야 한다."}},
+    {"id":"ui","title":"수정할 입력란 옆에 저장 오류를 표시한다","summary":"현재는 저장에 실패하면 사용자가 모든 입력란을 다시 살펴봐야 한다. 변경 후에는 화면에서 저장 API가 보낸 필드 이름으로 해당 입력란을 찾아 그 옆에 오류 메시지를 표시한다.","taskId":"<ui-id>","commitIds":["c-ui"],
+      "execution":{"model":"gpt-6.2-sol","effort":"medium","reason":"이미 정해진 필드 이름을 기존 입력란과 연결하는 작업이다."}}
+  ],
+  "workers": [
+    {"taskId":"<api-id>","role":"서버에서 입력값을 검증하고 필드별 오류를 반환한다.","stage":"Backend","branch":"feature/api","worktree":"/work/api","files":["src/api.ts"],"commitIds":["c-api"],"dependsOn":[]},
+    {"taskId":"<ui-id>","role":"저장 응답의 오류를 해당 입력란 옆에 표시한다.","stage":"Frontend","branch":"feature/form","files":["src/form.tsx"],"commitIds":["c-ui"],"dependsOn":["<api-id>"]}
+  ],
+  "tests": [
+    {"id":"t-api","level":"unit","commitId":"c-api","name":"이름을 비워 저장하면 서버가 이름 필드의 오류를 반환한다","type":"Unit","purpose":"화면이 응답만으로 사용자가 고칠 입력란을 찾을 수 있는지 확인한다.","given":"이름만 비어 있고 다른 입력값은 유효하다.","when":"서버에 저장을 요청한다.","steps":["이름을 비운 요청을 보낸다.","응답 상태와 오류에 연결된 필드 이름을 확인한다."],"then":"서버가 HTTP 400과 함께 이름 필드를 지정한 오류 메시지를 반환한다."},
+    {"id":"t-flow","level":"integration","name":"유효한 양식을 저장하면 새 항목이 목록에 보인다","type":"Integration","purpose":"오류 표시 방식이 바뀌어도 유효한 입력은 서버에 저장되고 화면에 반영되는지 확인한다.","given":"모든 입력값이 유효하다.","when":"사용자가 저장 버튼을 누른다.","steps":["양식을 채워 저장한다.","목록을 다시 불러와 입력한 값을 찾는다."],"then":"다시 불러온 목록에 방금 저장한 항목이 표시된다."}
+  ]
+}
+```
+
+- A grouped worker owns commits only in its group’s PR. An ungrouped worker can own several commits across PRs. A commit has one worker. `dependsOn` lists sibling Task IDs. Leave it empty for independent work. Omit the integration scenario when unnecessary. For a unit test without a planned commit, use `taskId` for the assigned worker. `worktree` describes a planned absolute path. After creating the agreed Git worktree separately, set the actual Task directory before starting the terminal.
+- After the user authorizes execution, verify the latest confirmed plan and the child's dependencies and worktree. Reuse a running worker for follow-up corrections. For a **new planned worker** run `munni plan launch <goal-id> <child-id> --revision <current-confirmed-revision> --json` from the parent's linked terminal. This is the launch path even if the parent is Claude. Do not use a generic split, a bare Codex command, an internal subagent or a remembered model for that worker. The server reads the latest Tree override at launch, falling back to the plan recommendation. A stale revision, unsupported server or missing assignment requires reconciliation before proceeding.
+- Check the returned Task ID, model, effort and session ID. A later model change applies to the next fresh launch. Verify the assigned agent is ready with `munni session read <session-id> --lines 40`. Never type through a trust, login, permission or model availability prompt. Do not duplicate an active assignment.
+- From the linked parent terminal, run `munni plan dispatch <goal-id> <child-id> --session <session-id> --revision <current-confirmed-revision> --json` for each new or reused ready worker. This sends the original approved goal, approach, phases, detailed implementation, diagrams, assignments, PRs, commits and checks directly to the worker. Old revisions and deleted tests stay out. Very large plans use numbered pages of the same text. Read every page. Never rewrite or abbreviate the assignment in a manual prompt. Send any additional cross-worker decisions separately. Verify delivery from the child's output before retrying.
+- As a worker, verify the original plan, revision, own Task and scope, shared context, working directory, branch and dependencies before editing. Record your understanding of the goal, assigned change, prerequisites and success criteria as a progress entry. Treat the other phases as context. Report discrepancies before changing code.
+- As main, verify that first progress entry and actual results. Start independent workers together. For dependent work, verify prerequisites, mark the corresponding child Tasks completed, refresh context and only then launch and dispatch the next workers. Phase and commit status alone cannot release a dependency. Track shared-contract changes, retain terminals for corrections, and own the integration checks. Report incomplete items. An approved Git group includes its planned local merges. Require separate authorization for push, remote PRs, merging into the target branch and deployment.
+- If the plan changes, inspect shared context and the current plan, amend the full document with `--reason`, and notify affected workers. Add new children and update dependencies and integration scenarios before integration. Remove worker references before moving or deleting a Task. Respect the user's existing agent permissions and approval preferences.
+
+### Execute a reviewed group
+
+After `confirm --assign`, use `munni plan git <goal-id> <group-id> <action> --revision <current-confirmed-revision> --json`. Reread the latest plan and work context before each action. Stop on a changed assignment or an unsupported server and keep existing terminals intact.
+
+1. Main runs `prepare` after external prerequisites have been verified and integrated. Run it serially per repository. Check `agents[phaseId]` for each actual checkout and branch, the group PR checkout and the final `workspace`. Use `status` to inspect an existing setup. Use the standard launch and dispatch commands above for every ready agent. Keep independent workers concurrent.
+2. Each implementer commits only their assigned changes, records change evidence and runs their current checks. Mark the child complete only when verified. For parallel work the merge agent runs `merge` in the group, preserves each commit, resolves conflicts in the specified PR checkout and validates shared interfaces. On a conflict inspect both changes, record the decision, finish the merge and repeat the same command. Avoid force, reset and automatic conflict choices.
+3. Run `integrate` for each verified group in dependency order. Resolve final-checkout conflicts there and carry necessary code fixes back to their owning PR. Verify `status` before downstream work. When the user authorized remote publication, `publish --allow-push` creates a draft PR or updates the existing PR for that branch. Report the URL. Remote merge is separate. Keep worktrees available for corrections. Only use `cleanup` when requested, after merged worker terminals have closed.
+4. Run integration checks against the combined checkout using `munni test run <goal-id> <test-id> --group <group-id> --revision N -- <command> [args...]`. For a cross-repository test choose the runner's group and point its dependencies to the other final checkouts. A later code change requires a fresh check.
+5. When Dev is configured, send the user to **Dev 환경 배포 및 테스트** after integration. The user previews the exact services and starts replacement from the panel. Leave unrelated containers, volumes and production untouched. For a fix request return to the original agents, update their commits and evidence, repeat local merge and integration, and hand deployment back to the user.
+
+## Summarize and share context
+
+Before starting or resuming assigned work, run `munni context show <task-id> --json`. This returns the whole goal, siblings, prerequisites, outstanding questions, current test results and a chronological event window. Remember the returned `cursor` for this agent. Use `--since <cursor>` to refresh before handing off, changing shared interfaces or starting dependent work. For a truncated window, page back with `--before <earliest-seq>`. Check the current plan and reconcile any changes to your inputs first. Open evidence with `munni context evidence <event-task-id> <seq> --json`.
+
+For each direct user exchange on a Munni-linked Task, immediately before sending your answer, record exactly one `munni context turn` on that Task. Write in the user's language. Summarize the user's question or request in one short line and the actual answer or result in one or two sentences. Include `--action` only for a concrete action still needed from the user. The next turn replaces this reminder. Use a separate question or approval for persistent blockers and resolve them when answered. Avoid duplicate reminders. Skip internal agent messages, tool output, private reasoning, secrets and unrelated chat. Do not turn automatic Task events into conversations. Do not invent past exchanges.
+
+For context entries about a plan or significant feedback, summarize in the user's language. Retain the reason for the request, scope, agreed decisions, constraints, changes, verification gaps and the next concrete action. Distinguish proposed options from confirmed decisions. Use `--original` for the exact relevant request or answer where useful. Keep these entries brief. The length guidance for context turns and activity records applies only to those records. Write plan fields using the plan guidance above. Skip repeated tool logs, private reasoning, secrets and ordinary chat. Record meaningful changes as they occur, including a brief handoff before switching away. Avoid duplicating automatically logged plan edits, Task transitions and test reports.
+
+```sh
+munni context turn <goal-id> --question "What happens on a second request?" --answer "A second request reuses the saved result."
+munni context add <goal-id> --kind decision --summary "Use idempotent retries" --reason "Prevent duplicate saves" --next "Check concurrent submissions"
+munni context add <child-id> --kind change --summary "Updated request schema" --git --next "UI worker should refresh types"
+munni context add <child-id> --kind deviation --summary "Shared types also needed edits" --reason "The request type is generated"
+munni context add <child-id> --kind approval --summary "Approve the additional schema migration?"
+munni context resolve <child-id> <seq> --summary "User declined the migration" --next "Retain the current schema"
+```
+
+Use `progress` for a checkpoint, `change` for implementation changes, `question` or `approval` for a real human decision. Resolve only the matching item after a response. Record code changes **before** verification. A later change marks earlier checks for that worker and integration results for retest. Keep Task status and commit progress current separately. An approval entry records a request. It cannot grant permissions.
+
+## Record tests and evidence
+
+For a planned task, both main and worker agents must read the saved plan and current test list immediately before each run, retry or manual check. Use the owning `planTaskId`, including for delegated work. Choose only a current ID assigned to this task and follow its current conditions, steps and pass criteria. Do not use a remembered list, an old handoff or a Markdown copy as the run list. An empty list means there are no planned tests to run.
+
+For managed groups, run unit commands only after the assigned worktree has been prepared. Recheck the test status after a change of owner or directory. Run each authorized scenario through `munni test run` with its reviewed revision. Scope the command to the selected test. Avoid broad suite commands that would include removed or unplanned tests. If no safe filter exists, explain the issue before running the suite. For a removed test, skip it entirely. On a revision conflict reread the plan and reconcile the change before continuing. Do not substitute a fresh revision on an old command or report.
+
+```sh
+munni plan show <goal-id> --json
+munni test list <goal-id> --json
+munni test run <goal-id> t-api --revision <reviewed-plan-revision> --json -- npm test -- api
+munni test record <goal-id> t-flow --revision <reviewed-plan-revision> --status passed --summary "Saved record visible after reload" --screenshot /path/to/capture.png --json
+```
+
+Run only authorized commands, using one scenario ID for the command that verifies it. The CLI runs it in the owning Task directory or the selected final checkout for an integration test with `--group`, captures the exit code and output, and returns a nonzero exit code on failure. Read the saved report before retrying. For a manual UI check, actually exercise the scenario, capture the relevant screen and compare it to the expected result before reporting. Attach an existing PNG or JPEG with `--screenshot`, or a text file with `--log` for a manual report. Use `--git` for a local status and tracked diff snapshot. Review evidence for sensitive information before saving it. A manual result remains labeled as reported. Investigate stale results before marking the Task complete.
