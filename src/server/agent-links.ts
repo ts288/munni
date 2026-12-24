@@ -1,0 +1,217 @@
+import { randomBytes } from 'node:crypto'
+import { isAbsolute } from 'node:path'
+import type { AgentIdentity, AgentResume, AgentStart, PairRequest, PaneLink } from '../shared/types'
+import { ConversationStore, conversationKey } from '../runtime/conversation-store'
+import type { Layout } from './layout'
+import type { RestoreTarget } from '../runtime/layout-store'
+import type { SessionManager } from './session-manager'
+import type { TaskStore } from './task-store'
+
+type LiveAgent = AgentIdentity & { sessionId: string; cwd?: string }
+
+// A live caller is tied to a running PTY. Its saved Task belongs to the
+// conversation and survives the loss of both the PTY and the workspace.
+export class AgentLinks {
+  private readonly bound = new Map<string, LiveAgent>()
+  // The agent can exit to the shell between two /resume calls. Retain only
+  // ownership of the displayed Task, never the ability to act as that caller.
+  private readonly owners = new Map<string, { id: string; taskId: string }>()
+  private readonly pending = new Map<string, { agent: AgentIdentity; request: PairRequest }>()
+
+  constructor(private sessions: SessionManager, private layout: Layout, private tasks: TaskStore,
+    private store: ConversationStore, private changed: () => void) {}
+
+  prune() {
+    let unbound = false
+    for (const [id, link] of this.bound) {
+      if (this.sessions.foreground(link.sessionId) !== link.provider) {
+        this.bound.delete(id)
+        unbound = true
+      }
+    }
+    for (const [id, pair] of this.pending) {
+      if (pair.request.expiresAt <= Date.now()) this.pending.delete(id)
+    }
+    if (this.owners.size) {
+      const live = new Set(this.sessions.list().filter(s => s.processStatus === 'running').map(s => s.id))
+      for (const sessionId of this.owners.keys()) if (!live.has(sessionId)) this.owners.delete(sessionId)
+    }
+    if (unbound) this.changed()
+  }
+
+  lookup(agent: AgentIdentity) {
+    this.prune()
+    const link = this.bound.get(conversationKey(agent))
+    return link ? this.layout.current(link.sessionId) : null
+  }
+
+  requests() {
+    this.prune()
+    return [...this.pending.values()].map(item => item.request)
+  }
+
+  request(agent: AgentIdentity & { cwd: string }) {
+    const id = conversationKey(agent)
+    if (this.lookup(agent)) throw new Error('Already paired. Check munni pane current --json.')
+    const previous = this.pending.get(id)
+    if (previous) return previous.request
+    if (this.pending.size >= 32) throw new Error('Too many pending terminal links')
+    if (typeof agent.cwd !== 'string' || !agent.cwd.startsWith('/')) throw new Error('Invalid caller directory')
+    const request = {
+      provider: agent.provider, code: randomBytes(5).toString('hex'), cwd: agent.cwd, expiresAt: Date.now() + 120000,
+    }
+    this.pending.set(id, { agent, request })
+    this.changed()
+    return request
+  }
+
+  accept({ sessionId, paneId, tabId }: PaneLink, code: string) {
+    this.prune()
+    const entry = [...this.pending.values()].find(item => item.request.code === code)
+    if (!entry) throw new Error('Pairing request expired. Request a new code.')
+    if (this.layout.current(sessionId).tabId !== tabId) throw new Error('Terminal moved. Select it again.')
+    const result = this.fromHook({ ...entry.agent, sessionId, paneId, source: 'resume' })
+    if (result?.status === 'conflict') throw new Error('This terminal has another Task. Resume in a free terminal.')
+  }
+
+  private current(sessionId: string) {
+    return [...this.bound.values()].find(item => item.sessionId === sessionId)
+  }
+
+  directory(sessionId: string, provider: AgentIdentity['provider']) {
+    const agent = this.current(sessionId)
+    return agent?.provider === provider ? agent.cwd : undefined
+  }
+
+  restoring(sessionId: string) {
+    const target = this.sessions.restoring(sessionId)
+    if (target && this.tasks.has(target.taskId) &&
+        this.store.get(conversationKey(target.agent))?.taskId === target.taskId) return target
+  }
+
+  restoreVerified(sessionId: string, target: RestoreTarget) {
+    if (this.restoring(sessionId) !== target || this.current(sessionId)) return
+    const { paneId, tabId, taskId } = this.layout.current(sessionId)
+    if (!tabId || (taskId && taskId !== target.taskId) || this.lookup(target.agent)) return
+    this.verify(target.agent, sessionId, paneId)
+    this.layout.assignTask(sessionId, target.taskId)
+    this.remember(target.agent, sessionId, target.taskId)
+  }
+
+  // A sibling may finish restoring first and trigger a layout write. Keep
+  // the original launch target on disk without presenting it as a live pair.
+  capture(sessionId: string, taskId?: string): RestoreTarget | undefined {
+    const pending = this.restoring(sessionId)
+    if (pending && (!taskId || taskId === pending.taskId)) return pending
+    const agent = this.current(sessionId)
+    if (!taskId || !agent || this.sessions.foreground(sessionId) !== agent.provider ||
+        this.store.get(conversationKey(agent))?.taskId !== taskId) return
+    const { provider, conversationId, cwd } = agent
+    return { taskId, agent: { provider, conversationId, cwd } }
+  }
+
+  private verify(agent: AgentIdentity, sessionId: string, paneId: string) {
+    this.prune()
+    const existing = this.bound.get(conversationKey(agent))
+    if (existing && existing.sessionId !== sessionId && this.layout.current(existing.sessionId).tabId) {
+      throw new Error('This conversation is already paired with a different live terminal.')
+    }
+    if (this.sessions.foreground(sessionId) !== agent.provider || this.sessions.info(sessionId).paneId !== paneId) {
+      throw new Error('Select the terminal running the matching agent.')
+    }
+  }
+
+  private bind(agent: AgentIdentity & { cwd?: string }, sessionId: string) {
+    this.sessions.finishRestore(sessionId)
+    const previous = this.current(sessionId)
+    if (previous) this.bound.delete(conversationKey(previous))
+    const id = conversationKey(agent)
+    const cwd = typeof agent.cwd === 'string' && isAbsolute(agent.cwd) ? agent.cwd : undefined
+    this.bound.set(id, { sessionId, provider: agent.provider, conversationId: agent.conversationId, cwd })
+    this.pending.delete(id)
+    this.changed()
+  }
+
+  // Resolve the caller before a mutation. A hook or a confirmed pairing
+  // also covers GUI actions and CLIs without a conversation environment.
+  caller(sessionId: string, link?: PaneLink, target?: string | null) {
+    this.prune()
+    const current = this.current(sessionId)
+    if (link?.agent) {
+      this.verify(link.agent, sessionId, link.paneId)
+      if (current && conversationKey(current) !== conversationKey(link.agent)) {
+        throw new Error('The active conversation changed. Check the caller before linking.')
+      }
+    }
+    const agent = link?.agent ?? current
+    if (agent && target !== undefined) this.checkTarget(agent, target)
+    return agent
+  }
+
+  checkTarget(agent: AgentIdentity, target: string | null) {
+    const saved = this.store.get(conversationKey(agent))
+    if (saved && saved.taskId !== target && this.tasks.has(saved.taskId)) {
+      throw new Error('Conversation is already linked to Task ' + saved.taskId + '. Resume it in a free terminal or detach it first.')
+    }
+  }
+
+  remember(agent: AgentIdentity | undefined, sessionId: string, taskId: string | undefined) {
+    const owner = this.owners.get(sessionId)
+    this.owners.delete(sessionId)
+    if (!agent) {
+      if (!taskId && owner) {
+        const saved = this.store.get(owner.id)
+        if (saved?.taskId === owner.taskId) this.store.set(saved, undefined, null)
+      }
+      return
+    }
+    const { tabId } = this.layout.current(sessionId)
+    this.store.set(agent, taskId, tabId)
+    if (taskId) this.owners.set(sessionId, { id: conversationKey(agent), taskId })
+    if (!this.current(sessionId)) this.bind(agent, sessionId)
+    else this.changed()
+  }
+
+  fromHook(agent: AgentStart): AgentResume | undefined {
+    const { sessionId, paneId } = agent
+    this.verify(agent, sessionId, paneId)
+    const target = this.restoring(sessionId)
+    const source = agent.source === 'startup' && target && conversationKey(target.agent) === conversationKey(agent)
+      ? 'resume' : agent.source
+    const pane = this.layout.current(sessionId)
+    if (!pane.tabId) throw new Error('Cannot resume in a closed pane')
+    const id = conversationKey(agent)
+    const previous = this.current(sessionId)
+    if (source !== 'compact' && (source === 'clear' || !previous || conversationKey(previous) !== id)) {
+      this.sessions.agentSignal(sessionId, 'interrupt')
+    }
+    const owner = this.owners.get(sessionId)
+    const ownsPrevious = owner && owner.taskId === pane.taskId
+    if (source === 'compact' && previous && conversationKey(previous) !== id) return
+    const saved = source === 'resume' ? this.store.get(id) : undefined
+    let result: AgentResume | undefined
+    if (saved && this.tasks.has(saved.taskId)) {
+      if (pane.taskId && pane.taskId !== saved.taskId && !ownsPrevious) {
+        // A manually assigned Task must never be replaced by an unrelated resume.
+        if (previous) this.bound.delete(conversationKey(previous))
+        return { status: 'conflict', taskId: saved.taskId }
+      }
+      this.layout.assignTask(sessionId, saved.taskId)
+      this.owners.set(sessionId, { id, taskId: saved.taskId })
+      result = { status: 'restored', taskId: saved.taskId }
+    } else if (ownsPrevious && source !== 'compact' && (owner.id !== id || source === 'clear')) {
+      // We switched conversations, not Tasks. Keep the old conversation's
+      // durable link, but don't show it in the new conversation.
+      this.layout.assignTask(sessionId, undefined, owner.taskId)
+      this.owners.delete(sessionId)
+    } else if (source === 'startup' && pane.taskId) {
+      // A restored Task shell or worker can be assigned before its CLI starts.
+      // An explicitly assigned primary Task still wins over unrelated /resume.
+      this.checkTarget(agent, pane.taskId)
+      this.store.set(agent, pane.taskId, pane.tabId)
+      if (this.tasks.get(pane.taskId).parentTaskId) this.owners.set(sessionId, { id, taskId: pane.taskId })
+    }
+    this.bind(agent, sessionId)
+    return result
+  }
+}

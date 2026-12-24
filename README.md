@@ -1,0 +1,135 @@
+# Munni
+
+## Workspace recovery
+
+If a saved layout is unreadable or a terminal cannot start, Munni opens the available terminals and warns the desktop client. Before the next layout save, it copies the exact original to `layout-recovery-<id>.json` beside `layout.json`. If copying fails, the server leaves the original untouched and logs the error. Before a new save, the original is still `layout.json`.
+
+To retry, restore access to the missing directories first. Save work in all running sessions, quit the app and stop the server using `npm run server:stop`. This ends every session. Keep a separate copy of the current layout. If Munni saved a recovery copy, restore the desired compatible copy as `layout.json` before reopening the app. Restoring a layout does not replay previous shell commands.
+
+## CLI
+
+Build the CLI and link it into your user PATH from the repository root.
+
+```sh
+npm run build
+npm run cli:install
+munni session --help
+```
+
+The installer links `~/.local/bin/munni` to this checkout's `bin/munni` and leaves other installations intact. Keep the checkout in place. If needed, add `export PATH="$HOME/.local/bin:$PATH"` to your shell startup file and start a new shell. New Munni shells also receive the app's own `bin` directory. The command uses Node from PATH and connects to the same Unix socket as the desktop app. If you override `MUNNI_RUNTIME_DIR`, use the same absolute directory for both.
+
+```sh
+munni session list --json
+id=$(munni session create --name backend --cwd "$PWD")
+munni session rename "$id" "API implementation"
+munni session send "$id" --enter 'printf "ready\n"'
+munni session read "$id" --lines 40
+munni session kill "$id"
+```
+
+Use `session send ID --enter` to submit text and Enter together in a single write. With `--paste --enter` the Enter follows the bracketed paste. Omitting `--enter` preserves the original input.
+
+### Codex inside Munni
+
+Start the installed `codex` directly in the target pane. Munni passes the session identity to the shell and leaves shell startup files and Codex arguments alone. If a shell from an older build still shows `codex: function` for the old Munni launcher in `whence -w codex`, use `command codex` in that shell.
+
+For Codex installations that restrict Unix sockets, review [the two pane rules](scripts/munni-panes.rules). To install both the CLI and these optional user-wide [Codex rules](https://developers.openai.com/codex/rules/), run this once in a regular terminal from a trusted checkout.
+
+```sh
+npm run cli:install -- --codex-panes
+```
+
+This installs `munni-panes.rules` under `$CODEX_HOME/rules` (default `~/.codex/rules`). It allows current-pane lookup and splitting the calling pane in four directions. Matching commands run outside the sandbox without prompting in every workspace. Only enable this if you trust the `munni` executable on PATH, its build and the checkout. Managed restrictions still apply.
+
+For agent delegation, use `npm run cli:install -- --codex-agents <session-id>` with the actual target session UUID. This includes the pane rules and installs `munni-agents-<session-id>.rules`. It grants `session list` and `tab create` plus `session send`, `session key` and `session read` for that specific destination. Pass the literal session ID immediately after the subcommand. A new workspace or split gets a different session ID.
+
+**Security:** These rules let any Codex workspace read terminal output and run shell commands as your user in the permitted sessions. For automatic delegation to every existing and future session, the explicit option is `npm run cli:install -- --codex-agents all`. This grants broad access to other work, including unrelated terminals. Neither option adds a rule for `session kill`. A shell with input access can still run `exit` or other commands.
+
+To allow **every current and future munni command** from any Codex workspace, run the following from a trusted checkout.
+
+```sh
+npm run cli:install -- --codex-all
+```
+
+This installs `munni-all.rules` with `prefix_rule(pattern=["munni"], decision="allow")`. The rule covers all sessions and tasks, including terminal input, session termination and task deletion. It matches direct calls to `munni`. Managed restrictions and stricter rules still apply.
+
+Restart Codex after changing rules. The installer leaves existing files intact. Grants accumulate. To narrow access, remove `munni-all.rules` and any other unwanted grants such as `munni-agents-all.rules` from the rules directory and restart Codex. The terminal server can keep running.
+
+Compare the output of `munni pane current --json` in the original shell and inside Codex before splitting. They should have the same session ID. A missing or different ID can indicate a shared Codex daemon using another shell's environment. In that case start `codex --no-daemon` in the target pane. This flag does not grant socket access. For a permission error, check the active rules and run each command separately with the argument order shown below.
+
+### Open a saved workspace
+
+Select the **workspaces** heading or use the **Saved workspaces** button on the empty screen. Search by title, path or Task ID. Each top-level Task has one entry. Its workers belong to that workspace.
+
+Use the panel icons in the **workspaces** and **task** headers to collapse each sidebar. Reopen a collapsed panel at the corresponding edge of the terminal toolbar, including in Tree view.
+
+- **Switch** returns to an open workspace without launching another agent.
+- **Restore** reopens the workspace with its terminal tabs, splits, tree and task details. Running terminals reconnect in place. For an ended main or worker session, Munni starts the linked Codex or Claude conversation in a fresh terminal. If a live shell has moved on to a different program, it stays intact and the conversation gets a separate terminal.
+- A Task without a recorded conversation opens with its existing plan, test records and context. For older Tasks with multiple possible conversations, use `/resume` to select one.
+
+Closing a workspace keeps its live processes and records its layout under `~/.local/share/munni/closed-workspaces/` (or the configured runtime directory). Each saved pane can include the Task, working directory and verified provider and conversation ID. No command history or terminal output is replayed. Quitting only the desktop app leaves the server and its sessions running. Reopening the app reconnects to the last visible workspaces.
+
+### Recover a missing terminal link
+
+For an unlinked terminal, open **Tree** or the right sidebar and select **Link existing task to this terminal**. This separate action attaches the selected Task to the current shell. **Create new task** requires a name and an absolute project directory. Both actions preserve the shell directory. Verify it before editing.
+
+For a new plan inside Munni, run `munni pane current --json`, then `munni task create --current --project /absolute/project --title "Goal" --json` in the unlinked terminal. Use `munni task attach TASK_ID --current` instead to recover a saved task. Publishing with `munni plan update TASK_ID --current --file plan.json --json` checks that the target is linked to the calling terminal. The unqualified commands remain available for external automation and creating workers.
+
+### Workspaces and panes
+
+The CLI uses `munni tab` to manage workspaces. The `--tab` option, `tabId` field and `MUNNI_TAB_ID` variable refer to a workspace ID.
+
+```sh
+munni pane current --json
+munni pane split --current --direction right --json --name "API worker"
+munni pane list --tab "$tab_id" --json
+munni pane focus "$pane_id"
+munni pane close "$pane_id"
+
+munni tab create --name "Review" --json
+munni tab rename "$tab_id" "Code review"
+munni tab list --task "$task_id" --json
+munni tab focus "$tab_id"
+munni tab close "$tab_id"
+```
+
+Run `munni pane --help` and `munni tab --help` for all options. Run `pane current` inside a Munni terminal. A running session with its view closed still returns its pane and Task IDs, with `"tabId": null`. Splitting requires an open view. From elsewhere, use `pane list` and pass an explicit `--pane ID` to split. The server resolves the current layout from `MUNNI_SESSION_ID`. The `MUNNI_PANE_ID`, `MUNNI_TAB_ID`, and `MUNNI_TASK_ID` values describe the placement at shell launch. General panes return `"taskId": null` in JSON.
+
+Splitting starts a separate PTY to the right, left, above, or below the target on the same page. Splits inherit the target session’s Task. Pass `--task ID` to start a child in the same workspace. A new workspace always starts unlinked unless `--task ID` is specified. The `tab list --task ID` filter matches any open pane in a workspace. The working directory is the explicit `--cwd`, the Task's effective directory, or the source pane's initial directory for a general split. A general workspace created from the CLI uses the caller's working directory. A missing or inaccessible chosen directory fails creation. Both create and split return the pane, workspace, session, and Task IDs with `--json`. Use the returned `sessionId` with `session send`, `key`, and `read`.
+
+The server holds open workspaces and layouts for its lifetime, including while the GUI is closed. The GUI restores that layout on reconnect and stores its own active selections and split sizes. CLI creation preserves the GUI's current selection. Use `pane focus` or `tab focus` to request selection in a connected GUI. With no open GUI window, the command reports that no request was delivered. `pane close` and `tab close` close views and leave the PTYs available. Use `session kill` to end a PTY and remove its pane.
+
+`send` writes text as supplied and does not append Enter. Use `--stdin` for piped or redirected input and `--paste` for interactive programs that support bracketed paste. `read` returns a recent bounded history even when the desktop app is closed. Text mode strips common ANSI sequences and treats carriage returns as line boundaries. `--raw` retains the terminal control sequences within the selected output. For full-screen applications, use the terminal view to inspect the active screen.
+
+Use **Settings…** (⌘, on macOS or Ctrl+, on Linux) to choose **Light** or **Dark**. The app remembers your choice. The workbench and all open terminals change colors together without restarting the shell.
+
+The GUI and CLI quietly reuse a running server when its protocol is compatible. Open **Settings…** (⌘, on macOS or Ctrl+, on Linux) to compare the running and bundled builds. **Update pending** means the builds differ. You can keep using active terminals, but changes to server behavior take effect only after switching servers.
+
+An incompatible protocol blocks normal use and displays recovery instructions. When connected to a version 1, version 2 or unversioned server, CLI `session list`, `read`, `send`, and `key` remain available to save work.
+
+**Stopping the server ends all its sessions.** To switch to the bundled server, finish your work, quit the desktop app, run `npm run server:stop` in this checkout and reopen the packaged app. For development, reopen with `npm start`.
+
+## Tasks
+
+Manage Tasks through the CLI. The project ID is the canonical absolute project directory. Select a session to view its Task in the right sidebar. Attaching or detaching keeps the pane, workspace and shell directory in place. Expand the Git panel’s worktree summary to compare the terminal launch directory with the Task directory. A manual Git connection affects only the view. Use `munni pane current --json` to compare `initialCwd`, `taskCwd` and the calling process’s `callerCwd`. Check the actual worktree and branch before editing.
+
+```sh
+parent=$(munni task create --project "$PWD" --title "Feature")
+child=$(munni task create --parent "$parent" --title "Implementation")
+session=$(munni session create --task "$child" --name "Implementation shell")
+munni task show "$child" --json
+# Use task.revision from the reviewed task show result.
+munni task update "$child" --status in_progress --revision "$task_revision" --json
+```
+
+Run `munni task --help` for list, show, create, update, attach, detach, and delete. An unqualified top-level creation uses a matching known project or the current directory for an empty Task store. Use `--project` to select a different or ambiguous project. `--cwd` assigns an existing directory, and `task update --inherit-cwd` restores inheritance.
+
+Task status updates require the Task revision. Keep the returned revision for the next update. A conflict requires reviewing the latest assignment. Earlier Task files load at revision 1.
+
+The server saves Tasks in `~/.local/share/munni/tasks.json` and open workspaces in `layout.json` beside it using atomic replacement. A custom `MUNNI_RUNTIME_DIR` keeps its own files. Keep this directory across restarts to retain both.
+
+Quitting the GUI keeps the server and its terminals running. Reopening Munni reconnects to those same processes. A full server stop or reboot ends the processes. On the next launch, Munni restores the open layout with fresh shells. It resumes each linked Codex or Claude conversation once, using its saved ID, matching Task and working directory. Selecting a workspace during startup returns to its existing tab. The layout file contains no terminal output, commands or process IDs.
+
+If Codex reports that the conversation is open in another app, finish there and close that conversation. During automatic recovery, Munni waits for the writer lock to disappear and sends a single `r` only on the Codex retry screen. Typing in the terminal disables automatic retry. You can still press **R** yourself. Munni never removes the lock or forks the conversation.
+
+The Task reconnects through the SessionStart hook or a confirmed pairing. If Codex misses its hook, Munni can also verify that the process holding the saved conversation's lock shares the restored terminal. For a server that missed this check, run `munni pane list` and then `munni pane recover SESSION_ID` with the unlinked terminal's session ID. Recovery requires a matching saved pane, Task and local Codex writer. If verification is unavailable, use **Link existing task to this terminal**.

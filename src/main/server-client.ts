@@ -1,6 +1,9 @@
+import { spawn } from 'node:child_process'
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import type { Socket } from 'node:net'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { connectSocket, isMissingSocket, runtimePaths } from '../runtime/paths'
+import { connectSocket, isMissingSocket, removeNpmPrefix, runtimePaths } from '../runtime/paths'
 import { readMessages, sendMessage } from '../runtime/socket'
 import { checkServer, type Methods, type Request, type Response, type ServerEvent } from '../shared/protocol'
 import type { ConnectionState } from '../shared/types'
@@ -14,6 +17,7 @@ interface Pending {
 export class ServerClient {
   private socket?: Socket
   private connecting?: Promise<void>
+  private allowLaunch = false
   private disposed = false
   private nextId = 0
   private readonly pending = new Map<number, Pending>()
@@ -36,8 +40,11 @@ export class ServerClient {
   connect(startServer: boolean) {
     if (this.socket || this.disposed) return Promise.resolve()
     if (this.connecting) {
+      // Reopening a window may race a passive reconnect after server exit.
+      this.allowLaunch ||= startServer
       return this.connecting
     }
+    this.allowLaunch = startServer
     this.updateStatus({ status: 'connecting' })
     this.connecting = this.open().catch((error: Error) => {
       this.updateStatus({ status: 'disconnected', error: error.message })
@@ -48,7 +55,8 @@ export class ServerClient {
 
   private async open() {
     const paths = runtimePaths()
-    const attempts = 25
+    let startupError: (() => string | undefined) | undefined
+    let attempts = 25
     for (let attempt = 0; attempt < attempts && !this.disposed; attempt++) {
       try {
         const socket = await connectSocket(paths.socket)
@@ -99,11 +107,62 @@ export class ServerClient {
         }
       } catch (error) {
         if (!isMissingSocket(error)) throw error
+        if (this.allowLaunch && !startupError) {
+          startupError = this.launch(paths)
+          attempts = attempt + 25
+        }
         if (attempt + 1 < attempts) await delay(120)
       }
     }
     if (!this.disposed) {
-      throw new Error(`Could not connect to the terminal server. See ${paths.log}`)
+      const cause = startupError?.()
+      throw new Error(cause
+        ? `Could not start the terminal server: ${cause} (log: ${paths.log})`
+        : `Could not connect to the terminal server. See ${paths.log}`)
+    }
+  }
+
+  private launch(paths: ReturnType<typeof runtimePaths>) {
+    const node = process.env.npm_node_execpath || process.execPath
+    const server = join(__dirname, '../server/index.js')
+    const env = { ...process.env }
+    removeNpmPrefix(env)
+    if (node === process.execPath) env.ELECTRON_RUN_AS_NODE = '1'
+    // A stopping server releases its socket before its PTY cleanup releases
+    // the process lock. Allow the replacement to wait through that interval.
+    const [command, ...args] = process.platform === 'darwin'
+      ? ['/usr/bin/lockf', '-ks', '-t', '2', paths.lock, node, server, '--serve']
+      : ['flock', '-w', '2', '-o', paths.lock, node, server, '--serve']
+    let spawnError: string | undefined
+    let logStart: number
+    const log = openSync(paths.log, 'a', 0o600)
+    try {
+      logStart = fstatSync(log).size
+      const child = spawn(command, args, {
+        env, cwd: '/', detached: true, stdio: ['ignore', log, log],
+      })
+      child.once('error', error => { spawnError = error.message })
+      child.unref()
+    } finally {
+      closeSync(log)
+    }
+
+    return () => {
+      if (spawnError) return spawnError
+      // Read only the new startup output. Older runs may have failed for a different reason.
+      try {
+        const file = openSync(paths.log, 'r')
+        try {
+          const buffer = Buffer.alloc(8192)
+          const bytes = readSync(file, buffer, 0, buffer.length, logStart)
+          return buffer.toString('utf8', 0, bytes).split('\n')
+            .find(line => /^(Error|Error \[\w+\]|lockf|flock): /.test(line))
+        } finally {
+          closeSync(file)
+        }
+      } catch {
+        return undefined
+      }
     }
   }
 

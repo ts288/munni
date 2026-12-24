@@ -1,0 +1,339 @@
+import { createServer, type Socket } from 'node:net'
+import { constants, copyFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { buildVersion, readMessages, sendMessage } from '../runtime/socket'
+import { protocolVersion, type Request, type ServerEvent } from '../shared/protocol'
+import type { LayoutFocus } from '../shared/types'
+import { Layout } from './layout'
+import { AgentLinks } from './agent-links'
+import { Workspaces } from './workspaces'
+import { ConversationStore } from '../runtime/conversation-store'
+import { saveLayout } from '../runtime/layout-store'
+import { PlanStore } from './plan-store'
+import { SessionManager } from './session-manager'
+import { TaskStore } from './task-store'
+
+export function createTerminalServer(dataDirectory: string) {
+  const info = { protocolVersion, buildVersion, pid: process.pid, startedAt: Date.now() }
+  const clients = new Map<Socket, Set<string>>()
+  const layoutViewers = new Set<Socket>()
+  let stopping = false
+  const emit = (event: ServerEvent) => {
+    for (const [socket, attached] of clients) {
+      if (event.event === 'session.output' && !attached.has(event.sessionId)) continue
+      if (event.event === 'session.removed') attached.delete(event.sessionId)
+      sendMessage(socket, event)
+    }
+  }
+  let recoveryCopy: string | undefined
+  function persistLayout() {
+    try {
+      // Never replace a partially loaded layout unless the original is recoverable.
+      if (layout.incompleteRestore && !recoveryCopy) {
+        const copy = join(dataDirectory, 'layout-recovery-' + randomUUID() + '.json')
+        copyFileSync(join(dataDirectory, 'layout.json'), copy, constants.COPYFILE_EXCL)
+        recoveryCopy = copy
+        console.warn('Saved the original workspace layout at', copy)
+      }
+      saveLayout(dataDirectory, layout.snapshot(), (id, taskId) => agents.capture(id, taskId))
+    } catch (error) { console.error('Could not save workspace layout', error) }
+  }
+  function layoutEvent(event: ServerEvent) {
+    // Shutdown also causes PTY exit callbacks. Keep the pre-shutdown layout.
+    if (event.event === 'agent.state' || event.event === 'shell.state') {
+      event.workspace = layout.workspaceName(event.paneId)
+      if (event.event === 'agent.state' && /^[1-9]\d*$/.test(event.name)) {
+        const taskId = sessions.info(event.sessionId).taskId
+        if (taskId) event.name = layout.taskName(taskId)
+      }
+    }
+    else if (!stopping && event.event !== 'session.output') persistLayout()
+    emit(event)
+  }
+  const sessions = new SessionManager(layoutEvent, (id, target) => {
+    if (!stopping) agents.restoreVerified(id, target)
+  })
+  let agentTimer: NodeJS.Timeout | undefined
+  function watchLayout(socket: Socket, watch: boolean) {
+    if (watch) {
+      layoutViewers.add(socket)
+      if (!agentTimer) {
+        agentTimer = setInterval(() => {
+          if (sessions.refreshAgents()) {
+            agents.prune()
+            emit({ event: 'layout.changed' })
+          }
+        }, 500).unref()
+      }
+    } else if (layoutViewers.delete(socket) && !layoutViewers.size) {
+      clearInterval(agentTimer)
+      agentTimer = undefined
+    }
+  }
+
+  function focus(target: LayoutFocus) {
+    let requested = false
+    for (const viewer of layoutViewers) {
+      if (!viewer.destroyed) {
+        sendMessage(viewer, { event: 'layout.focus', ...target })
+        requested ||= !viewer.destroyed
+      }
+    }
+    return requested
+  }
+  const tasks = new TaskStore(join(dataDirectory, 'tasks.json'))
+  const plans = new PlanStore(join(dataDirectory, 'plans'), tasks, emit)
+  function checkWorker(id: string) {
+    const parent = tasks.get(id).parentTaskId
+    if (parent && plans.show(parent)?.workers.some(w => w.taskId === id)) {
+      throw new Error('Remove this worker and its references from the parent plan before moving or deleting the Task')
+    }
+  }
+  const conversations = new ConversationStore(dataDirectory)
+  const layout = new Layout(sessions, tasks, layoutEvent, dataDirectory, conversations, plans)
+  const agents = new AgentLinks(sessions, layout, tasks, conversations, () => layoutEvent({ event: 'layout.changed' }))
+  const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations)
+  const server = createServer(socket => {
+    const attached = new Set<string>()
+    clients.set(socket, attached)
+    socket.on('error', () => socket.destroy())
+    socket.on('close', () => {
+      clients.delete(socket)
+      watchLayout(socket, false)
+    })
+    readMessages(socket, message => {
+      const request = message as Request
+      if (!request || !Number.isSafeInteger(request.id)) {
+        socket.destroy()
+        return
+      }
+      const respond = (result?: unknown) => sendMessage(socket, { id: request.id, ok: true, result })
+      try {
+        if (stopping) throw new Error('Terminal server is stopping')
+        switch (request.method) {
+          case 'session.list':
+            agents.prune()
+            return respond(sessions.list().map(session => {
+              const agent = sessions.foreground(session.id)
+              return agent ? { ...session, agentCwd: agents.directory(session.id, agent) } : session
+            }))
+          case 'session.create':
+            return respond(layout.createSession(request.params))
+          case 'layout.snapshot': {
+            if (!layoutViewers.size) sessions.refreshAgents()
+            if (request.params.watch !== undefined) watchLayout(socket, request.params.watch === true)
+            if (request.params.watch === false) attached.clear()
+            const snapshot = layout.snapshot()
+            const pairing = request.params.watch === true ? agents.requests() : undefined
+            for (const session of snapshot.sessions) {
+              if (session.agent) {
+                session.agentCwd = agents.directory(session.id, session.agent)
+                if (session.taskId && /^[1-9]\d*$/.test(session.name)) session.name = layout.taskName(session.taskId)
+              }
+            }
+            const resumableTasks = request.params.watch ? conversations.resumableTasks() : undefined
+            return respond({ ...snapshot, pairing, resumableTasks, incompleteRestore: request.params.watch && layout.incompleteRestore ? true : undefined })
+          }
+          case 'agent.lookup':
+            return respond(agents.lookup(request.params))
+          case 'agent.pair':
+            return respond(agents.request(request.params))
+          case 'agent.accept':
+            return respond(agents.accept(request.params.link, request.params.code))
+          case 'agent.seen':
+            return respond(sessions.seen(request.params.sessionId, request.params.version))
+          case 'agent.signal': {
+            const { sessionId, paneId, signal } = request.params
+            const link = agents.lookup(request.params)
+            if (link?.sessionId === sessionId && link.paneId === paneId &&
+                ['submit', 'permission', 'stop', 'interrupt'].includes(signal)) sessions.agentSignal(sessionId, signal)
+            return respond()
+          }
+          case 'agent.bind':
+            return respond(agents.fromHook(request.params))
+          case 'agent.remember': {
+            const { taskId } = request.params
+            tasks.get(taskId)
+            const live = agents.lookup(request.params)
+            if (live?.taskId && live.taskId !== taskId) throw new Error('Conversation is already linked to a different Task')
+            agents.checkTarget(request.params, taskId)
+            conversations.set(request.params, taskId, live?.tabId ?? null)
+            if (live?.taskId === taskId) persistLayout()
+            return respond()
+          }
+          case 'workspace.list':
+            return respond(workspaces.list())
+          case 'workspace.open':
+            return respond(workspaces.open(request.params.taskId))
+          case 'layout.openSession':
+            return respond(workspaces.openSession(request.params.sessionId, request.params.tabId))
+          case 'pane.list':
+            return respond(layout.listPanes(request.params.tabId))
+          case 'pane.current': {
+            const bound = request.params.agent && agents.lookup(request.params.agent)
+            if (bound && bound.sessionId !== request.params.sessionId) {
+              throw new Error('Conversation and shell identify different terminals. Check the caller.')
+            }
+            const pane = layout.current(request.params.sessionId)
+            if (request.params.agent && pane.taskId) agents.checkTarget(request.params.agent, pane.taskId)
+            return respond(pane)
+          }
+          case 'layout.reconnectTask':
+            return respond(workspaces.reconnectTask(request.params.taskId, request.params.tabId))
+          case 'pane.split':
+            return respond(layout.split(request.params))
+          case 'pane.focus': {
+            if (request.params.reopen === true) {
+              const session = sessions.list().find(s => s.paneId === request.params.paneId)
+              if (!session || session.processStatus !== 'running') return respond(false)
+              workspaces.openSession(session.id)
+            }
+            return respond(focus(layout.focus(request.params)))
+          }
+          case 'tab.focus':
+            return respond(focus(layout.focus(request.params)))
+          case 'pane.close':
+            workspaces.captureLast(request.params.paneId)
+            return respond(layout.closePane(request.params.paneId))
+          case 'tab.list':
+            return respond(layout.listTabs(request.params.taskId))
+          case 'tab.create':
+            return respond(layout.createTab(request.params))
+          case 'tab.addPage':
+            return respond(layout.addPage(request.params.tabId, request.params))
+          case 'page.rename':
+            return respond(layout.renamePage(request.params, request.params.name))
+          case 'page.close': {
+            const { tabId, sessionIds } = request.params
+            if (layout.snapshot().tabs.find(tab => tab.id === tabId)?.pages.length === 1) workspaces.capture(tabId)
+            return respond(layout.closePage(request.params, sessionIds))
+          }
+          case 'tab.rename':
+            return respond(layout.renameTab(request.params.tabId, request.params.name))
+          case 'tab.close':
+            workspaces.capture(request.params.tabId)
+            return respond(layout.closeTab(request.params.tabId))
+          case 'task.list':
+            return respond(tasks.list(request.params.projectId))
+          case 'task.get':
+            return respond(tasks.show(request.params.taskId))
+          case 'task.show': {
+            const { taskId } = request.params
+            const task = tasks.show(taskId)
+            return respond({
+              task, children: tasks.list(task.projectId).filter(item => item.parentTaskId === taskId),
+              sessions: sessions.list().filter(session => session.taskId === taskId),
+            })
+          }
+          case 'task.create': {
+            const { link, ...input } = request.params
+            if (link) layout.checkLink(link)
+            const agent = link && agents.caller(link.sessionId, link, null)
+            const task = tasks.create(input)
+            if (link) layout.assignTask(link.sessionId, task.id)
+            emit({ event: 'task.changed' })
+            if (link) {
+              try { agents.remember(agent, link.sessionId, task.id) }
+              catch (error) { throw new Error(`Task ${task.id} was created and linked, but remembering the conversation failed. ${(error as Error).message}`) }
+            }
+            return respond(task)
+          }
+          case 'task.update': {
+            const { taskId, patch, revision } = request.params
+            const before = tasks.show(taskId)
+            if (patch.parentTaskId !== undefined && patch.parentTaskId !== before.parentTaskId) checkWorker(taskId)
+            const task = tasks.update(taskId, patch, revision)
+            emit({ event: 'task.changed' })
+            return respond(task)
+          }
+          case 'task.delete': {
+            const { taskId } = request.params
+            const linked = sessions.list().filter(session => session.taskId === taskId)
+            if (linked.some(session => session.processStatus === 'running')) {
+              throw new Error('Detach or move linked sessions before deleting this Task')
+            }
+            checkWorker(taskId)
+            const task = tasks.get(taskId)
+            tasks.delete(taskId)
+            try { workspaces.remove(taskId) } catch (error) { console.error('Could not remove workspace record', error) }
+            try { conversations.removeTask(taskId) } catch (error) { console.error('Could not remove conversation links', error) }
+            // A failed cleanup cannot roll back the already committed Task deletion.
+            try { plans.remove(taskId) } catch (error) { console.error('Could not remove Task plan', error) }
+            for (const session of linked) layout.assignTask(session.id, undefined)
+            emit({ event: 'task.changed' })
+            return respond()
+          }
+          case 'task.attach':
+          case 'task.detach': {
+            const { taskId, sessionId } = request.params
+            tasks.get(taskId)
+            if (request.method === 'task.attach') {
+              if (request.params.link) layout.checkLink({ ...request.params.link, sessionId }, taskId)
+              const agent = agents.caller(sessionId, request.params.link, taskId)
+              layout.assignTask(sessionId, taskId)
+              agents.remember(agent, sessionId, taskId)
+            } else {
+              const agent = agents.caller(sessionId)
+              layout.assignTask(sessionId, undefined, taskId)
+              agents.remember(agent, sessionId, undefined)
+            }
+            emit({ event: 'task.changed' })
+            return respond()
+          }
+          case 'session.rename':
+            return respond(sessions.rename(request.params.sessionId, request.params.name))
+          case 'session.read':
+            return respond(sessions.read(request.params.sessionId))
+          case 'session.attach': {
+            const snapshot = sessions.attach(request.params.sessionId)
+            attached.add(request.params.sessionId)
+            return respond(snapshot)
+          }
+          case 'session.detach':
+            attached.delete(request.params.sessionId)
+            return respond()
+          case 'session.write':
+            return respond(sessions.write(request.params.sessionId, request.params.data))
+          case 'session.resize': {
+            const { sessionId, cols, rows, width, height } = request.params
+            return respond(sessions.resize(sessionId, cols, rows, width, height))
+          }
+          case 'session.kill':
+            workspaces.captureLast(sessions.info(request.params.sessionId).paneId)
+            return respond(layout.killSession(request.params.sessionId))
+          case 'server.info':
+            return respond(info)
+          case 'server.stop':
+            respond()
+            return shutdown(socket)
+          default:
+            throw new Error('Unknown terminal server method')
+        }
+      } catch (error) {
+        sendMessage(socket, {
+          id: request.id, ok: false, error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })
+  })
+
+  function shutdown(requester?: Socket) {
+    if (stopping) return
+    // Recheck foreground agents before terminating PTYs, including when
+    // the desktop client has disconnected and its polling timer is off.
+    agents.prune()
+    stopping = true
+    server.close()
+    for (const socket of clients.keys()) {
+      if (socket === requester) socket.end()
+      else socket.destroy()
+    }
+    sessions.stop()
+    setTimeout(() => {
+      for (const socket of clients.keys()) socket.destroy()
+    }, 1000).unref()
+  }
+
+  return { server, shutdown }
+}

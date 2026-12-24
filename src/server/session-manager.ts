@@ -1,0 +1,423 @@
+import { terminalName } from '../shared/layout'
+import type { RestoreTarget } from '../runtime/layout-store'
+import { spawn as spawnProcess } from 'node:child_process'
+import { accessSync, constants, statSync } from 'node:fs'
+import { homedir, userInfo } from 'node:os'
+import { basename, delimiter, dirname, isAbsolute, resolve } from 'node:path'
+import { spawn, type IPty } from 'node-pty'
+import type { AgentIdentity, Attachment, ReplaySize, TerminalSession } from '../shared/types'
+import { conversationKey } from '../runtime/conversation-store'
+import type { ServerEvent } from '../shared/protocol'
+import { CodexResume } from './codex-resume'
+import { AgentActivity, screenCue, titleCue } from './agent-activity'
+import { ShellActivity } from './shell-activity'
+import { Screen } from '../runtime/screen'
+import { removeNpmPrefix } from '../runtime/paths'
+import { execution, type WorkerExecution } from '../shared/worker-execution'
+
+const historyLimit = 512 * 1024
+const historyChunkLimit = 4096
+
+interface Session {
+  restoring?: RestoreTarget
+  codexResume?: CodexResume
+  info: TerminalSession
+  agent?: TerminalSession['agent']
+  activity?: AgentActivity
+  shellActivity: ShellActivity
+  draftInput?: boolean
+  agentVersion: number
+  implementationSentAt?: number
+  pty: IPty
+  screen: Screen
+  sequence: number
+  chunks: { data: string; bytes: number; cols: number; rows: number }[]
+  bytes: number
+}
+
+function loginShell() {
+  for (const candidate of [process.env.SHELL, userInfo().shell, '/bin/sh']) {
+    if (!candidate || !isAbsolute(candidate)) continue
+    try {
+      accessSync(candidate, constants.X_OK)
+      if (statSync(candidate).isFile()) return candidate
+    } catch {
+      // Try the next shell.
+    }
+  }
+  throw new Error('No executable login shell was found')
+}
+
+// Only a new PTY may launch a saved conversation. The identity validator
+// excludes flags and shell syntax. No text is written into a running shell.
+function loginArgs(resume?: AgentIdentity, worker?: WorkerExecution) {
+  if (worker) {
+    // Only the validated enum values can reach this login shell, never plan text.
+    const { model, effort } = execution(worker)
+    return ['-l', '-i', '-c', `codex --no-daemon --model ${model} -c 'model_reasoning_effort="${effort}"'\nexec "$SHELL" -l`]
+  }
+  if (!resume) return ['-l']
+  conversationKey(resume)
+  const cli = resume.provider === 'codex' ? 'codex --no-daemon resume' : 'claude --resume'
+  return ['-l', '-i', '-c', cli + " '" + resume.conversationId + "'\nexec \"$SHELL\" -l"]
+}
+
+function shellNodeBin() {
+  const executable = basename(process.execPath) === 'node' ? process.execPath : process.env.npm_node_execpath
+  if (executable && isAbsolute(executable) && basename(executable) === 'node') return dirname(executable)
+}
+
+export function nextNumberedName(items: Iterable<{ name: string }>, prefix = '') {
+  const used = new Set<string>()
+  for (const item of items) used.add(item.name)
+  let number = 1
+  while (used.has(prefix + number)) number++
+  return prefix + number
+}
+
+// node-pty looks up the foreground process group on the PTY, including
+// when the user starts or exits an agent in an existing shell.
+function foregroundAgent(pty: IPty): TerminalSession['agent'] {
+  try {
+    const name = basename(pty.process || '')
+    if (name === 'codex' || name === 'claude') return name
+  } catch {
+    // The PTY can disappear between the process check and onExit.
+  }
+}
+
+export function usableDirectory(cwd: string) {
+  try {
+    if (typeof cwd !== 'string' || !isAbsolute(cwd) || !statSync(cwd).isDirectory()) return false
+    accessSync(cwd, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export class SessionManager {
+  private readonly sessions = new Map<string, Session>()
+
+  constructor(private readonly emit: (event: ServerEvent) => void,
+    private readonly onVerified?: (id: string, target: RestoreTarget) => void) {}
+
+  restoring(id: string) {
+    return this.sessions.get(id)?.restoring
+  }
+
+  finishRestore(id: string) {
+    const session = this.get(id)
+    session.restoring = undefined
+    session.codexResume = undefined
+  }
+
+  list() {
+    return Array.from(this.sessions.values(), ({ info }) => info)
+  }
+
+  layoutSessions() {
+    return Array.from(this.sessions.values(), ({ info, agent, activity, agentVersion }) =>
+      agent ? { ...info, agent, agentState: activity?.state, agentVersion } : info)
+  }
+
+  foreground(id: string) {
+    const session = this.sessions.get(id)
+    return session?.info.processStatus === 'running' ? foregroundAgent(session.pty) : undefined
+  }
+
+  private track(session: Session, agent: TerminalSession['agent']) {
+    if (session.restoring && agent !== session.restoring.agent.provider) {
+      session.restoring = undefined
+      session.codexResume = undefined
+    }
+    session.agent = agent
+    session.implementationSentAt = undefined
+    session.shellActivity.reset()
+    session.draftInput = false
+    session.activity = agent ? new AgentActivity(state => {
+      session.implementationSentAt = undefined
+      session.agentVersion++
+      const { id, paneId, name } = session.info
+      this.emit({ event: 'agent.state', sessionId: id, paneId, agent, name, state })
+    }) : undefined
+  }
+
+  agentSignal(id: string, signal: Parameters<AgentActivity['signal']>[0]) {
+    const session = this.sessions.get(id)
+    if (!session) return
+    const agent = this.foreground(id)
+    if (!agent) return
+    if (agent !== session.agent) this.track(session, agent)
+    // A permission hook can precede the actual dialog or arrive after an
+    // automatic decision. Don't notify while the live CLI still shows work.
+    // A visible prompt on the following frame will raise the alert normally.
+    if (signal === 'permission') {
+      const cue = titleCue(agent, session.screen.title()) ??
+        (session.info.cols * session.info.rows <= 50000 ? screenCue(session.screen.frame()) : undefined)
+      if (cue === 'running') return
+    }
+    if (signal === 'interrupt') session.implementationSentAt = undefined
+    session.activity?.signal(signal)
+  }
+
+  seen(id: string, version: number) {
+    const session = this.sessions.get(id)
+    if (session && session.agentVersion === version) session.activity?.signal('seen')
+  }
+
+  refreshAgents() {
+    let changed = false
+    for (const session of this.sessions.values()) {
+      const agent = session.info.processStatus === 'running' ? foregroundAgent(session.pty) : undefined
+      // A failed CLI launch may fall back to the login shell before the
+      // first poll. Don't reserve that shell for a future unrelated CLI.
+      if (session.restoring && !agent && Date.now() - session.info.createdAt > 15_000 && !session.agent) {
+        this.finishRestore(session.info.id)
+        this.emit({ event: 'layout.changed' })
+        changed = true
+      }
+      if (session.agent !== agent) {
+        const pending = session.restoring
+        this.track(session, agent)
+        if (pending && !session.restoring) this.emit({ event: 'layout.changed' })
+        changed = true
+      }
+      if (session.info.processStatus === 'running' && session.info.cols * session.info.rows <= 50000) {
+        try {
+          let frame: ReturnType<Screen['frame']> | undefined
+          const current = () => frame ??= session.screen.frame()
+          if (!agent || !session.activity) {
+            session.shellActivity.observe(session.sequence, current)
+            continue
+          }
+          session.activity.observe(session.sequence, current, titleCue(agent, session.screen.title()))
+          const { codexResume, restoring, info } = session
+          if (agent === 'codex' && codexResume && restoring) {
+            codexResume.observe(session.sequence, current, info.pid,
+              () => { if (this.foreground(info.id) === 'codex') session.pty.write('r') },
+              () => {
+                if (this.restoring(info.id) === restoring && this.foreground(info.id) === 'codex') {
+                  this.onVerified?.(info.id, restoring)
+                }
+              })
+          }
+        } catch (error) { console.error('Could not inspect agent status', error) }
+      }
+    }
+    return changed
+  }
+
+  create(
+    { sessionId: id, paneId, tabId, taskId }: { sessionId: string; paneId: string; tabId: string; taskId: string | null },
+    onCleanExit: () => void, cwd = homedir(), name = '1', restoring?: RestoreTarget, worker?: WorkerExecution,
+  ): TerminalSession {
+    if (!usableDirectory(cwd)) {
+      throw new Error(`Select an existing, accessible working directory: ${cwd}`)
+    }
+    const label = terminalName(name)
+    const shell = loginShell()
+    const cols = 80
+    const rows = 24
+    const env: NodeJS.ProcessEnv = {
+      ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor', TERM_PROGRAM: 'munni', SHELL: shell,
+      MUNNI_SESSION_ID: id, MUNNI_PANE_ID: paneId, MUNNI_TAB_ID: tabId, MUNNI_TASK_ID: taskId ?? '',
+    }
+    const bin = resolve(__dirname, '../../../bin')
+    env.PATH = [bin, shellNodeBin(), env.PATH].filter(Boolean).join(delimiter)
+    env.MUNNI_CLI = resolve(bin, 'munni')
+    // A server can outlive the agent or pane that started it. A new terminal
+    // must not claim the launcher's conversation when resolving its caller.
+    delete env.CODEX_THREAD_ID
+    delete env.CLAUDE_CODE_SESSION_ID
+    for (const key of ['HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID', 'HERDR_SOCKET_PATH', 'HERDR_BIN_PATH', 'TERM_PROGRAM_VERSION']) {
+      delete env[key]
+    }
+    delete env.ELECTRON_RUN_AS_NODE
+    removeNpmPrefix(env)
+    const screen = new Screen(true)
+    let pty: IPty
+    try {
+      pty = spawn(shell, loginArgs(restoring?.agent, worker), { name: 'xterm-256color', cwd, cols, rows, env })
+    } catch (error) {
+      screen.dispose()
+      throw error
+    }
+    const info: TerminalSession = {
+      id, paneId, name: label, initialCwd: cwd,
+      taskId: taskId ?? undefined, shell,
+      pid: pty.pid, cols, rows, createdAt: Date.now(), processStatus: 'running', exitCode: null,
+    }
+    const shellActivity = new ShellActivity(state => {
+      // An agent can take over the PTY before the next process poll.
+      if (!foregroundAgent(pty)) this.emit({ event: 'shell.state', sessionId: id, paneId, name: info.name, state })
+    })
+    const session: Session = { info, pty, screen, shellActivity, agentVersion: 0, sequence: 0, chunks: [], bytes: 0 }
+    if (restoring) {
+      session.restoring = restoring
+      if (restoring.agent.provider === 'codex') session.codexResume = new CodexResume(restoring.agent.conversationId)
+    }
+    this.sessions.set(id, session)
+    pty.onData(data => {
+      if (!data || info.processStatus !== 'running' || !this.sessions.has(id)) return
+      // Queries can arrive before the GUI opens the pane, or with no GUI at all.
+      try {
+        const reply = screen.write(data)
+        if (reply) pty.write(reply)
+      } catch (error) {
+        console.error('Terminal query failed', id, error)
+      }
+      const bytes = Buffer.byteLength(data)
+      session.chunks.push({ data, bytes, cols: info.cols, rows: info.rows })
+      session.bytes += bytes
+      while (session.bytes > historyLimit || session.chunks.length > historyChunkLimit) {
+        session.bytes -= session.chunks.shift()!.bytes
+      }
+      this.emit({ event: 'session.output', sessionId: id, sequence: ++session.sequence, data })
+      if (!session.agent) session.shellActivity.output(data)
+    })
+    pty.onExit(({ exitCode, signal }) => {
+      screen.dispose()
+      info.processStatus = 'exited'
+      this.track(session, undefined)
+      info.exitCode = signal ? null : exitCode
+      if (!this.sessions.has(id)) return
+      if (info.exitCode === 0) return onCleanExit()
+      this.emit({ event: 'session.exited', sessionId: id })
+    })
+    return info
+  }
+
+  info(id: string) {
+    return this.get(id).info
+  }
+
+  private get(id: string) {
+    const session = this.sessions.get(id)
+    if (!session) throw new Error('Terminal session no longer exists')
+    return session
+  }
+
+  assignTask(id: string, taskId: string | undefined, expectedTask?: string) {
+    const { info } = this.get(id)
+    if (expectedTask !== undefined && info.taskId !== expectedTask) {
+      throw new Error('Session is not attached to this Task')
+    }
+    this.finishRestore(id)
+    info.taskId = taskId
+  }
+
+  rename(id: string, name: string) {
+    const { info } = this.get(id)
+    info.name = terminalName(name)
+    this.emit({ event: 'session.renamed', sessionId: id })
+  }
+
+  read(id: string) {
+    return this.get(id).chunks.map(chunk => chunk.data).join('')
+  }
+
+  attach(id: string): Attachment {
+    const { info, sequence, chunks, screen } = this.get(id)
+    // The bounded log may have dropped the initial full-screen draw, cursor
+    // moves and keyboard modes. Seed the new view from the live VT instead.
+    if (sequence > chunks.length && info.processStatus === 'running') {
+      try {
+        const history = screen.snapshot()
+        if (history) return { sequence, history, cols: info.cols, rows: info.rows }
+      } catch (error) {
+        console.error('Could not snapshot the current terminal screen', id, error)
+      }
+    }
+    const historySizes: ReplaySize[] = []
+    let offset = 0
+    const history = chunks.map(({ data, cols, rows }) => {
+      const previous = historySizes.at(-1)
+      if (previous?.cols !== cols || previous.rows !== rows) {
+        historySizes.push({ offset, cols, rows })
+      }
+      offset += data.length
+      return data
+    }).join('')
+    return { sequence, history, historySizes, cols: info.cols, rows: info.rows }
+  }
+
+  sendReview(id: string, taskId: string, prompt: string, recipient: 'main' | 'worker' = 'main', implementation = false) {
+    const session = this.get(id)
+    const agent = this.foreground(id)
+    if (session.info.taskId !== taskId || !agent || session.agent !== agent) {
+      throw new Error(`Select a live ${recipient} Codex or Claude terminal for this workspace.`)
+    }
+    const state = session.activity?.state
+    if (state !== 'idle' && state !== 'done') throw new Error(`Wait for the ${recipient} agent to finish or answer its prompt first.`)
+    // Cover the interval before the first hook or screen update. A CLI
+    // without hooks must still be able to retry after a lost request.
+    if (implementation && session.implementationSentAt && Date.now() - session.implementationSentAt < 3000) {
+      throw new Error('Implementation request already sent. Wait for the main agent to respond.')
+    }
+    if (session.draftInput) throw new Error(`Finish the current input in the ${recipient} terminal first.`)
+    this.write(id, '\x1b[200~' + prompt + '\x1b[201~\r')
+    // Reject a second dispatch even before the CLI redraws or emits its first hook.
+    if (recipient === 'worker') session.activity?.signal('submit')
+    if (implementation) session.implementationSentAt = Date.now()
+  }
+
+  write(id: string, data: string) {
+    const session = this.get(id)
+    if (typeof data !== 'string') throw new Error('Expected terminal input as text')
+    if (session.info.processStatus !== 'running') throw new Error('Terminal process has exited')
+    const typed = !!data && !/^\x1b\[[IO]$/.test(data)
+    const retry = typed && session.codexResume?.userInput(data, session.sequence)
+    session.pty.write(data)
+    if (session.agent) {
+      if (data.endsWith('\r') || data === '\x03' || data === '\x15') session.draftInput = false
+      else if (typed && !retry) session.draftInput = true
+    }
+    if (session.activity) session.activity.input(data)
+    else session.shellActivity.input(data)
+  }
+
+  resize(id: string, cols: number, rows: number, width: number, height: number) {
+    const { pty, info, screen } = this.get(id)
+    if (![cols, rows, width, height].every(Number.isInteger) || cols < 2 || rows < 1 || cols > 4096 || rows > 4096 ||
+        cols * rows > 1000000 || width < 1 || height < 1 || width > 512 || height > 512) {
+      throw new Error('Invalid terminal dimensions')
+    }
+    if (info.processStatus === 'exited') return
+    if (cols !== info.cols || rows !== info.rows) pty.resize(cols, rows)
+    const reply = screen.resize(cols, rows, width, height)
+    if (reply) pty.write(reply)
+    Object.assign(info, { cols, rows })
+  }
+
+  private terminate({ info, pty }: Session) {
+    if (info.processStatus !== 'running') return
+    const fallback = () => {
+      if (info.processStatus === 'running') pty.kill('SIGKILL')
+    }
+    // UnixTerminal exposes the PTY master fd outside the portable IPty interface.
+    const master = 'fd' in pty && typeof pty.fd === 'number' ? pty.fd : 'ignore'
+    try {
+      const helper = spawnProcess(resolve(__dirname, 'terminate-pty'), [String(info.pid)], {
+        stdio: [master, 'ignore', 'inherit'],
+      })
+      helper.once('error', error => console.error('Could not start PTY cleanup:', error))
+      helper.once('close', fallback)
+    } catch (error) {
+      console.error('Could not start PTY cleanup:', error)
+      fallback()
+    }
+  }
+
+  kill(id: string) {
+    const session = this.get(id)
+    this.terminate(session)
+    this.sessions.delete(id)
+    session.screen.dispose()
+    this.emit({ event: 'session.removed', sessionId: id })
+  }
+
+  stop() {
+    for (const session of this.sessions.values()) this.terminate(session)
+  }
+}

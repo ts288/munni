@@ -1,0 +1,3 @@
+# Only the current pane. Other munni commands keep their existing policy.
+prefix_rule(pattern=["munni", "pane", "current", "--json"], decision="allow")
+prefix_rule(pattern=["munni", "pane", "split", "--current", "--direction", ["right", "left", "up", "down"], "--json"], decision="allow")

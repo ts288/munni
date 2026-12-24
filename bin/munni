@@ -1,0 +1,11 @@
+#!/usr/bin/env node
+const { existsSync } = require('node:fs')
+const { join } = require('node:path')
+
+const entry = join(__dirname, '../dist/runtime/cli/index.js')
+if (existsSync(entry)) {
+  require(entry)
+} else {
+  console.error('munni: Build the project with npm run build before using the CLI.')
+  process.exitCode = 1
+}

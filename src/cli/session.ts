@@ -1,0 +1,105 @@
+import { stripVTControlCharacters } from 'node:util'
+import { boolean, maxInput, parse, pathOption, readInput, request, string, UsageError } from './common'
+
+const usage = {
+  list: 'list [--json]',
+  create: 'create [--name <name>] [--cwd <directory>] [--task <task-id>] [--json]',
+  rename: 'rename <session-id> <name>',
+  send: 'send <session-id> [--paste] [--enter] <text> | send <session-id> --stdin [--paste] [--enter]\n  Use --paste for bracketed paste and --enter to submit in one write.',
+  key: 'key <session-id> <enter|escape|ctrl+c|tab|up|down|left|right>',
+  read: 'read <session-id> [--lines <1–1000>] [--raw]\n  Defaults to 100 lines and returns at most 64 KiB of buffered output.',
+  kill: 'kill <session-id>\n  Terminates and removes the session, including its buffered output.',
+} as const
+
+const keys = new Map([
+  ['enter', '\r'], ['escape', '\x1b'], ['ctrl+c', '\x03'], ['tab', '\t'],
+  ['up', '\x1b[A'], ['down', '\x1b[B'], ['right', '\x1b[C'], ['left', '\x1b[D'],
+])
+
+function recentOutput(history: string, lines: number, raw: boolean) {
+  const output = raw ? history : stripVTControlCharacters(history)
+    .replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '')
+  const records = output.split(/(?<=\n)/)
+  if (records.at(-1) === '') records.pop()
+  const bytes = Buffer.from(records.slice(-lines).join(''))
+  let start = Math.max(0, bytes.length - 64 * 1024)
+  while ((bytes[start] & 0xc0) === 0x80) start++
+  return bytes.toString('utf8', start)
+}
+
+export async function sessionCommand(command: string | undefined, rest: string[]) {
+  if (!command || command === '--help') {
+    console.log('Usage: munni session <command>\n\n' + Object.values(usage).join('\n'))
+    return
+  }
+  if (!Object.hasOwn(usage, command)) {
+    throw new UsageError('Unknown command. See munni --help.')
+  }
+  const help = usage[command as keyof typeof usage]
+  const options = {
+    help: boolean,
+    ...(command === 'list' || command === 'create' ? { json: boolean } : {}),
+    ...(command === 'create' ? { name: string, cwd: string, task: string } : {}),
+    ...(command === 'send' ? { stdin: boolean, paste: boolean, enter: boolean } : {}),
+    ...(command === 'read' ? { lines: string, raw: boolean } : {}),
+  } as const
+  const { values, positionals } = parse(rest, options)
+  if (values.help) {
+    console.log(`Usage: munni session ${help}`)
+    return
+  }
+
+  const expected = command === 'list' || command === 'create' ? 0
+    : command === 'rename' || command === 'key' || (command === 'send' && !values.stdin) ? 2 : 1
+  if (positionals.length !== expected) throw new UsageError(`Usage: munni session ${help}`)
+  const [sessionId, argument] = positionals
+  switch (command) {
+    case 'list': {
+      const list = await request('session.list', undefined)
+      if (values.json) console.log(JSON.stringify(list))
+      else {
+        console.log('ID\tNAME\tINITIAL DIRECTORY\tSTATUS')
+        for (const session of list) console.log(
+          [session.id, session.name, session.initialCwd, session.processStatus].join('\t'),
+        )
+      }
+      break
+    }
+    case 'create': {
+      const taskId = values.task as string | undefined
+      const session = await request('session.create', {
+        cwd: pathOption(values.cwd) ?? (taskId === undefined ? process.cwd() : undefined), taskId,
+        name: values.name as string | undefined, openInGui: true,
+      })
+      console.log(values.json ? JSON.stringify(session) : session.id)
+      break
+    }
+    case 'rename':
+      await request('session.rename', { sessionId, name: argument })
+      break
+    case 'send': {
+      const input = values.stdin ? await readInput() : argument
+      if (Buffer.byteLength(input) > maxInput) throw new UsageError('Input exceeds 512 KiB')
+      const data = values.paste ? `\x1b[200~${input}\x1b[201~` : input
+      await request('session.write', { sessionId, data: values.enter ? data + '\r' : data })
+      break
+    }
+    case 'key': {
+      const data = keys.get(argument.toLowerCase())
+      if (!data) throw new UsageError(`Unsupported key: ${argument}`)
+      await request('session.write', { sessionId, data })
+      break
+    }
+    case 'read': {
+      const count = (values.lines as string | undefined) ?? '100'
+      const lines = Number(count)
+      if (!/^\d+$/.test(count) || lines < 1 || lines > 1000) throw new UsageError('--lines must be between 1 and 1000')
+      const history = await request('session.read', { sessionId })
+      process.stdout.write(recentOutput(history, lines, values.raw === true))
+      break
+    }
+    case 'kill':
+      await request('session.kill', { sessionId })
+      break
+  }
+}
