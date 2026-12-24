@@ -1,0 +1,27 @@
+node_modules/
+dist/
+out/
+.DS_Store
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+.idea/
+.vscode/
+.codex/
+.agents/
+.aws/
+*.log
+*.tsbuildinfo
+coverage/
+
+# Local documentation and backups
+docs/
+backups/
+*.bundle
