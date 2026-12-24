@@ -1,0 +1,211 @@
+import type { AgentIdentity, AgentSignal, AgentState, TerminalFrame } from '../shared/types'
+
+// The title is private to the terminal server. Ignore arbitrary task names.
+export function titleCue(agent: AgentIdentity['provider'], title: string) {
+  if (agent === 'codex') {
+    if (/\bAction Required\b/.test(title)) return 'waiting'
+    if (/(?:^|\s)[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?:\s|$)/u.test(title)) return 'running'
+  } else if (/^[\u2800-\u28ff◐-◓]\s/u.test(title)) return 'running'
+}
+
+function activityLine(line: string) {
+  if (/^[›❯]/u.test(line)) return false
+  if (/(?:^|[·•(]\s*)esc to (?:interrupt|stop)(?:[) ·•]|$)/i.test(line)) return true
+  if (!/^(?:[•◦]\s+|Working |Thinking |Running )/u.test(line) || line.includes('Reconnect failed')) return false
+  return / \((?:\d+[hm] )*\d+s(?: • [^)]+ to interrupt)?\)(?: · .*)?$/u.test(line)
+}
+
+const isComposer = (line: string) => /^[›❯](?!\s*\d+\.\s)(?:\s|$)/u.test(line)
+
+// The input and its footer are visible during a turn, including while the
+// terminal redraws on focus or resize. Compare only output above the controls.
+function outputLine(lines: string[]) {
+  const prompt = lines.map(isComposer).lastIndexOf(true)
+  const end = prompt < 0 ? lines.length : prompt
+  for (let i = end - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (isComposer(line)) break
+    if (!activityLine(line) && !/^[-─━═\s]+$/u.test(line)) return line
+  }
+}
+
+// Only inspect current TUI controls, never scrollback, past prompts or chat text.
+// These cues cover terminals without hooks (e.g. a shared Codex daemon).
+function controls(lines: string[]) {
+  // The composer and queued follow-ups can push the active timer well above
+  // the last five lines. A newer response retires an older status line.
+  let prompt = -1
+  let working = -1
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (prompt < 0 && isComposer(line)) prompt = i
+    if (activityLine(line)) {
+      working = i
+      break
+    }
+    if (/^(?:[•◦■✗✓]\s+(?!Queued follow-up inputs|Messages to be submitted)|▸?\s*Worked for )/u.test(line)) break
+  }
+  // Ignore approvals quoted in the editable input itself, too.
+  const live = lines.slice(Math.max(prompt + 1, working))
+  const footer = live.slice(-5).join(' ')
+  if (/enter to (?:submit (?:your )?(?:answer|all)|select an option)|tab to add notes/i.test(footer) ||
+      /(?:enter to (?:confirm|submit|select|accept)|press enter to continue).*esc to (?:cancel|go back|dismiss)/i.test(footer) ||
+      (/esc (?:to )?(?:cancel|back)|\(esc\)/i.test(footer) && live.some(line =>
+        /^[›❯]?\s*1\.\s+(?:Yes|Allow|Approve)\b/i.test(line))) ||
+      (/\bYes, proceed \(y\)/i.test(live.join(' ')) && /\(esc\)/i.test(footer))) return 'waiting'
+  if (working >= 0) return 'running'
+  if (lines.slice(-5).some(line => /^(?:[■•]\s*)?(?:interrupted ·|conversation interrupted|user interrupted)/i.test(line))) return 'interrupted'
+  if (prompt >= 0) return 'ready'
+}
+
+function tail(frame: TerminalFrame) {
+  return frame.lines.map(row => row.map(run => run.text).join('').trim()).filter(Boolean).slice(-14)
+}
+
+export function screenCue(frame: TerminalFrame) {
+  return controls(tail(frame))
+}
+
+// A foreground CLI can be idle between turns. Keep its process identity,
+// progress and unacknowledged completion separate.
+export class AgentActivity {
+  state: AgentState = 'idle'
+  private prompted = false
+  private finished?: 'screen' | 'hook'
+  private runningOutput?: string
+  private sawSpinner = false
+  private hookTurn = false
+  private screenPrompt = false
+  private candidate?: { output: string; since: number }
+  private lastSequence = -1
+  private submitted = false
+  private lastCompletion?: string
+
+  constructor(private readonly changed: (state: AgentState) => void) {}
+
+  private set(state: AgentState) {
+    if (state === this.state) return
+    this.state = state
+    this.candidate = undefined
+    this.changed(state)
+  }
+
+  signal(signal: AgentSignal | 'request' | 'resolved' | 'seen') {
+    switch (signal) {
+      case 'submit':
+        this.submitted = true
+        this.finished = this.candidate = this.runningOutput = undefined
+        this.hookTurn = true
+        this.prompted = this.sawSpinner = this.screenPrompt = false
+        this.set('running')
+        break
+      case 'request':
+        this.prompted = true
+        this.set('waiting')
+        break
+      case 'permission':
+        this.finished = undefined
+        this.set('waiting')
+        break
+      case 'resolved':
+        if (this.prompted) {
+          this.prompted = false
+          this.set(this.hookTurn ? 'running' : 'idle')
+        }
+        break
+      case 'stop':
+        this.finish('hook')
+        break
+      case 'interrupt':
+        this.submitted = false
+        this.finished = this.candidate = this.runningOutput = undefined
+        this.hookTurn = this.sawSpinner = this.prompted = this.screenPrompt = false
+        this.set('idle')
+        break
+      case 'seen':
+        if (this.state === 'done') this.set('idle')
+        break
+    }
+  }
+
+  input(data: string) {
+    if (data === '\x03') this.signal('interrupt')
+    const enter = data.endsWith('\r') || data.endsWith('\n')
+    if (enter) {
+      this.finished = undefined
+      this.submitted = true
+    }
+    if (this.state === 'waiting' && !this.screenPrompt && (enter || (!this.prompted && data === '\x1b'))) {
+      this.prompted = false
+      this.set('running')
+    }
+  }
+
+  private finish(source: 'hook' | 'screen') {
+    // A late Stop confirms the same turn, even if already acknowledged.
+    if (this.finished) {
+      if (source === 'hook') this.finished = source
+      return
+    }
+    this.finished = source
+    this.runningOutput = this.candidate = undefined
+    this.submitted = this.hookTurn = this.sawSpinner = this.screenPrompt = false
+    this.set(this.prompted ? 'waiting' : 'done')
+  }
+
+  private checkCompletion() {
+    // Prefer a Stop hook, but a partially installed hook set must not leave
+    // a finished agent permanently running.
+    if (this.candidate && Date.now() - this.candidate.since >= (this.hookTurn ? 1500 : 500)) {
+      this.finish('screen')
+    }
+  }
+
+  observe(sequence: number, frame: () => TerminalFrame, titleState?: ReturnType<typeof titleCue>) {
+    if (sequence === this.lastSequence) {
+      // A partial redraw must not produce a completion notification.
+      this.checkCompletion()
+      return
+    }
+    this.lastSequence = sequence
+    // Sample the output once when the title starts spinning. Subsequent
+    // title-only ticks don't need a frame.
+    const lines = !titleState || (titleState === 'running' && !this.sawSpinner) ? tail(frame()) : []
+    const cue = titleState ?? controls(lines)
+    const completion = lines.slice(-6).reverse().find(line => /^[▸•✻]?\s*Worked for <?\d/i.test(line))
+    const shortTurn = this.submitted && completion && completion !== this.lastCompletion
+    if (completion) this.lastCompletion = completion
+    if (cue !== 'ready') this.candidate = undefined
+    if (cue === 'waiting') {
+      this.finished = undefined
+      this.screenPrompt = true
+      this.set('waiting')
+      return
+    }
+    if (this.screenPrompt && !this.prompted) this.set('running')
+    this.screenPrompt = false
+    // A live spinner can correct a screen-only guess, even after 'seen'.
+    // A real Stop hook can precede the CLI removing its last spinner.
+    if (cue === 'running' && this.finished === 'screen') this.finished = undefined
+    if (this.prompted || this.finished) return
+    // Permission prompts can be answered by a shortcut, another client or
+    // automatic approval. Fresh activity supersedes that transient wait.
+    if (cue === 'running') {
+      if (lines.length) this.runningOutput = outputLine(lines) ?? this.runningOutput
+      this.sawSpinner = true
+      this.set('running')
+    } else if (cue === 'interrupted') this.signal('interrupt')
+    else if (cue === 'ready') {
+      const output = outputLine(lines)
+      if (!output || (output === this.runningOutput && !shortTurn && this.candidate?.output !== output)) {
+        this.candidate = undefined
+        return
+      }
+      if (!shortTurn && !this.candidate && !(this.sawSpinner && this.state === 'running')) return
+      // Streaming output restarts the timer. Repainting the cursor or footer
+      // while the answer is unchanged does not.
+      if (this.candidate?.output !== output) this.candidate = { output, since: Date.now() }
+      this.checkCompletion()
+    }
+  }
+}
