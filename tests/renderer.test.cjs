@@ -5,6 +5,7 @@ const { createElement } = require('react')
 const { renderToStaticMarkup } = require('react-dom/server')
 
 // Render the same TSX as Electron without starting a window or connecting to a user's server.
+const { DetailSidebar } = require('../src/renderer/Details')
 const { SessionsSidebar, TerminalTabButton } = require('../src/renderer/Sidebars')
 const { TerminalTabStrip, dropIndex } = require('../src/renderer/TerminalTabStrip')
 const { TaskPicker, PairPrompt } = require('../src/renderer/TaskPicker')
@@ -231,6 +232,35 @@ test('existing auto-named tabs use a compact caption and keep the original title
   assert.equal(label(0), page.page.name)
 })
 
+test('the centered panel retains the current detail content without a redundant sidebar toggle', () => {
+  const { work, sessions } = fixture()
+  const props = { work, sessions, connected: true, node: work.nodes[0] }
+  for (const mode of [{}, { tree: true }, { tree: true, integration: true }]) {
+    const sidebar = render(DetailSidebar, { ...props, ...mode })
+    const center = render(DetailSidebar, { ...props, ...mode, centered: true })
+    assert.doesNotMatch(center, /Hide right sidebar/)
+    assert.match(center, /현재 단계.*다음 행동.*Context.*Plan.*Tests/s)
+    assert.equal(center, sidebar.replace(/<div class="section-bar">.*?<\/div>/, ''))
+  }
+})
+
+test('the right panel keeps its collapse action in every detail header and in the saved task picker', () => {
+  const { work, sessions } = fixture()
+  const props = { work, sessions, connected: true, node: work.nodes[0] }
+  for (const [heading, mode] of [
+    ['task', {}], ['node', { tree: true }], ['integration', { tree: true, integration: true }],
+    ['task', { picker: createElement('div', null, 'Select a saved task') }],
+  ]) {
+    const html = render(DetailSidebar, { ...props, ...mode })
+    assert.ok(html.includes('class="section-bar"><h2 class="region-heading">' + heading + '</h2><button'))
+    assert.equal(html.match(/aria-label="Hide right sidebar"/g).length, 1)
+    if (mode.picker) {
+      assert.match(html, /Select a saved task/)
+      assert.doesNotMatch(html, /Task detail views/)
+    }
+  }
+})
+
 test('agents appear only for live Codex and Claude sessions, independent of terminal labels', () => {
   const { sessions } = fixture()
   const props = { sessions, tabs: [], families: new Map(), connection: 'connected' }
@@ -249,6 +279,50 @@ test('agents appear only for live Codex and Claude sessions, independent of term
   assert.doesNotMatch(render(SessionsSidebar, { ...props, connection: 'disconnected' }), /aria-label="Agents"/)
 })
 
+test('attention dot clears on resolution, task details retain context and fold directory differences', () => {
+  const { work, sessions } = fixture()
+  const tabs = [{ id: 'w', name: 'Work', primarySessionId: 'agent', pages: [{ kind: 'terminal', id: 'p', sessionId: 'agent' }] }]
+  const props = { sessions, tabs, families: new Map([['ui', work]]), connection: 'connected' }
+  assert.match(render(SessionsSidebar, props), /Needs attention/)
+  work.open = []
+  assert.doesNotMatch(render(SessionsSidebar, props), /Needs attention/)
+  const detail = render(DetailSidebar, { work, sessions, connected: true, node: work.nodes[0],
+    activeSession: { ...sessions[0], taskId: 'goal', initialCwd: '/other' } })
+  assert.doesNotMatch(detail, /Verify the working directory/)
+  assert.doesNotMatch(detail, /worktree-summary|Started in|\/other/)
+  assert.match(detail, /현재 단계.*다음 행동/s)
+  assert.match(detail, /Restore layout/)
+  assert.doesNotMatch(detail, /Old API change|#1|#2/)
+  assert.match(detail, /메인 에이전트와 대화/)
+})
+
+test('All shows only conversations in order, the latest user action first, and read-only plan phases', () => {
+  const { ContextPanel } = require('../src/renderer/Activity')
+  const { work, sessions } = fixture()
+  work.open = []
+  work.events.push(
+    { seq: 7, taskId: 'goal', kind: 'task', summary: 'Added · Example' },
+    { seq: 8, taskId: 'goal', kind: 'discussion', summary: 'Old discussion' },
+    { seq: 9, taskId: 'goal', kind: 'turn', question: 'How?', summary: 'First answer', action: 'Obsolete' },
+    { seq: 10, taskId: 'goal', kind: 'test', summary: 'Passed tests' },
+    { seq: 11, taskId: 'goal', kind: 'turn', question: 'Why?', summary: 'Second answer', action: 'Pick a color' },
+    { seq: 12, taskId: 'goal', kind: 'decision', summary: 'Internal decision' })
+  const props = { work, node: work.nodes[0], sessions, plan: { phases: [
+    { id: 'p2', title: 'Reproduce', status: 'completed' },
+    { id: 'p1', title: 'Fix', status: 'in_progress' },
+  ] } }
+  const html = render(ContextPanel, props)
+  assert.match(html, /Pick a color.*Old discussion.*How\?.*First answer.*Why\?.*Second answer/s)
+  assert.doesNotMatch(html, /#7|Added · Example|Passed tests|Obsolete|Internal decision|메인 에이전트와 대화/)
+  assert.match(html, /1\. Reproduce.*2\. Fix/s)
+  assert.equal(html.match(/type="checkbox"/g).length, 2)
+  assert.equal(html.match(/disabled=""/g).length, 2)
+  assert.equal(html.match(/checked=""/g).length, 1)
+  assert.doesNotMatch(render(ContextPanel, { ...props, node: work.nodes[1] }), /Second answer|Pick a color/)
+  work.events.push({ taskId: 'api', kind: 'turn', seq: 13, question: 'Another task?', summary: 'Worker answer' })
+  assert.match(render(ContextPanel, props), /Pick a color.*Worker answer/s)
+})
+
 test('sidebar selection is independent from the agent state and workspace priority', () => {
   const { sessions } = fixture()
   sessions[0].agent = 'codex'
@@ -264,6 +338,313 @@ test('sidebar selection is independent from the agent state and workspace priori
   assert.deepEqual(states(), ['done', 'running', 'done'])
   sessions[0].agentState = 'waiting'
   assert.deepEqual(states(), ['waiting', 'waiting', 'done'])
+})
+
+test('Tests shows unit scenarios in worker order before integration and prioritizes purpose and pass criteria', () => {
+  const { Tests } = require('../src/renderer/Details')
+  const { work } = fixture()
+  const scenarios = [['flow', 'goal'], ['ui-1', 'ui'], ['api-1', 'api'], ['ui-2', 'ui'], ['root', 'goal']]
+  const plan = {
+    taskId: 'goal', prs: [], workers: [{ taskId: 'api', commitIds: [] }, { taskId: 'ui', commitIds: [] }],
+    tests: scenarios.map(([id]) => ({ id, name: id, taskId: id.startsWith('ui') ? 'ui' : id === 'api-1' ? 'api' : undefined,
+      level: id === 'flow' ? 'integration' : 'unit', type: 'UI', purpose: 'Check ' + id,
+      given: 'A saved tab', when: 'Reopen', steps: ['Select it', 'Inspect pane'], then: 'The tab is restored' })),
+  }
+  work.checks = scenarios.map(([id, taskId]) => ({
+    id, name: id, taskId, planTaskId: 'goal', level: id === 'flow' ? 'integration' : 'unit',
+    status: id === 'ui-1' ? 'stale' : 'passed',
+  }))
+  work.checks[1].last = { seq: 3, at: 123, run: {
+    testId: 'ui-1', planTaskId: 'goal', revision: 1, status: 'passed', source: 'command',
+    cwd: '/repo', command: ['npm', 'test'], exitCode: 0,
+  } }
+  const html = render(Tests, { plan, work, node: work.nodes[0] })
+  assert.match(html, /4 \/ 5 passed.*Unit · Service.*Unit · Client.*ui-1.*ui-2.*Unit · Feature.*Integration.*Check flow/s)
+  assert.equal(html.match(/Unit · Client/g).length, 1)
+  assert.match(html, /Retest.*Check ui-1<\/span><\/summary><dl>.*Preconditions.*A saved tab.*Steps.*Reopen.*Select it.*Inspect pane.*Pass criteria.*The tab is restored.*Previous result.*npm test/s)
+  const worker = render(Tests, { plan, work, node: work.nodes[2] })
+  assert.match(worker, /1 \/ 2 passed.*Check ui-2/s)
+  assert.doesNotMatch(worker, /Integration|Unit · Service/)
+  const integration = render(Tests, { plan, work, node: work.nodes[0], integration: true })
+  assert.match(integration, /Integration.*Check flow/s)
+  assert.doesNotMatch(integration, /Unit ·/)
+})
+
+test('Plan repeats prose, tests, PR and commits per subtask including shared PRs and sequential main tasks', () => {
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const { Tests, StageSummary } = require('../src/renderer/Details')
+  const { work, sessions } = fixture()
+  const ids = ['fetch', 'persist']
+  const plan = {
+    id: 'p', revision: 2, status: 'confirmed', taskId: 'goal', goal: 'Save', approach: 'Sync settings',
+    workers: [], history: [], updatedAt: 1, confirmedAt: 1,
+    phases: ids.map((id, i) => ({ id, title: id, status: i ? 'pending' : 'in_progress',
+      implementation: 'Current ' + id + '\n\nChange ' + id, commitIds: ['c-' + id], testIds: ['t-' + id] })),
+    prs: [{ id: 'p1', title: 'Settings', purpose: '', scope: 'settings-app · Preferences', commits: ids.map((id, i) => ({
+      id: 'c-' + id, message: 'Commit ' + id, order: i + 1, changes: [], plannedFiles: [], testIds: ['t-' + id],
+    })) }],
+    tests: [...ids].reverse().map(id => ({ id: 't-' + id, name: 'Test ' + id, level: 'unit', type: 'Unit', steps: [],
+      purpose: 'Verify ' + id, given: 'Start', when: 'Run', then: 'Done', commitId: 'c-' + id })),
+  }
+  work.checks = plan.tests.map(t => ({ ...t, status: 'not_run', taskId: 'goal', planTaskId: 'goal' }))
+  const html = render(PlanPanel, { work, sessions, plan, taskId: 'goal' })
+  assert.match(html, /Save.*Sync settings.*Task order.*fetch.*persist.*Current fetch.*Change fetch.*Test fetch.*settings-app.*Settings.*Commit fetch.*Current persist.*Test persist.*settings-app.*Settings.*Commit persist/s)
+  assert.equal(html.match(/aria-label="문단에 의견 추가/g).length, 4)
+  assert.doesNotMatch(html, /p1 · Settings/)
+  assert.equal(html.match(/1\. Commit fetch/g).length, 1)
+  assert.equal(html.match(/class="plan-task-heading"/g).length, 2)
+  assert.match(html, /전체 접기.*aria-expanded="true"/s)
+  const header = render(StageSummary, { plan, node: work.nodes[0], work })
+  assert.match(header, /현재 단계.*fetch.*다음 행동.*persist/)
+  assert.doesNotMatch(header, /project|approval|branch|Confirm the new field/)
+  const tests = render(Tests, { plan, node: work.nodes[0], work })
+  assert.match(tests, /Unit · fetch.*Test fetch.*Unit · persist.*Test persist/s)
+})
+
+test('Context folds past exchanges and keeps separate speakers for structured and earlier notes', () => {
+  const { ContextPanel, conversationParts } = require('../src/renderer/Activity')
+  const { work, sessions } = fixture()
+  work.open = []
+  const legacy = [
+    '사용자는 원인을 함께 살펴보고자 함. 연결 누락을 찾음. 복구 여부는 미확인.',
+    '사용자 방향은 검토 우선. 변경 계획 검토·수정 요청. 실제 코드와 대조함.',
+    '사용자가 버튼 분리를 요청. 작업을 나눴음.',
+    '질문: 요청 내용\n답변: 처리 결과',
+  ]
+  work.conversations = legacy.map((summary, seq) => ({ kind: 'discussion', taskId: 'goal', summary, seq }))
+  work.conversations.push({ kind: 'turn', taskId: 'goal', seq: 5, question: '다음은?', summary: '검토해 주세요.' })
+  const html = render(ContextPanel, { work, node: work.nodes[0], sessions })
+  assert.equal(html.match(/<b>나<\/b>/g).length, 5)
+  assert.equal(html.match(/<b>AI<\/b>/g).length, 5)
+  assert.equal(html.match(/aria-expanded="false"/g).length, 4)
+  assert.match(html, /aria-expanded="true".*다음은\?.*검토해 주세요/s)
+  assert.doesNotMatch(html, /이전 대화 요약/)
+  assert.deepEqual(conversationParts(work.conversations[1]), { question: '사용자 방향은 검토 우선. 변경 계획 검토·수정 요청.', answer: '실제 코드와 대조함.' })
+  assert.equal(conversationParts({ summary: '한 문장. 다른 문장.' }).question, undefined)
+  assert.deepEqual(conversationParts({ question: '원래 질문', summary: '다른 질문? 추가 설명' }),
+    { question: '원래 질문', answer: '다른 질문? 추가 설명' })
+})
+
+test('Plan + quotes the whole paragraph including hard line breaks and keeps identical paragraphs distinct', () => {
+  const { sourceLines, paragraphStarts, PlanProse } = require('../src/renderer/PlanProse')
+  const { trimRange } = require('../src/shared/plan-comments')
+  const paragraph = '기존 코드의 입력을 확인한다.\r\n다음 단계에서 처리한다.'
+  const body = '\n  ' + paragraph + '  \r\n \t\r\n\n' + paragraph + '\n\n마지막 문단\n'
+  const lines = sourceLines(body)
+  const buttons = paragraphStarts(lines)
+  assert.deepEqual([...buttons.keys()], [lines[0].start, lines[2].start, lines[4].start])
+  const ranges = [...buttons.values()].map(button => trimRange(body, button.range))
+  assert.deepEqual(ranges.map(({ start, end }) => body.slice(start, end)), [paragraph, paragraph, '마지막 문단'])
+  assert.equal(ranges[1].start, body.lastIndexOf(paragraph))
+  assert.equal(paragraphStarts(sourceLines('\n \n')).size, 0)
+
+  const html = render(PlanProse, { title: '처리', body, notes: [] })
+  assert.deepEqual([...html.matchAll(/aria-label="문단에 의견 추가 · 처리 (\d+)"/g)].map(m => m[1]), ['1', '2', '3'])
+  assert.doesNotMatch(html, /줄에 의견 추가/)
+})
+
+test('review anchors track exact offsets, repeated lines and old notes across reloads', t => {
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const { commentRange, trimRange } = require('../src/shared/plan-comments')
+  const { sourceLines } = require('../src/renderer/PlanProse')
+  const { work, sessions } = fixture()
+  const implementation = '같은 문장\r\n둘째 줄\r\n\r\n같은 문장\r\n마지막 줄'
+  const lines = sourceLines(implementation)
+  assert.deepEqual(lines.map(l => l.gap), [false, false, true, false])
+  const quote = '같은 문장'
+  assert.equal(commentRange(implementation, { quote }), undefined)
+  assert.deepEqual(commentRange(implementation, { quote: '둘째 줄' }), { start: 7, end: 11 })
+  const range = trimRange(implementation, { start: lines[1].end, end: lines[3].start })
+  assert.equal(range.start, implementation.lastIndexOf(quote))
+  assert.equal(commentRange(implementation, { quote, range: { start: 1, end: 6 } }), undefined)
+  const note = { quote, revision: 2, section: 'phase/x', title: '작업', range, body: '여기만 수정' }
+  global.localStorage = { getItem: key => key === 'munni.planReview.plan' ? JSON.stringify({ comments: [note], sent: [] }) : null }
+  t.after(() => { delete global.localStorage })
+  const plan = { id: 'plan', taskId: 'goal', revision: 2, status: 'draft', updatedAt: 123, goal: 'Goal', approach: 'Steps',
+    phases: [{ id: 'x', title: '작업', implementation }], prs: [], tests: [], workers: [], history: [] }
+  const html = render(PlanPanel, { work, sessions, taskId: 'goal', plan }).split('class="plan-prose"')[1]
+  assert.match(html, /같은 문장.*둘째 줄.*같은 문장.*class="inline-note".*여기만 수정.*마지막 줄/s)
+  assert.equal(html.match(/class="inline-note"/g).length, 1)
+  assert.equal(html.match(/aria-label="문단에 의견 추가/g).length, 2)
+})
+
+test('a drag starting on + covers whole paragraphs in either direction despite wrapped rows', () => {
+  const { sourceLines, paragraphStarts, paragraphDragRange } = require('../src/renderer/PlanProse')
+  const body = 'first\ncontinued\n\nsecond\n\nthird\ncontinued'
+  const paragraphs = paragraphStarts(sourceLines(body))
+  const rows = [...paragraphs.keys()].map((start, i) => ({
+    dataset: { paragraphStart: String(start) }, getBoundingClientRect: () => ({ top: [10, 200, 260][i] }),
+  }))
+  const host = { querySelectorAll: () => rows }
+  const quote = (index, y) => {
+    const anchor = [...paragraphs.values()][index].range
+    const { start, end } = paragraphDragRange(host, paragraphs, anchor, y)
+    return body.slice(start, end)
+  }
+  assert.equal(quote(0, 170), 'first\ncontinued')
+  assert.equal(quote(0, 211), 'first\ncontinued\n\nsecond')
+  assert.equal(quote(2, 211), 'second\n\nthird\ncontinued')
+  assert.equal(quote(2, 10), body)
+})
+
+test('Test plan separates the purpose and acceptance criteria from Git references and keeps the Tests links', () => {
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const { Tests } = require('../src/renderer/Details')
+  const { work, sessions } = fixture()
+  const scenario = { id: 'save', name: '저장 후 재시작', purpose: '상태가 유지되는지 검증한다.',
+    level: 'integration', type: '통합', given: '작업이 있다.', when: '다시 시작한다.',
+    steps: ['저장한다.', '다시 연다.'], then: '같은 작업이 표시된다.', prId: 'p1', commitId: 'c1' }
+  const plan = { id: 'test-plan', taskId: 'goal', revision: 1, goal: 'Restore', status: 'draft', updatedAt: 1,
+    phases: [], history: [], workers: [], tests: [scenario, { ...scenario, id: 'check', name: '상태 검사',
+      level: 'unit', type: 'UI', steps: [] }],
+    prs: [{ id: 'p1', title: 'Restore screens', repository: 'client', scope: 'Workspace',
+      commits: [{ id: 'c1', order: 1, message: 'Save state', changes: [], plannedFiles: [], testIds: ['save'] }] }] }
+  work.checks = plan.tests.map(t => ({ ...t, taskId: 'goal', planTaskId: 'goal', status: 'not_run' }))
+  const props = { plan, work, sessions, node: work.nodes[0], taskId: 'goal' }
+  const html = render(PlanPanel, props)
+  const section = html.split('<section class="test-plan">')[1].split('</section>')[0]
+  assert.match(section, /<summary>.*<strong>저장 후 재시작<\/strong>.*통합 테스트<\/span>.*상태가 유지되는지 검증한다.*<\/summary>.*사전 조건.*작업이 있다.*실행 순서.*다시 시작한다.*<ol><li>저장한다.*<li>다시 연다.*pass-criteria.*통과 기준.*같은 작업이 표시된다/s)
+  assert.match(section, /상태 검사.*단위 테스트 · UI/s)
+  assert.equal(section.match(/<ol>/g).length, 1)
+  assert.doesNotMatch(section, /Restore screens|Save state|client|<dt>PR|<dt>Commit/)
+  assert.match(html, /Pull requests &amp; commits.*Restore screens.*Save state/s)
+  assert.match(render(Tests, props), /<dt>PR<\/dt>.*Restore screens.*<dt>Commit<\/dt>.*Save state/s)
+})
+
+test('Escape cancels plan and test drafts, preserving existing comments and IME composition', () => {
+  const { usePlanReview } = require('../src/renderer/PlanReview')
+  const { updateReview, useFeedback } = require('../src/renderer/plan-feedback')
+  const plan = { id: 'escape-review', taskId: 'goal', revision: 1 }
+  const saved = { section: 'phase/x', revision: 1, title: '구현', quote: '저장', body: '기존 의견' }
+  let form, state
+  function Harness() {
+    form = usePlanReview(plan, [], () => {}).unplacedDraft([])
+    state = useFeedback(plan.id).review
+    return form
+  }
+  for (const section of ['phase/x', 'test/save']) {
+    const draft = { ...saved, section, body: '작성 중' }
+    updateReview(plan.id, { comments: [saved], draft, editing: section === saved.section ? 0 : undefined })
+    assert.match(render(Harness), /aria-keyshortcuts="Escape"/)
+    const escape = { key: 'Escape', nativeEvent: {}, preventDefault() {}, stopPropagation() {} }
+    form.props.onKeyDown({ ...escape, nativeEvent: { isComposing: true } })
+    form.props.onKeyDown({ ...escape, keyCode: 229 })
+    form.props.onKeyDown({ ...escape, key: 'Enter' })
+    render(Harness)
+    assert.deepEqual(state.draft, draft)
+    form.props.onKeyDown(escape)
+    render(Harness)
+    assert.equal(form, null)
+    assert.equal(state.editing, undefined)
+    assert.deepEqual(state.comments, [saved])
+  }
+})
+
+test('Plan and Tests offer feedback and removal per test and share notes by test ID', t => {
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const { Tests } = require('../src/renderer/Details')
+  const { testQuote } = require('../src/shared/plan-comments')
+  const { work, sessions } = fixture()
+  const tests = ['x', 'y'].map(id => ({ id, name: '저장', level: 'unit', type: 'UI', purpose: '확인', given: '저장 전',
+    when: '저장', then: '성공', steps: ['재시작'] }))
+  const plan = { id: 'p', taskId: 'goal', revision: 1, goal: 'Save', approach: 'Steps', status: 'draft', updatedAt: 1,
+    phases: [], prs: [], workers: [], history: [], tests }
+  work.checks = tests.map(test => ({ ...test, taskId: 'goal', planTaskId: 'goal', status: 'not_run' }))
+  const comment = { section: 'test/y', title: '저장', revision: 1, quote: testQuote(tests[1]), body: '두 번째만 변경' }
+  global.localStorage = { getItem: key => key === 'munni.planReview.p' ? JSON.stringify({ comments: [comment], sent: [] }) : null }
+  t.after(() => { delete global.localStorage })
+  for (const component of [PlanPanel, Tests]) {
+    const html = render(component, { work, plan, sessions, node: work.nodes[0], taskId: 'goal' })
+    const rows = html.split('class="review-test"')
+    assert.equal(rows.length, 3)
+    assert.doesNotMatch(rows[1], /두 번째만 변경/)
+    assert.match(rows[2], /class="inline-note".*두 번째만 변경/s)
+    for (const row of rows.slice(1)) {
+      assert.match(row, /aria-label="테스트에 의견 추가 · 저장".*aria-label="계획에서 테스트 삭제 · 저장"/s)
+    }
+    assert.match(html, /검토 요청/)
+  }
+})
+
+test('a selected phase shows only its own summary and aligned, escaped flowcharts before the reviewable prose', () => {
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const { phasePlan, plannedAgents } = require('../src/renderer/plan-tree')
+  const { work, sessions } = fixture()
+  const plan = { id: 'plan', taskId: 'goal', status: 'draft', revision: 2, updatedAt: 1, history: [],
+    goal: 'Overall goal', approach: 'Parent approach', workers: [], prs: [], tests: [], phases: [
+      { id: 'save', title: 'Save phase', summary: 'Save before analysis', status: 'pending',
+        implementation: 'Change the call.\n\nKeep the guard.',
+        pipeline: { asIs: '  ┌────┐\n  │저장│ [-]\n  └────┘\n<script>', toBe: '[+] Check\n    ↓\n[~] Save' } },
+      { id: 'old', title: 'Legacy phase', implementation: 'Existing description.\n\nMore detail.' },
+    ] }
+  const [phase, legacy] = plannedAgents(plan, work)
+  const selected = phasePlan(plan, phase)
+  const html = render(DetailSidebar, { tree: true, connected: true, work, node: work.nodes[0], phase,
+    workspaceId: 'workspace', sessions, treePlan: { plan }, preference: 'phase', integration: false })
+  assert.match(html, /배정 대기.*Save phase.*Save before analysis.*Implementation.*AS-IS.*TO-BE.*Change the call.*Test plan.*Pull requests/s)
+  assert.doesNotMatch(html, /Overall goal|Parent approach|Task order|Legacy phase|<script>/)
+  assert.equal(html.replace(/<[^>]+>/g, '').match(/Save phase/g).length, 1)
+  assert.equal(html.match(/aria-label="문단에 의견 추가/g).length, 2)
+  assert.equal(html.match(/<details class="flowchart" open/g).length, 2)
+  assert.match(html, /width:4ch">저장/)
+  assert.match(html, /class="removed">\[-\]/)
+  assert.match(html, /class="added">\[\+\]/)
+  assert.match(html, /class="changed">\[~\]/)
+  const text = html.match(/<pre [^>]*>(.*?)<\/pre>/s)[1].replace(/<[^>]+>/g, '').replace('&lt;script&gt;', '<script>')
+  assert.equal(text, selected.phases[0].pipeline.asIs)
+  const old = render(PlanPanel, { work, sessions, plan: phasePlan(plan, legacy), taskId: 'goal', focused: true })
+  assert.match(old, /Legacy phase.*Existing description.*Implementation/s)
+  assert.doesNotMatch(old, /Parent approach|Task order|AS-IS|TO-BE|Save before analysis/)
+  const root = render(PlanPanel, { work, sessions, plan, taskId: 'goal' })
+  assert.match(root, /Overall goal.*Parent approach.*Task order.*Save before analysis.*AS-IS.*TO-BE.*Existing description/s)
+})
+
+test('Plan places the flowchart once under Implementation and keeps paragraph offsets intact', () => {
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const { work, sessions } = fixture()
+  const pipeline = { asIs: '@flow 저장\n입력 -> 저장', toBe: '@flow 저장\n입력 -> 검사 -> 저장' }
+  const show = implementation => {
+    const plan = { id: 'flow', taskId: 'goal', status: 'draft', revision: 1, updatedAt: 1, history: [],
+      goal: '저장', approach: '', workers: [], prs: [], tests: [],
+      phases: [{ id: 'save', title: '저장 변경', summary: '저장 검증', implementation, pipeline }] }
+    const html = render(PlanPanel, { work, sessions, plan, taskId: 'goal' })
+    assert.equal(html.match(/class="plan-flow"/g).length, 1)
+    return html
+  }
+  for (const title of ['## 구현 계획', '### 4. Implementation — 구현 계획']) {
+    const body = ['## 작업 배경', '저장 오류', '## 현재 동작', '즉시 저장', '## 문제점', '검사 누락',
+      title, '### 입력 검사', '저장 전에 검사한다.', '## 완료 조건', '오류 입력은 저장하지 않는다.'].join('\n')
+    const html = show(body)
+    assert.match(html, /저장 검증.*작업 배경.*현재 동작.*검사 누락.*구현 계획<\/h4><section class="plan-flow".*AS-IS.*TO-BE.*입력 검사.*완료 조건.*Test plan/s)
+    assert.ok(html.includes('data-paragraph-start="' + body.indexOf('저장 전에 검사한다.') + '"'))
+  }
+  assert.match(show('## 문제점\n검사 누락\n## 완료 조건\n거부'), /검사 누락.*구현 계획.*plan-flow.*완료 조건/s)
+  assert.match(show('## 현재 동작\n바로 저장'), /바로 저장.*구현 계획.*plan-flow.*Test plan/s)
+  assert.match(show(''), /Implementation.*plan-flow.*Test plan/s)
+})
+
+test('a delegated assignment keeps its own description, prerequisites and dependents when the parent is filtered', () => {
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const { assignedPlan } = require('../src/shared/work')
+  const { work, sessions } = fixture()
+  const plan = { id: 'p', taskId: 'goal', status: 'draft', revision: 1, updatedAt: 1, history: [],
+    goal: 'Overall goal', approach: 'Parent approach', prs: [], tests: [],
+    workers: work.nodes.slice(1).map(n => ({ ...n.worker, taskId: n.id, commitIds: [], files: [] })),
+    phases: [{ id: 'ui', title: 'Client settings', taskId: 'ui', summary: 'Restore the selected page.', implementation: 'Use the page ID.' },
+      { id: 'api', title: 'Server settings', taskId: 'api', implementation: 'Check the stored data.' }] }
+  const child = taskId => render(PlanPanel, { work, sessions, plan: assignedPlan(plan, taskId), taskId })
+  assert.match(child('ui'), /Client settings.*Restore the selected page.*선행 작업.*Service.*Use the page ID/s)
+  assert.doesNotMatch(child('ui'), /Overall goal|Parent approach|Task order|Server settings|Check the stored data/)
+  assert.match(child('api'), /Server settings.*Save data.*후속 작업.*Client/s)
+})
+
+test('PR destinations prefer a declared repository and support older scopes without using internal IDs', () => {
+  const { prTarget } = require('../src/renderer/PullRequest')
+  const pr = { id: 'pr-vector', scope: 'stellaris-worker-server · Schema' }
+  assert.deepEqual(prTarget(pr, '/other'), { name: 'stellaris-worker-server', scope: 'Schema' })
+  assert.equal(prTarget({ ...pr, repository: 'team/store' }, '/other').name, 'team/store')
+  assert.equal(prTarget({ scope: 'Schema only' }, '/repos/backend/').name, 'backend')
+  assert.equal(prTarget({ id: 'pr-vector' }).name, '저장소 미지정')
 })
 
 test('approval panels, clipped commands and inline fills share the input background without recoloring the selection', t => {
@@ -364,4 +745,303 @@ test('existing terminal lines use Zenbones Light and retain the original dark co
   assert.equal(terminalColor(0xf38ba8), 'light-dark(#a8334c, #f38ba8)')
   assert.equal(terminalColor(0xcba6f7), 'light-dark(#88507d, #cba6f7)')
   assert.equal(terminalColor(0x102030), 'light-dark(rgb(207 223 239), #102030)')
+})
+
+test('pair flow sections by title, align shared steps and draw branches with independent arrows', () => {
+  const { parseFlows } = require('../src/shared/plan-flow')
+  const { layoutFlows } = require('../src/renderer/flow-layout')
+  const { PlanFlowchart } = require('../src/renderer/PlanFlowchart')
+  const pair = {
+    asIs: '@flow 저장\n! 본문 <변경>\n편집기 -> 모의 API -> 완료\n@flow 조회\n조회 -> 표시',
+    toBe: '@flow 조회\n조회 -> 표시 | 성공\n조회 -> 조회 | 실패\n@flow 저장\n편집기 -> 저장 큐\n저장 큐 -> POST | 성공\nPOST -> 완료\n저장 큐 -> 중단 | 실패',
+  }
+  const [save, result] = parseFlows(pair)
+  assert.equal(save.title, '저장')
+  assert.equal(save.problem, '본문 <변경>')
+  assert.equal(save.asIs.get('모의 API').change, 'removed')
+  assert.equal(save.toBe.get('편집기').change, 'changed')
+  assert.equal(save.toBe.get('POST').change, 'added')
+  const [left, right] = layoutFlows(save.asIs, save.toBe)
+  const at = (diagram, name) => diagram.steps.find(s => s.node.name === name)
+  assert.equal(at(left, '완료').y, at(right, '완료').y)
+  assert.equal(at(right, 'POST').y, at(right, '중단').y)
+  assert.ok(at(right, 'POST').x < at(right, '중단').x)
+  const fork = right.edges.filter(e => e.from.node.name === '저장 큐')
+  assert.deepEqual(fork.map(e => [e.label, e.to.node.name]), [['성공', 'POST'], ['실패', '중단']])
+  assert.notEqual(fork[0].path, fork[1].path)
+  assert.equal(layoutFlows(result.asIs, result.toBe)[1].edges.find(e => e.label === '실패').back, true)
+  const html = render(PlanFlowchart, pair)
+  assert.equal(html.match(/<details class="flow-comparison" open/g).length, 2)
+  assert.match(html, /본문 &lt;변경&gt;.*AS-IS.*TO-BE.*저장 큐.*실패.*중단.*완료/s)
+  assert.match(html, /aria-label="되돌아감"/)
+  assert.equal(html.match(/<polygon /g).length, 2)
+  assert.equal(html.match(/class="flow-link"/g).length, 9)
+  assert.equal(new Set([...html.matchAll(/<marker id="([^"]+)/g)].map(m => m[1])).size, 4)
+  assert.match(html, /<details class="flow-source">/)
+  assert.doesNotMatch(html, /<변경>/)
+})
+
+test('rejoins and separate sources have only the links declared by the author', () => {
+  const { parseFlows } = require('../src/shared/plan-flow')
+  const { layoutFlows } = require('../src/renderer/flow-layout')
+  function diagram(toBe) {
+    const [pair] = parseFlows({ asIs: '@flow 조회\nEditor', toBe: '@flow 조회\n' + toBe })
+    return layoutFlows(pair.asIs, pair.toBe)[1]
+  }
+  const result = diagram('Editor -> Cache -> DB -> View\nEditor -> DB | skip\nWorker -> DB | write')
+  assert.equal(result.steps.length, 5)
+  assert.deepEqual(result.edges.map(e => [e.from.node.name, e.to.node.name, e.label]), [
+    ['Editor','Cache',''], ['Editor','DB','skip'], ['Worker','DB','write'], ['Cache','DB',''], ['DB','View',''],
+  ])
+  assert.ok(result.edges.every(e => !e.back && e.to.y > e.from.y && e.path.startsWith('M')))
+  const shared = diagram('Read -> Store -> Done\nRead -> Done | cache hit')
+  assert.equal(shared.steps.filter(s => s.node.name === 'Done').length, 1)
+  const [a,b] = shared.edges.filter(e => e.to.node.name === 'Done')
+  assert.equal(a.to, b.to)
+  assert.notEqual(a.path, b.path)
+  assert.equal(a.label, 'cache hit')
+  const retry = diagram('A -> B -> C\nC -> B | 다시 시도\nC -> D | 완료')
+  assert.equal(retry.edges.find(e => e.to.node.name === 'B' && e.from.node.name === 'C').back, true)
+})
+
+test('unsupported or malformed input stays readable and never mispairs sections', () => {
+  const { parseFlows } = require('../src/shared/plan-flow')
+  const { PlanFlowchart } = require('../src/renderer/PlanFlowchart')
+  for (const toBe of ['something else', '@flow 다른 제목\nA', '@flow X\n', '@flow X\nA ->',
+    '@flow X\nA -> B -> C | ambiguous', '@flow X\nA\n@flow X\nB',
+    '@flow X\n' + Array.from({length: 25}, (_, i) => String(i)).join(' -> ')]) {
+    const pair = { asIs: '@flow X\n<script>', toBe }
+    assert.throws(() => parseFlows(pair))
+    const html = render(PlanFlowchart, pair)
+    assert.doesNotMatch(html, /class="flow-comparison"|<script>/)
+    assert.match(html, /&lt;script&gt;/)
+  }
+})
+
+test('old vertical drawings retain branches, retries, original text and an escape hatch', () => {
+  const { legacyFlows } = require('../src/renderer/legacy-flow')
+  const { PlanFlowchart } = require('../src/renderer/PlanFlowchart')
+  const old = [
+    ' ┌───────┐', ' │ 조회  │', ' └───┬───┘', '     ▼', '    (완료)',
+  ].join('\n')
+  const retry = [
+    ' ┌───────┐ [~]', ' │ 조회  │◀──────────┐', ' └───┬───┘           │', '     ▼               │',
+    '  ╱─────╲ [+]        │', ' ╱  결과 ╲─재시도────┘', ' ╲       ╱', '  ╲──┬──╱', '     │ 성공', '     ▼', '    (완료)',
+  ].join('\n')
+  const exit = [
+    ' ┌───────┐', ' │ 조회  │', ' └───┬───┘', '     ▼',
+    '  ╱─────╲ [+]', ' ╱  결과 ╲─실패─▶ (중단)', ' ╲       ╱', '  ╲──┬──╱', '     │ 성공', '     ▼', '    (완료)',
+  ].join('\n')
+  const pair = { asIs: old + '\n\n' + old, toBe: retry + '\n\n' + exit }
+  const original = structuredClone(pair)
+  const sections = legacyFlows(pair)
+  assert.equal(sections.length, 2)
+  assert.deepEqual(sections[0].toBe.get('결과').links, [{to:'완료', label:'성공'}, {to:'조회', label:'재시도'}])
+  assert.equal(sections[1].toBe.get('결과').links[1].to, '중단')
+  const html = render(PlanFlowchart, pair)
+  assert.equal(html.match(/<details class="flow-comparison" open/g).length, 2)
+  assert.match(html, /흐름도 원문.*┌───────┐/s)
+  assert.deepEqual(pair, original)
+  assert.equal(legacyFlows({asIs:old, toBe:retry.replace('◀', '???')}), undefined)
+  assert.equal(legacyFlows({asIs:old, toBe:pair.toBe}), undefined)
+})
+
+test('only implementation paragraphs allow new comments, retaining notes outside that section', () => {
+  const { PlanProse } = require('../src/renderer/PlanProse')
+  const body = ['시작', '## 1. Background — 작업 배경', '계기', '## Current Behavior', '현재 처리',
+    '## Problems', '### 누락', '원인 · 기존 원인', '### 4. 구현 계획', '저장 정책 변경',
+    '### 저장', '저장 시점 수정', '#### 상세 구현', '- 저장 전 확인', '#### 완료 조건', '저장 확인',
+    '### 복원', '복원 시점 수정', '## Acceptance Criteria', '복원 확인'].join('\n')
+  const notes = [{ end: body.indexOf('기존 원인') + '기존 원인'.length, content: createElement('em', { key: 'old' }, '이전 의견') }]
+  const html = render(PlanProse, { title: '작업', body, notes })
+  assert.match(html, /기존 원인.*이전 의견.*구현 계획/s)
+  const starts = [...html.matchAll(/data-paragraph-start="(\d+)"/g)].map(m => Number(m[1]))
+  assert.deepEqual(starts, ['저장 정책 변경', '저장 시점 수정', '- 저장 전 확인', '복원 시점 수정'].map(s => body.indexOf(s)))
+  assert.equal(html.match(/문단에 의견 추가/g).length, 4)
+  const context = render(PlanProse, { title: '분석', body: '## 문제점\n### 누락\n조사 결과', notes: [] })
+  assert.doesNotMatch(context, /문단에 의견 추가|data-paragraph-start/)
+})
+
+test('optional implementation headings, technical notes and mixed Korean/English survive exact review offsets', () => {
+  const { PlanProse, paragraphStarts, sourceLines } = require('../src/renderer/PlanProse')
+  const { implementationOutline } = require('../src/renderer/implementation-outline')
+  const detail = '- 같은 `jobId`를 확인한다. <script>'
+  const body = ['## Implementation', '### 요청 단위 조회', '이번 요청만 조회한다.', '#### 상세 구현', detail,
+    '#### 완료 조건', '- 새 결과가 없으면 빈 목록이다.', '### 기존 호출을 유지', '이력도 조회할 수 있다.',
+    '#### Implementation Details', detail, '## Acceptance Criteria', '- 기존 호출도 성공한다.'].join('\r\n')
+  const parts = implementationOutline(body, sourceLines(body))
+  const anchors = paragraphStarts(parts.flatMap(p => p.lines))
+  const range = anchors.get(body.lastIndexOf(detail)).range
+  assert.equal(body.slice(range.start, range.end), detail)
+  const html = render(PlanProse, { body, title: '추천', highlight: range,
+    notes: [{ end: range.end, content: createElement('em', {key:'draft'}, '수정 위치') }] })
+  assert.equal(html.match(/class="prose-detail"/g).length, 2)
+  assert.equal(html.match(/문단에 의견 추가/g).length, 4)
+  assert.equal(html.match(/class="prose-detail" open/g).length, 1)
+  assert.match(html, /상세 모두 펼치기.*<summary>상세 구현<\/summary>.*<\/details>.*완료 조건.*새 결과가.*<details class="prose-detail" open.*<mark>.*&lt;script&gt;.*수정 위치.*<\/details>.*Acceptance Criteria/s)
+  assert.doesNotMatch(html, /<script>|현재 동작|문제점/)
+  const unchanged = '### Old Notes\n\n```md\n## Implementation\n```'
+  assert.equal(implementationOutline(unchanged, sourceLines(unchanged)), undefined)
+})
+
+test('dragging cannot quote closed details or cross read-only sections in either direction', () => {
+  const { paragraphDragRange, paragraphStarts, sourceLines } = require('../src/renderer/PlanProse')
+  const body = '앞 문단\n\n감춘 내용\n\n뒤 문단'
+  const paragraphs = paragraphStarts(sourceLines(body))
+  const rows = [...paragraphs.keys()].map((start, index) => ({
+    dataset: { paragraphStart: String(start) }, getBoundingClientRect: () => ({ top: index * 50 }),
+    closest: () => index === 1,
+  }))
+  const host = {querySelectorAll: () => rows}
+  const [first,,last] = [...paragraphs.values()]
+  assert.deepEqual(paragraphDragRange(host, paragraphs, first.range, 130), first.range)
+  assert.deepEqual(paragraphDragRange(host, paragraphs, last.range, 0), last.range)
+  rows[1].closest = () => false
+  assert.deepEqual(paragraphDragRange(host, paragraphs, last.range, 0), { start: 0, end: body.length })
+  rows[1].dataset = { reviewBoundary: 'true' }
+  assert.deepEqual(paragraphDragRange(host, paragraphs, first.range, 130), first.range)
+  assert.deepEqual(paragraphDragRange(host, paragraphs, last.range, 0), last.range)
+})
+
+test('long legacy plans use linked purposes and outcomes without replacing prose or its comments', t => {
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const { work, sessions } = fixture()
+  const implementation = '저장 전 확인한다.\n\n' + '기술 제약을 유지한다. '.repeat(50) + '\n\n읽기 오류를 알린다.'
+  const plan = { id:'old', taskId:'goal', revision:3, status:'draft', updatedAt:1, history:[],
+    goal:'설정', approach:'저장', workers:[], phases:[{id:'a', title:'저장', summary:'누락을 방지한다.',
+      implementation, commitIds:['c'], testIds:['t']}],
+    prs:[{id:'p',title:'저장 변경',commits:[{id:'c',message:'[FIX] 저장 시 검증',order:1,
+      purpose:'유효한 입력만 반영한다.',changes:[],plannedFiles:[],testIds:['t']}]}],
+    tests:[{id:'t',name:'빈 입력',type:'단위',steps:[],then:'거부한다.',commitId:'c'}] }
+  const initial = JSON.stringify(plan)
+  const props = {plan, work, sessions, taskId:'goal'}
+  const html = render(PlanPanel, props)
+  assert.match(html, /Implementation.*저장 시 검증.*유효한 입력만 반영한다.*연결된 테스트.*거부한다.*<details class="prose-original">.*상세 구현 원문 · 3문단.*저장 전 확인한다.*읽기 오류를 알린다/s)
+  const quote = '저장 전 확인한다.'
+  const comment = { revision:3, section:'phase/a', title:'저장', quote, body:'확인 필요', range:{start:0,end:quote.length} }
+  global.localStorage = {getItem:key=>key==='munni.planReview.old'?JSON.stringify({comments:[comment],sent:[]}):null}
+  t.after(()=>{delete global.localStorage})
+  const withReview = render(PlanPanel, props)
+  assert.match(withReview, /<details class="prose-original" open.*저장 전 확인한다.*확인 필요.*기술 제약/s)
+  assert.equal(JSON.stringify(plan), initial)
+})
+
+test('Plan lays out a diamond, a long bypass, a join, retry and disconnected steps without overlapping text', () => {
+  const { parseFlows } = require('../src/shared/plan-flow')
+  const { layoutFlows } = require('../src/renderer/flow-layout')
+  const pair = parseFlows({
+    asIs: '@flow 처리\n저장 -> 완료',
+    toBe: '@flow 처리\n저장 -> 확인\n확인 -> 조회 | 있음\n확인 -> 생성 | 없음\n생성 -> 조회\n조회 -> 저장 | 재시도\n조회 -> 완료 | 정상\n기타',
+  })[0]
+  const [short, long] = layoutFlows(pair.asIs, pair.toBe)
+  assert.equal(long.steps.length, 6)
+  assert.equal(long.edges.length, 6)
+  assert.equal(long.edges.filter(e => e.back).length, 1)
+  assert.ok(long.edges.every(e => !/NaN|undefined/.test(e.path)))
+  assert.ok(short.height < long.height / 2)
+  const boxes = [...long.steps, ...long.edges.map(e => e.caption).filter(Boolean)]
+  boxes.forEach((a, i) => {
+    assert.ok(a.x >= a.width / 2 && a.x + a.width / 2 <= long.width)
+    assert.ok(a.y >= a.height / 2 && a.y + a.height / 2 <= long.height)
+    for (const b of boxes.slice(i + 1)) {
+      assert.ok(Math.abs(a.x - b.x) >= (a.width + b.width) / 2 || Math.abs(a.y - b.y) >= (a.height + b.height) / 2)
+    }
+  })
+})
+
+test('older reviews match the right occurrence across revisions and stay folded inside implementation details', () => {
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const { updateReview, treeFeedback } = require('../src/renderer/plan-feedback')
+  const { work, sessions } = fixture()
+  const body = '## 구현 계획\n### 저장\n저장한다.\n#### 상세 구현\n- 입력 → 저장\n- 확인한다.\n- 입력 → 저장\n## 완료 조건\n성공'
+  const quote = '- 입력 → 저장'
+  const start = body.lastIndexOf(quote)
+  const middle = '## 작업 배경\n중복 처리\n' + body
+  const current = middle.slice(0, middle.lastIndexOf(quote)) + '- 입력 → 검사 → 저장\n## 완료 조건\n성공'
+  const delta = (revision, from, to) => ({ revision, at: revision, changes: ['Phase api · implementation: ' + from + ' → ' + to] })
+  const plan = { id: 'legacy-compare', revision: 4, status: 'draft', taskId: 'goal', goal: '작업', approach: '계획', updatedAt: 1,
+    history: [delta(2, body, middle), delta(3, middle, current)], workers: [], tests: [], prs: [],
+    phases: [{ id: 'api', title: '검사', implementation: current }] }
+  const comment = { title: '검사', section: 'phase/api', quote, body: '두 번째 단계에서 검사', revision: 1,
+    range: { start, end: start + quote.length } }
+  updateReview(plan.id, { sent: [{ revision: 1, comments: [comment] }] })
+  const status = treeFeedback(work, plan)
+  assert.equal(status.unread.get('phase/api').length, 1)
+  status.acknowledge('phase/api')
+  const html = render(PlanPanel, { work, sessions, taskId: 'goal', plan })
+  assert.equal(html.match(/data-revised="true"/g)?.length, 1)
+  assert.match(html, /<summary>상세 구현<span class="revision-label">변경됨<\/span><\/summary>/)
+  assert.match(html, /data-revised="true">.*입력 → 검사 → 저장<\/span><details class="review-change"><summary>변경 내역<\/summary>/)
+  assert.match(html, /이전 계획 · Rev. 1 · 7행.*<blockquote>- 입력 → 저장<\/blockquote>.*내 의견.*두 번째 단계에서 검사/s)
+  assert.doesNotMatch(html, /<details class="review-change" open/)
+})
+
+test('review ranges map continuations, deleted paragraphs, moves and independent adjacent edits', () => {
+  const { reviewMarks } = require('../src/renderer/plan-changes')
+  const before = '처음\n\n하나\n둘\n\n마지막'
+  const locate = (quote, text) => {
+    const start = before.indexOf(quote)
+    const [mark] = reviewMarks({ revision: 2 }, [{ revision: 1, sources: { 'phase/p': before }, comments: [{
+      section: 'phase/p', revision: 1, quote, range: { start, end: start + quote.length },
+    }] }], 'phase/p', text)
+    return mark.changed?.map(r => text.slice(r.start, r.end))
+  }
+  assert.deepEqual(locate('하나\n둘', '처음\n\n하나\n둘\n추가\n\n마지막'), ['추가'])
+  assert.deepEqual(locate('하나\n둘', '처음\n\n마지막'), [])
+  assert.equal(locate('하나\n둘', '하나\n둘\n\n처음\n\n마지막'), undefined)
+  assert.deepEqual(locate('둘', '처음\n\n수정 1\n수정 2\n\n마지막'), ['수정 2'])
+  assert.equal(locate('하나\n둘', '처음\n\n하나\n둘\n\n새 문단\n\n마지막'), undefined)
+})
+
+test('test changes ignore reassignment, preserve other pending comments and keep deleted test feedback accessible', () => {
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const { updateReview, treeFeedback } = require('../src/renderer/plan-feedback')
+  const { testQuote } = require('../src/shared/plan-comments')
+  const { work, sessions } = fixture()
+  const check = { id: 'check', type: 'unit', name: '조회', purpose: '결과 확인', given: '빈 값', when: '조회',
+    then: '이전 조건', steps: ['실행'] }
+  const plan = { id: 'test-compare', revision: 2, status: 'draft', taskId: 'goal', goal: '작업', approach: '계획', updatedAt: 1,
+    history: [], workers: [], tests: [check], prs: [], phases: [{ id: 'api', title: '조회', implementation: '설명', testIds: ['check'] }] }
+  const testNote = { title: '조회', section: 'test/check', quote: testQuote(check), body: '수정해 주세요', revision: 1 }
+  const proseNote = { title: '조회', section: 'phase/api', quote: '설명', body: '확인해 주세요', revision: 1 }
+  updateReview(plan.id, { sent: [{ revision: 1, comments: [testNote, proseNote] }] })
+  const status = () => treeFeedback(work, plan)
+  const panel = () => render(PlanPanel, { work, sessions, taskId: 'goal', plan })
+  check.prId = 'pr-x'
+  assert.equal(status().waiting.get('phase/api'), 2)
+  check.then = '변경한 조건'
+  assert.equal(status().unread.get('phase/api')?.length, 1)
+  assert.equal(status().waiting.get('phase/api'), 1)
+  assert.match(panel(), /class="review-test" data-revised="true".*<details class="review-change">.*이전 조건.*내 의견.*수정해 주세요.*현재 테스트 계획.*변경한 조건/s)
+  status().acknowledge('phase/api')
+  assert.equal(status().waiting.get('phase/api'), 1)
+  plan.tests = []
+  plan.history.push({ revision: 3, at: 3, changes: ['Removed Test check · 조회'] })
+  plan.revision++
+  assert.match(panel(), /삭제됨 · 조회.*삭제 내역.*이전 조건.*수정해 주세요/s)
+})
+
+test('review storage failures are visible and do not discard the draft in memory', t => {
+  const { updateReview, useFeedback } = require('../src/renderer/plan-feedback')
+  const { usePlanReview } = require('../src/renderer/PlanReview')
+  const previous = Object.getOwnPropertyDescriptor(global, 'localStorage')
+  t.after(() => {
+    if (previous) Object.defineProperty(global, 'localStorage', previous)
+    else delete global.localStorage
+  })
+  const plan = { id: 'quota-test', revision: 1 }
+  const draft = { section: 'phase/a', title: 'Test', revision: 1, quote: 'A', body: 'Unsaved' }
+  let available = false
+  Object.defineProperty(global, 'localStorage', { configurable: true, value: {
+    getItem: () => null, setItem: () => { if (!available) throw Error('quota') },
+  } })
+  function Harness() {
+    assert.deepEqual(useFeedback(plan.id).review.draft, draft)
+    return usePlanReview(plan, [], () => {}).toolbar
+  }
+  updateReview(plan.id, { draft })
+  assert.match(render(Harness), /저장하지 못했어요/)
+  available = true
+  updateReview(plan.id, { draft })
+  assert.doesNotMatch(render(Harness), /저장하지 못했어요/)
 })
