@@ -39,7 +39,7 @@ export async function sessionStart(provider: AgentStart['provider'], input: Node
   return {
     hookSpecificOutput: {
       hookEventName: 'SessionStart',
-      additionalContext: `Munni restored Task ${taskId}. Verify the working directory before editing. Restoring a Task does not authorize work.`,
+      additionalContext: `Munni restored Task ${taskId}. Before resuming assigned work, check munni context show ${taskId} --json for current decisions, plan revision, dependencies and tests. Verify the working directory before editing. Restoring a Task does not authorize work.`,
     },
   }
 }

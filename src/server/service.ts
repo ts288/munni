@@ -12,6 +12,7 @@ import { ConversationStore } from '../runtime/conversation-store'
 import { saveLayout } from '../runtime/layout-store'
 import { PlanStore } from './plan-store'
 import { SessionManager } from './session-manager'
+import { WorkStore } from './work-store'
 import { TaskStore } from './task-store'
 
 export function createTerminalServer(dataDirectory: string) {
@@ -84,6 +85,7 @@ export function createTerminalServer(dataDirectory: string) {
   }
   const tasks = new TaskStore(join(dataDirectory, 'tasks.json'))
   const plans = new PlanStore(join(dataDirectory, 'plans'), tasks, emit)
+  const work = new WorkStore(join(dataDirectory, 'work'), tasks, plans, emit)
   function checkWorker(id: string) {
     const parent = tasks.get(id).parentTaskId
     if (parent && plans.show(parent)?.workers.some(w => w.taskId === id)) {
@@ -214,6 +216,23 @@ export function createTerminalServer(dataDirectory: string) {
           case 'tab.close':
             workspaces.capture(request.params.tabId)
             return respond(layout.closeTab(request.params.tabId))
+          case 'work.show':
+            return respond(work.show(request.params.taskId, request.params.since, request.params.before))
+          case 'work.add': {
+            const note = work.add(request.params)
+            const { kind } = note
+            const sessionId = kind === 'resolution' ? work.resolvedSession(note.resolves!) : note.sessionId
+            if (sessionId && sessions.list().some(s => s.id === sessionId && s.taskId === note.taskId)) {
+              // A turn's --action is a Context reminder. Only open requests outlive Stop.
+              if (kind === 'question' || kind === 'approval') sessions.agentSignal(sessionId, 'request')
+              else if (kind === 'resolution') sessions.agentSignal(sessionId, 'resolved')
+            }
+            return respond(note)
+          }
+          case 'work.evidence':
+            return respond(work.evidence(request.params.taskId, request.params.seq))
+          case 'test.record':
+            return respond(work.record(request.params))
           case 'plan.show':
             return respond(plans.show(request.params.taskId))
           case 'plan.tests':
@@ -225,7 +244,12 @@ export function createTerminalServer(dataDirectory: string) {
               layout.checkLink(link, taskId)
               if (sessions.info(link.sessionId).taskId !== taskId) throw new Error('Terminal no longer linked to the plan Task')
             }
+            const before = plans.show(taskId)
             const saved = plans.update(taskId, plan, reason)
+            if (before?.revision !== saved.revision) {
+              const entry = saved.history.at(-1)!
+              work.track(taskId, 'plan', [entry.reason, ...entry.changes].filter(Boolean).join(' · '), saved.revision)
+            }
             if (link) {
               try { agents.remember(agent, link.sessionId, taskId) }
               catch (error) { throw new Error(`Plan revision ${saved.revision} was saved for Task ${taskId}, but remembering the conversation failed. ${(error as Error).message}`) }
@@ -238,16 +262,23 @@ export function createTerminalServer(dataDirectory: string) {
             const plan = request.method === 'plan.confirmAssigned'
               ? plans.confirm(taskId, revision, true, request.params.dependencies)
               : plans.confirm(taskId, revision)
+            if (plan.revision !== revision) work.track(taskId, 'plan', 'Confirmed plan · Rev. ' + revision, plan.revision)
             return respond(plan)
           }
           case 'plan.phaseStatus': {
             const { taskId, phaseId, status, revision } = request.params
             const updated = plans.setPhaseStatus(taskId, phaseId, status, revision)
+            if (revision !== updated.revision) work.track(taskId, 'plan', phaseId + ' · ' + status, updated.revision)
             return respond(updated)
           }
           case 'plan.commitStatus': {
             const { taskId, commitId, status, revision } = request.params
+            const before = plans.show(taskId)
             const updated = plans.setProgress(taskId, commitId, status, revision)
+            if (before?.revision !== updated.revision) {
+              const owner = updated.workers.find(w => w.commitIds.includes(commitId))?.taskId ?? taskId
+              work.track(owner, 'commit', commitId + ' · ' + status, updated.revision)
+            }
             return respond(updated)
           }
           case 'task.list':
@@ -268,6 +299,7 @@ export function createTerminalServer(dataDirectory: string) {
             const agent = link && agents.caller(link.sessionId, link, null)
             const task = tasks.create(input)
             if (link) layout.assignTask(link.sessionId, task.id)
+            work.track(task.id, 'task', 'Added · ' + task.title)
             emit({ event: 'task.changed' })
             if (link) {
               try { agents.remember(agent, link.sessionId, task.id) }
@@ -280,6 +312,10 @@ export function createTerminalServer(dataDirectory: string) {
             const before = tasks.show(taskId)
             if (patch.parentTaskId !== undefined && patch.parentTaskId !== before.parentTaskId) checkWorker(taskId)
             const task = tasks.update(taskId, patch, revision)
+            const changes = (Object.keys(task) as (keyof typeof task)[])
+              .filter(key => key !== 'updatedAt' && key !== 'revision' && before[key] !== task[key])
+              .map(key => key + ' · ' + (before[key] ?? '—') + ' → ' + (task[key] ?? '—'))
+            if (changes.length) work.track(taskId, 'task', changes.join(' / '))
             emit({ event: 'task.changed' })
             return respond(task)
           }
@@ -294,6 +330,8 @@ export function createTerminalServer(dataDirectory: string) {
             tasks.delete(taskId)
             try { workspaces.remove(taskId) } catch (error) { console.error('Could not remove workspace record', error) }
             try { conversations.removeTask(taskId) } catch (error) { console.error('Could not remove conversation links', error) }
+            if (task.parentTaskId) work.track(task.parentTaskId, 'task', 'Removed · ' + task.title)
+            try { work.remove(taskId) } catch (error) { console.error('Could not remove Task history', error) }
             // A failed cleanup cannot roll back the already committed Task deletion.
             try { plans.remove(taskId) } catch (error) { console.error('Could not remove Task plan', error) }
             for (const session of linked) layout.assignTask(session.id, undefined)

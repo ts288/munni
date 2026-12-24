@@ -534,6 +534,44 @@ test('a missing terminal ID cannot orphan a plan or silently select the only ope
   assert.equal((await request('task.list', {})).length, 1)
 })
 
+test('Codex without inherited munni variables pairs only to the confirmed foreground pane, then publishes a visible draft', async t => {
+  const { dir, last, shells } = fixture(t)
+  const other = await request('tab.create', { cwd: dir })
+  const target = await request('tab.create', { cwd: dir })
+  shells[0].process = 'claude'
+  shells[1].process = 'codex'
+  process.env.CODEX_THREAD_ID = 'thread-1'
+  await assert.rejects(layoutCommand('pane', 'current', ['--json']), /not paired/)
+  await layoutCommand('pane', 'pair', ['--json'])
+  const { code } = last()
+  const pending = (await request('layout.snapshot', { watch: true })).pairing
+  assert.equal(pending.length, 1)
+  assert.equal(pending[0].code, code)
+  assert.equal(pending[0].conversationId, undefined)
+  await assert.rejects(request('agent.accept', { link: other, code }), /matching agent/)
+  await request('agent.accept', { link: target, code })
+  await assert.rejects(request('agent.accept', { link: target, code }), /expired/)
+  await layoutCommand('pane', 'current', ['--json'])
+  assert.equal(last().sessionId, target.sessionId)
+  await taskCommand('create', ['--current', '--project', dir, '--title', 'Stellaris status', '--json'])
+  const taskId = last().id
+  const file = join(dir, 'restore.json')
+  writeFileSync(file, JSON.stringify({ goal: 'Restore', approach: 'Reconnect widget', prs: [], tests: [] }))
+  await planCommand('update', [taskId, '--file', file, '--current', '--json'])
+  assert.equal(last().revision, 1)
+  const work = await request('work.show', { taskId })
+  assert.equal(work.nodes[0].planStatus, 'draft')
+  const tabs = await request('tab.list', {})
+  assert.deepEqual(tabs.map(tab => tab.taskId), [null, taskId])
+  await contextCommand('add', [taskId, '--kind', 'discussion', '--summary', 'Original request', '--json'])
+  assert.equal(last().sessionId, target.sessionId)
+  process.env.MUNNI_SESSION_ID = other.sessionId
+  await assert.rejects(layoutCommand('pane', 'current', ['--json']), /different terminals/)
+  delete process.env.MUNNI_SESSION_ID
+  shells[1].process = 'zsh'
+  await assert.rejects(layoutCommand('pane', 'current', ['--json']), /not paired/)
+})
+
 test('a session hook binds the correct provider and a new conversation invalidates the prior link', async t => {
   const { dir, shells } = fixture(t)
   const pane = await request('tab.create', { cwd: dir })
@@ -557,6 +595,372 @@ function hook(pane, provider, session_id, source) {
   }))]))
 }
 
+async function workspaceFixture(t) {
+  const f = fixture(t)
+  const { dir, shells } = f
+  const root = await request('task.create', { title: 'Ship', projectId: dir })
+  const child = await request('task.create', { title: 'UI', parentTaskId: root.id })
+  const main = await request('tab.create', { taskId: root.id, name: 'Main' })
+  await request('tab.rename', { tabId: main.tabId, name: 'Ship app' })
+  const worker = await request('pane.split', {
+    target: { paneId: main.paneId }, taskId: child.id, name: 'Frontend', direction: 'left',
+  })
+  const shell = await request('tab.addPage', { tabId: main.tabId, name: 'Logs' })
+  shells[0].process = 'codex'
+  shells[1].process = 'claude'
+  shells[2].process = 'zsh'
+  const path = join(dir, 'app')
+  mkdirSync(path)
+  await request('agent.bind', { ...main, source: 'startup', provider: 'codex', conversationId: 'thread-a', cwd: path })
+  await request('task.attach', { taskId: root.id, sessionId: main.sessionId })
+  await hook(worker, 'claude', 'thread-b', 'startup')
+  await request('work.add', { taskId: child.id, kind: 'decision', summary: 'Use V2' })
+  shells[0].output('do not persist history')
+  const close = () => request('tab.close', { tabId: main.tabId })
+  const open = () => request('workspace.open', { taskId: root.id })
+  return { ...f, root, child, main, worker, shell, close, open, path }
+}
+
+test('server stop with an open workspace resumes main and worker only after their own SessionStart', async t => {
+  const { dir, path, root, child, main, worker, shells, restart } = await workspaceFixture(t)
+  const snapshot = await request('layout.snapshot', {})
+  assert.equal(snapshot.sessions.find(s => s.id === main.sessionId).agentCwd, path)
+  assert.equal(snapshot.sessions.find(s => s.id === worker.sessionId).agentCwd, undefined)
+  const record = readFileSync(join(dir, 'layout.json'), 'utf8')
+  assert.doesNotMatch(record, /do not persist|sessionId|pid|SHELL|command/)
+  const split = JSON.parse(record).tabs[0].pages[0]
+  assert.equal(split.first.agent.provider, 'claude')
+  assert.equal(split.first.agent.conversationId, 'thread-b')
+  assert.equal(split.second.agent.conversationId, 'thread-a')
+  assert.equal(split.second.agent.cwd, path)
+  assert.equal(JSON.parse(record).tabs[0].pages[1].agent, undefined)
+  restart()
+  const panes = await request('pane.list', { tabId: main.tabId })
+  const [front, back, logs] = panes
+  assert.equal(front.paneId, worker.paneId)
+  assert.equal(back.paneId, main.paneId)
+  assert.notEqual(back.sessionId, main.sessionId)
+  assert.ok(panes.every(pane => pane.taskId === null))
+  assert.equal(shells.length, 6)
+  assert.match(shells[3].args.at(-1), /^claude --resume 'thread-b'\n/)
+  assert.match(shells[4].args.at(-1), /^codex --no-daemon resume 'thread-a'\n/)
+  assert.equal(shells[4].options.cwd, path)
+  assert.deepEqual(shells[5].args, ['-l'])
+  shells[4].process = 'codex'
+  await hook(back, 'codex', 'thread-a', 'resume')
+  assert.equal((await request('pane.current', back)).taskId, root.id)
+  assert.equal((await request('pane.current', front)).taskId, null)
+  shells[3].process = 'claude'
+  await hook(front, 'claude', 'thread-b', 'resume')
+  assert.equal((await request('pane.current', front)).taskId, child.id)
+  assert.equal((await request('pane.current', logs)).taskId, null)
+  assert.equal((await request('workspace.list'))[0].openTabId, main.tabId)
+  assert.ok((await request('work.show', { taskId: child.id })).events.some(e => e.summary === 'Use V2'))
+  assert.ok(shells.every(s => s.writes.length === 0))
+})
+
+const writer = require('../dist/runtime/runtime/codex-writer')
+const lockScreen = '\x1b[2J\x1b[H🔒  This conversation is open in another app             r to retry\r\n' +
+  '      Close it there and press R to continue here.\r\n\r\n' +
+  'r retry   f fork   ←/esc command center   ⌃c/q exit   ⌃t transcript'
+const codexInput = '\x1b[2J\x1b[H› Ask Codex to do anything\r\n  GPT-6.3'
+
+function useTemporaryLock(t, dir) {
+  const lock = join(dir, 'thread-a.lock')
+  t.mock.method(writer, 'writerLock', id => {
+    assert.equal(id, 'thread-a')
+    return lock
+  })
+  writeFileSync(lock, '')
+  return lock
+}
+
+test('a pending resume survives sibling hooks, re-selection and a second restart without publishing an unverified Task', async t => {
+  const { dir, root, main, shells, restart, open } = await workspaceFixture(t)
+  restart()
+  const [front, back] = await request('pane.list', { tabId: main.tabId })
+  assert.equal((await open()).restored, false)
+  assert.equal(shells.length, 6)
+  shells[3].process = 'claude'
+  await hook(front, 'claude', 'thread-b', 'resume')
+  await request('tab.rename', { tabId: main.tabId, name: 'During resume' })
+  const saved = JSON.parse(readFileSync(join(dir, 'layout.json'), 'utf8')).tabs[0].pages[0]
+  assert.equal(saved.second.agent.conversationId, 'thread-a')
+  assert.equal(saved.second.taskId, root.id)
+  assert.equal((await request('pane.current', back)).taskId, null)
+  restart()
+  assert.equal(shells.length, 9)
+  assert.match(shells[7].args.at(-1), /^codex --no-daemon resume 'thread-a'/)
+})
+
+test('Codex retries once after lock release and links the exact live writer even when SessionStart was missed', async t => {
+  const { dir, main, root, shells, restart, open, path } = await workspaceFixture(t)
+  const lock = useTemporaryLock(t, dir)
+  const check = t.mock.method(writer, 'codexOwnsThread', async (pid, id) => pid === shells[4].pid && id === 'thread-a')
+  restart()
+  const [, back] = await request('pane.list', { tabId: main.tabId })
+  const codex = shells[4]
+  codex.process = 'codex'
+  codex.output(lockScreen)
+  const refresh = () => request('layout.snapshot', {})
+  await refresh()
+  assert.deepEqual(codex.writes, [])
+  assert.ok(existsSync(lock))
+  assert.equal((await open()).tabId, main.tabId)
+  rmSync(lock)
+  await refresh()
+  await refresh()
+  codex.output(lockScreen)
+  await refresh()
+  assert.deepEqual(codex.writes, ['r'])
+  assert.equal(check.mock.callCount(), 0)
+  assert.equal((await request('pane.current', back)).taskId, null)
+  codex.output(codexInput)
+  await refresh()
+  assert.equal(check.mock.callCount(), 1)
+  const pane = await request('agent.lookup', { provider: 'codex', conversationId: 'thread-a' })
+  assert.equal(pane.sessionId, back.sessionId)
+  assert.equal(pane.taskId, root.id)
+  assert.equal((await refresh()).sessions.find(s => s.id === back.sessionId).agentCwd, path)
+  assert.equal(shells.length, 6)
+})
+
+test('no auto input to manual sessions, normal prompts, or after a user key, and no link for a different writer', async t => {
+  const { dir, shells, main, restart } = await workspaceFixture(t)
+  const lock = useTemporaryLock(t, dir)
+  t.mock.method(writer, 'codexOwnsThread', async () => false)
+  restart()
+  const [, back] = await request('pane.list', { tabId: main.tabId })
+  const refresh = () => request('layout.snapshot', {})
+  const codex = shells[4]
+  codex.process = shells[5].process = 'codex'
+  codex.output(lockScreen)
+  shells[5].output(lockScreen)
+  await refresh()
+  await request('session.write', { sessionId: back.sessionId, data: 'r' })
+  rmSync(lock)
+  await refresh()
+  assert.deepEqual(codex.writes, ['r'])
+  assert.deepEqual(shells[5].writes, [])
+  codex.output(lockScreen + '\r\n› Ask Codex to do anything')
+  await refresh()
+  assert.equal((await request('pane.current', back)).taskId, null)
+  assert.deepEqual(codex.writes, ['r'])
+  codex.process = 'zsh'
+  await refresh()
+  codex.process = 'codex'
+  codex.output(lockScreen)
+  await refresh()
+  assert.deepEqual(codex.writes, ['r'])
+})
+
+test('a hook that arrives during the local writer check wins over the old conversation', async t => {
+  const { shells, main, restart } = await workspaceFixture(t)
+  const waiting = Promise.withResolvers()
+  const check = t.mock.method(writer, 'codexOwnsThread', () => waiting.promise)
+  restart()
+  const [, back] = await request('pane.list', { tabId: main.tabId })
+  shells[4].process = 'codex'
+  shells[4].output(codexInput)
+  await request('layout.snapshot', {})
+  assert.equal(check.mock.callCount(), 1)
+  await hook(back, 'codex', 'new-thread', 'startup')
+  waiting.resolve(true)
+  await delay(0)
+  assert.equal((await request('pane.current', back)).taskId, null)
+  assert.equal(await request('agent.lookup', { provider: 'codex', conversationId: 'thread-a' }), null)
+})
+
+test('writer proof requires one exact Codex thread and a shared terminal, never a daemon or another TTY', async () => {
+  const path = writer.writerLock('thread-a')
+  const owner = 'p77\nccodex\nf42\nn' + path + '\n'
+  const tty = 'p35\nf0\nn/dev/ttys001\np77\nf0\nn/dev/ttys001\n'
+  const verify = (first, second) => writer.codexOwnsThread(35, 'thread-a', async args => args[0] === '-p' ? second : first)
+  assert.equal(await verify(owner, tty), true)
+  assert.equal(await verify(owner + owner, tty), false)
+  assert.equal(await verify(owner.replace('thread-a', 'thread-b'), tty), false)
+  assert.equal(await verify(owner.replace('codex\n', 'other\n'), tty), false)
+  assert.equal(await verify(owner, tty.replace('001', '002')), false)
+  assert.equal(await verify(owner, tty.replaceAll('ttys001', 'null')), false)
+  assert.equal(await verify(owner, 'p77\nf0\nn/dev/ttys001\n'), false)
+  assert.equal(await writer.codexOwnsThread(35, '../invalid', async () => owner), false)
+  assert.equal(await writer.codexOwnsThread(35, 'thread-a', async () => { throw Error('lsof unavailable') }), false)
+})
+
+test('pane recover uses the saved pair and refuses a different terminal, then preserves the link on disk', async t => {
+  const { dir, main, root, shells, restart } = await workspaceFixture(t)
+  const previous = process.env.MUNNI_RUNTIME_DIR
+  process.env.MUNNI_RUNTIME_DIR = dir
+  t.after(() => {
+    if (previous === undefined) delete process.env.MUNNI_RUNTIME_DIR
+    else process.env.MUNNI_RUNTIME_DIR = previous
+  })
+  restart()
+  const [front, back] = await request('pane.list', { tabId: main.tabId })
+  const recover = id => layoutCommand('pane', 'recover', [id, '--json'])
+  const check = t.mock.method(writer, 'codexOwnsThread', async () => false)
+  shells[4].process = 'codex'
+  await assert.rejects(recover(front.sessionId), /No matching saved/)
+  await assert.rejects(recover(back.sessionId), /Cannot confirm/)
+  assert.equal((await request('pane.current', back)).taskId, null)
+  check.mock.mockImplementation(async () => true)
+  await recover(back.sessionId)
+  await assert.rejects(recover(back.sessionId), /unlinked/)
+  assert.equal((await request('pane.current', back)).taskId, root.id)
+  assert.equal(JSON.parse(readFileSync(join(dir, 'layout.json'), 'utf8')).tabs[0].pages[0].second.agent.conversationId, 'thread-a')
+  assert.ok(shells.every(s => !s.writes.length))
+})
+
+test('an agent that exited while the GUI was away is not launched again on server restart', async t => {
+  const { main, shells, restart } = await workspaceFixture(t)
+  shells[0].process = 'zsh'
+  restart()
+  assert.deepEqual(shells[4].args, ['-l'])
+  const pane = (await request('pane.list', { tabId: main.tabId })).find(p => p.paneId === main.paneId)
+  assert.equal(pane.taskId, null)
+  assert.match(shells[3].args.at(-1), /^claude --resume/)
+})
+
+test('cold restore rejects stale links and cannot infer a missing ID from a matching Task', async t => {
+  const { dir, root, child, restart, shells } = await workspaceFixture(t)
+  const file = join(dir, 'conversation-links.json')
+  const links = JSON.parse(readFileSync(file, 'utf8'))
+  links.links.find(l => l.taskId === root.id).taskId = child.id
+  writeFileSync(file, JSON.stringify(links))
+  restart()
+  assert.match(shells[3].args.at(-1), /^claude --resume/)
+  assert.deepEqual(shells[4].args, ['-l'])
+  assert.deepEqual(shells[5].args, ['-l'])
+  assert.ok((await request('pane.list', {})).every(pane => pane.taskId === null))
+})
+
+test('duplicate pane metadata cannot auto-launch the same conversation twice', async t => {
+  const { dir, restart, shells } = await workspaceFixture(t)
+  const file = join(dir, 'layout.json')
+  const saved = JSON.parse(readFileSync(file, 'utf8'))
+  const pages = saved.tabs[0].pages
+  pages[1].agent = pages[0].second.agent
+  writeFileSync(file, JSON.stringify(saved))
+  restart()
+  assert.equal(shells.filter(shell => shell.args.join(' ').includes('thread-a')).length, 1)
+  assert.deepEqual(shells[5].args, ['-l'])
+})
+
+test('saved workspaces list only roots, switch to open tabs and reattach every surviving pane without input', async t => {
+  const { root, main, worker, close, open, shells, dir } = await workspaceFixture(t)
+  const other = await request('tab.create', { cwd: dir })
+  const before = await request('layout.snapshot', {})
+  const list = await request('workspace.list')
+  assert.deepEqual(list.map(item => [item.id, item.openTabId]), [[root.id, main.tabId]])
+  assert.equal((await open()).restored, false)
+  assert.equal(shells.length, 4)
+  await close()
+  assert.equal((await request('workspace.list'))[0].openTabId, undefined)
+  assert.equal((await request('pane.current', worker)).tabId, null)
+  const record = readFileSync(join(dir, 'closed-workspaces', root.id + '.json'), 'utf8')
+  assert.doesNotMatch(record, /do not persist|sessionId|pid|SHELL|command/)
+  const result = await Promise.all([open(), open()])
+  assert.equal(result.filter(r => r.restored).length, 1)
+  assert.ok(result.every(r => r.tabId === main.tabId))
+  const after = await request('layout.snapshot', {})
+  assert.deepEqual(after.tabs, [before.tabs[1], before.tabs[0]])
+  assert.equal(after.tabs[0].primarySessionId, other.sessionId)
+  assert.equal(after.tabs[0].taskId, null)
+  assert.equal(shells.length, 4)
+  assert.ok(shells.every(shell => !shell.writes.length))
+  assert.equal((await request('session.read', main)), 'do not persist history')
+})
+
+test('selecting a closed workspace after server restart resumes exactly its main and worker conversations', async t => {
+  const { main, root, worker, child, shell, restart, close, open, shells, path } = await workspaceFixture(t)
+  await close()
+  restart()
+  assert.deepEqual(await request('layout.snapshot', {}), { sessions: [], tabs: [] })
+  assert.equal(shells.length, 3)
+  const state = await request('work.show', { taskId: root.id })
+  assert.deepEqual(await open(), { tabId: main.tabId, restored: true, warnings: [] })
+  const snapshot = await request('layout.snapshot', {})
+  const tab = snapshot.tabs[0]
+  assert.equal(tab.name, 'Ship app')
+  assert.equal(tab.pages[0].first.id, worker.paneId)
+  assert.equal(tab.pages[0].second.id, main.paneId)
+  assert.equal(tab.pages[1].id, shell.paneId)
+  assert.equal(tab.primarySessionId, tab.pages[0].second.sessionId)
+  assert.equal(shells.length, 6)
+  const [frontend, backend, logs] = shells.slice(3)
+  assert.equal(frontend.options.env.MUNNI_TASK_ID, child.id)
+  assert.match(frontend.args.at(-1), /^claude --resume 'thread-b'\n/)
+  assert.equal(backend.options.env.MUNNI_TASK_ID, root.id)
+  assert.equal(backend.options.cwd, path)
+  assert.match(backend.args.at(-1), /^codex --no-daemon resume 'thread-a'\n/)
+  assert.deepEqual(logs.args, ['-l'])
+  assert.ok(shells.every(s => !s.writes.length))
+  assert.deepEqual(await request('work.show', { taskId: child.id }), state)
+  assert.equal((await open()).restored, false)
+  assert.equal(shells.length, 6)
+})
+
+test('a mixed workspace only launches the conversation whose terminal has ended', async t => {
+  const { close, open, main, worker, shells } = await workspaceFixture(t)
+  await close()
+  shells[1].exit({ exitCode: 0 })
+  await open()
+  const { tabs } = await request('layout.snapshot', {})
+  assert.equal(tabs[0].primarySessionId, main.sessionId)
+  assert.notEqual(tabs[0].pages[0].first.sessionId, worker.sessionId)
+  assert.equal(shells.length, 4)
+  assert.match(shells[3].args.at(-1), /^claude --resume 'thread-b'/)
+  assert.ok(shells.every(s => !s.writes.length))
+})
+
+test('detached agent selection restores the entire closed workspace without changing the current one', async t => {
+  const { main, worker, shell, dir, close, shells } = await workspaceFixture(t)
+  await close()
+  const other = await request('tab.create', { cwd: dir })
+  const selected = await request('layout.openSession', { sessionId: worker.sessionId, tabId: other.tabId })
+  assert.equal(selected.tabId, main.tabId)
+  assert.equal((await request('pane.current', shell)).tabId, main.tabId)
+  assert.equal((await request('pane.current', main)).tabId, main.tabId)
+  assert.equal((await request('tab.list', {}))[0].panes.length, 1)
+  assert.equal(shells.length, 4)
+})
+
+test('a former agent shell running another job is retained without receiving resume input', async t => {
+  const { shells, main, close, open } = await workspaceFixture(t)
+  await close()
+  shells[0].process = 'node'
+  await open()
+  assert.equal((await request('pane.current', main)).tabId, main.tabId)
+  assert.equal(shells.length, 4)
+  assert.match(shells[3].args.at(-1), /^codex --no-daemon resume 'thread-a'/)
+  assert.ok(shells.every(s => !s.writes.length))
+})
+
+test('real interactive zsh delivers only resume arguments to isolated provider stand-ins', {
+  skip: !existsSync('/bin/zsh'), timeout: 8000,
+}, async t => {
+  const spawn = pty.spawn
+  const { dir, close, restart, open, shells } = await workspaceFixture(t)
+  await close()
+  restart()
+  await open()
+  for (const bin of ['claude', 'codex', 'done']) {
+    const body = bin === 'done' ? 'exit 0' : 'printf "%s\\n" "$@" > "$HOME/' + bin + '.args"'
+    writeFileSync(join(dir, bin), '#!/bin/sh\n' + body + '\n', { mode: 0o700 })
+  }
+  for (const { args, options } of shells.slice(3, 5)) {
+    const term = spawn('/bin/zsh', ['-f', ...args], { cwd: options.cwd,
+      env: { PATH: dir + ':/usr/bin:/bin', HOME: dir, ZDOTDIR: dir, SHELL: join(dir, 'done'), TERM: 'xterm' } })
+    const result = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { term.kill(); reject(new Error('Test CLI did not exit')) }, 2500)
+      term.onExit(status => { clearTimeout(timeout); resolve(status) })
+    })
+    assert.equal(result.exitCode, 0)
+  }
+  assert.equal(readFileSync(join(dir, 'codex.args'), 'utf8'), '--no-daemon\nresume\nthread-a\n')
+  assert.equal(readFileSync(join(dir, 'claude.args'), 'utf8'), '--resume\nthread-b\n')
+})
+
 test('opening a saved Task without a conversation leaves another workspace intact and launches only a shell', async t => {
   const { dir, shells } = fixture(t)
   const busy = await request('tab.create', { cwd: dir })
@@ -574,6 +978,19 @@ test('opening a saved Task without a conversation leaves another workspace intac
   shells[1].exit({ exitCode: 0 })
   await request('workspace.open', { taskId: root.id })
   assert.match(shells[2].args.at(-1), /^codex --no-daemon resume 'new-main'/)
+})
+
+test('an archived conversation is skipped after an explicit detach and never inferred from another saved ID', async t => {
+  const { close, open, main, worker, root, child, shells } = await workspaceFixture(t)
+  await close()
+  await request('task.detach', { taskId: root.id, sessionId: main.sessionId })
+  await request('task.detach', { taskId: child.id, sessionId: worker.sessionId })
+  await taskCommand('remember', [root.id, 'codex', 'something-else'])
+  shells[0].exit({ exitCode: 0 })
+  shells[1].exit({ exitCode: 0 })
+  await open()
+  assert.equal(shells.length, 5)
+  assert.ok(shells.slice(3).every(s => s.args.join(' ') === '-l'))
 })
 
 test('Tree reconnect resumes one saved conversation in its own tab and reuses pending and live agents', async t => {
@@ -675,6 +1092,63 @@ test('legacy Tasks restore a verified link but never pick a random conversation 
   assert.deepEqual(shells[1].args, ['-l'])
 })
 
+test('corrupt archives and option-like conversation IDs cannot launch commands', async t => {
+  const { root, dir, shells, close, open, restart } = await workspaceFixture(t)
+  await assert.rejects(taskCommand('remember', [root.id, 'codex', '--last']), /Unknown option|Invalid agent/)
+  await assert.rejects(request('agent.remember', { provider: 'claude', taskId: root.id, conversationId: '--continue' }), /Invalid agent/)
+  await close()
+  restart()
+  const file = join(dir, 'closed-workspaces', root.id + '.json')
+  const data = JSON.parse(readFileSync(file, 'utf8'))
+  data.tab.pages[0].second.agent.conversationId = "x'; touch X"
+  writeFileSync(file, JSON.stringify(data))
+  assert.match((await open()).warnings[0], /Could not read/)
+  assert.equal(shells.length, 4)
+  assert.deepEqual(shells[3].args, ['-l'])
+})
+
+for (const provider of ['codex', 'claude']) {
+  test(provider + ' /resume reconnects an existing draft, context and checks in a new workspace after restart', async t => {
+    const { dir, last, shells, restart } = fixture(t)
+    const first = await request('tab.create', { cwd: dir })
+    shells[0].process = provider
+    const conversationId = 'thread-123'
+    assert.equal(await hook(first, provider, conversationId, 'startup'), undefined)
+    await taskCommand('create', ['--current', '--title', 'Original', '--project', dir, '--json'])
+    const taskId = last().id
+    await request('plan.update', { taskId, plan: { goal: 'Feature', approach: 'Implement', prs: [], tests: [
+      { id: 'integration', level: 'integration', name: 'Flow', type: 'Integration', purpose: 'Check', given: 'A', when: 'B', then: 'C' },
+    ] } })
+    const index = join(dir, 'conversation-links.json')
+    const saved = readFileSync(index, 'utf8')
+    assert.deepEqual(JSON.parse(saved).links, [{ provider, conversationId, taskId, workspaceId: first.tabId }])
+    assert.ok(!saved.includes(first.sessionId))
+    assert.doesNotMatch(saved, /sensitive|Implement/)
+    await request('tab.close', { tabId: first.tabId })
+    restart()
+    const other = await request('tab.create', { cwd: dir })
+    const target = await request('tab.create', { cwd: dir })
+    shells.at(-1).process = provider
+    // A change made while this agent was away must appear on reattachment.
+    await request('work.add', { taskId, kind: 'decision', summary: 'Backend changed its contract' })
+    const before = await request('work.show', { taskId })
+    const reply = await hook(target, provider, conversationId, 'resume')
+    assert.ok(reply.hookSpecificOutput.additionalContext.includes(taskId))
+    const { tabs, sessions } = await request('layout.snapshot', {})
+    assert.deepEqual(tabs.map(tab => tab.id), [other.tabId, target.tabId])
+    assert.deepEqual(tabs.map(tab => tab.taskId), [null, taskId])
+    assert.equal(sessions[1].id, target.sessionId)
+    assert.equal(sessions[1].taskId, taskId)
+    assert.equal(before.checks.length, 1)
+    assert.equal(before.nodes[0].planStatus, 'draft')
+    await hook(target, provider, conversationId, 'resume')
+    assert.deepEqual(await request('work.show', { taskId }), before)
+    assert.equal((await request('task.list', {})).length, 1)
+    assert.equal(readFileSync(index, 'utf8'), saved)
+    assert.deepEqual(shells.at(-1).writes, [])
+  })
+}
+
 test('only a matching resume restores a saved conversation and changing conversations drops the old context', async t => {
   const { dir, shells } = fixture(t)
   const a = await request('task.create', { title: 'A', projectId: dir })
@@ -765,6 +1239,28 @@ test('returning to a shell expires the caller but the next conversation can repl
   shells[0].process = 'codex'
   await hook(pane, 'codex', 'first', 'resume')
   assert.equal((await request('pane.current', pane)).taskId, null)
+})
+
+test('a worker resumes its assigned child Task and ignores invalid or unrelated hook events', async t => {
+  const { dir, shells } = fixture(t)
+  const root = await request('task.create', { title: 'Root', projectId: dir })
+  const task = await request('task.create', { title: 'Worker', projectId: dir, parentTaskId: root.id })
+  const first = await request('tab.create', { taskId: task.id })
+  shells[0].process = 'claude'
+  await hook(first, 'claude', 'worker', 'startup')
+  shells[0].exit({ exitCode: 0 })
+  const second = await request('tab.create', { cwd: dir })
+  shells[1].process = 'claude'
+  await assert.rejects(hook({ ...second, paneId: 'wrong' }, 'claude', 'worker', 'resume'), /matching agent/)
+  await assert.rejects(hook(second, 'claude', '../worker', 'resume'), /Invalid agent/)
+  for (const overrides of [{ agent_id: 'other' }, { source: 'invalid' }, { hook_event_name: 'Stop' }]) {
+    const event = { hook_event_name: 'SessionStart', source: 'resume', session_id: 'worker', ...overrides }
+    assert.equal(await sessionStart('claude', Readable.from([JSON.stringify(event)])), undefined)
+    assert.equal((await request('pane.current', second)).taskId, null)
+  }
+  await hook(second, 'claude', 'worker', 'resume')
+  assert.equal((await request('pane.current', second)).taskId, task.id)
+  assert.equal((await request('work.show', { taskId: task.id })).rootId, root.id)
 })
 
 test('a damaged conversation index is reported and never overwritten by new links', async t => {
@@ -990,6 +1486,263 @@ test('a real PTY receives a cursor report with no renderer attached', async t =>
   assert.match(manager.read(id), /1b\s+5b\s+31\s+3b\s+31\s+52/)
 })
 
+const { contextCommand } = require('../dist/runtime/cli/context')
+const { testCommand } = require('../dist/runtime/cli/test-results')
+const { attention, nextAction, assignedPlan } = require('../dist/runtime/shared/work')
+
+async function workspace(t) {
+  const f = fixture(t)
+  const { dir } = f
+  const main = await request('task.create', { title: 'Save settings', projectId: dir })
+  const taskId = main.id
+  const apiDir = join(dir, 'api')
+  mkdirSync(apiDir)
+  const api = await request('task.create', { title: 'API', parentTaskId: taskId, workingDirectory: apiDir })
+  const ui = await request('task.create', { title: 'UI', parentTaskId: taskId })
+  const scenario = { type: 'Unit', name: 'Save', purpose: 'Test saving', given: 'Form', when: 'Submitted', then: 'Saved' }
+  const input = {
+    goal: 'Save settings', approach: 'Validate updates',
+    workers: [
+      { taskId: api.id, role: 'Backend', stage: 'API', commitIds: ['service'], branch: 'feature/api', worktree: apiDir },
+      { taskId: ui.id, role: 'Frontend', dependsOn: [api.id], commitIds: ['form'] },
+    ],
+    prs: [{ id: 'feature', title: 'Settings', purpose: 'Save', scope: 'Settings only',
+      commits: ['form', 'service'].map(id => ({ id, purpose: id, message: id, changes: [id], plannedFiles: [id + '.ts'] })) }],
+    tests: [
+      { ...scenario, id: 'api', commitId: 'service' }, { ...scenario, id: 'ui', level: 'unit', taskId: ui.id },
+      { ...scenario, id: 'full', level: 'integration', type: 'Browser' },
+    ],
+  }
+  const plan = await request('plan.update', { taskId, plan: input })
+  const show = () => request('work.show', { taskId })
+  const report = async (testId, revision = 1) => request('test.record', {
+    planTaskId: taskId, testId, revision, since: (await show()).cursor, source: 'reported', status: 'passed', cwd: dir,
+  })
+  return { ...f, main, api, ui, plan, taskId, show, report }
+}
+
+test('a child reads the full goal, assigned commits, prerequisites and optional integration checks', async t => {
+  const { api, ui, plan, taskId, show } = await workspace(t)
+  const work = await request('work.show', { taskId: ui.id })
+  assert.equal(work.rootId, taskId)
+  assert.deepEqual(work.nodes.find(n => n.id === ui.id).waitingFor, [api.id])
+  assert.deepEqual(work.checks.map(c => c.taskId), [api.id, ui.id, taskId])
+  assert.deepEqual(assignedPlan(plan, api.id).prs[0].commits.map(c => c.id), ['service'])
+  assert.deepEqual(assignedPlan(plan, ui.id).tests.map(c => c.id), ['ui'])
+  assert.equal(nextAction(work), 'Ready · API')
+  await request('task.update', { taskId: api.id, revision: api.revision, patch: { status: 'completed' } })
+  assert.deepEqual((await show()).nodes.find(n => n.id === ui.id).waitingFor, [])
+  assert.ok(attention(await show()).some(item => item.includes('Unverified')))
+  plan.tests.pop()
+  await request('plan.update', { taskId, plan })
+  assert.equal((await show()).checks.some(c => c.level === 'integration'), false)
+})
+
+test('rejects worker cycles, missing dependencies, ambiguous commits, unrelated Tasks and dangling links', async t => {
+  const { plan, taskId, api, ui } = await workspace(t)
+  async function invalid(edit, pattern) {
+    const copy = structuredClone(plan)
+    edit(copy.workers)
+    await assert.rejects(request('plan.update', { taskId, plan: copy }), pattern)
+  }
+  await invalid(w => w[0].dependsOn.push(ui.id), /cycle/)
+  await invalid(w => w[0].dependsOn.push('missing'), /Unknown dependency/)
+  await invalid(w => w[0].commitIds.push('form'), /already assigned/)
+  await invalid(w => { w[0].taskId = taskId; w[1].dependsOn = [] }, /child Task/)
+  await assert.rejects(request('task.delete', { taskId: api.id }), /Remove this worker/)
+  await assert.rejects(request('task.update', { taskId: ui.id, patch: { parentTaskId: null } }), /Remove this worker/)
+  assert.equal((await request('plan.show', { taskId })).revision, 1)
+})
+
+test('agent handoff preserves evidence, ordered deltas and independently resolved attention', async t => {
+  const { taskId, api, ui, last, show } = await workspace(t)
+  const { cursor } = await show()
+  await contextCommand('add', [taskId, '--kind', 'decision', '--summary', 'Agreed', '--original', 'Keep the UI', '--json'])
+  const entry = last()
+  await contextCommand('evidence', [taskId, String(entry.seq), '--json'])
+  assert.equal(last().original, 'Keep the UI')
+  await assert.rejects(request('work.evidence', { taskId: ui.id, seq: entry.seq }), /Evidence not found/)
+  const items = await Promise.all(['question', 'approval'].map(kind =>
+    request('work.add', { taskId: api.id, kind, summary: kind + ' needed', next: 'Check API' })))
+  await contextCommand('show', [ui.id, '--since', String(cursor), '--json'])
+  assert.deepEqual(last().events.map(e => e.seq), [entry.seq, ...items.map(i => i.seq)])
+  assert.equal(last().open.length, 2)
+  assert.equal(last().nodes.find(n => n.id === api.id).next, 'Check API')
+  await contextCommand('resolve', [api.id, String(items[0].seq), '--summary', 'Answered'])
+  await assert.rejects(contextCommand('resolve', [api.id, String(items[0].seq), '--summary', 'Again']), /open question/)
+  assert.deepEqual(attention(await show()), ['approval needed'])
+  await contextCommand('resolve', [api.id, String(items[1].seq), '--summary', 'Declined'])
+  assert.deepEqual(attention(await show()), [])
+  await contextCommand('show', [taskId, '--since', String(cursor), '--before', String(items[1].seq)])
+  assert.equal(last().events.length, 2)
+})
+
+test('real local test runner stores worktree, stdout, exit code and screenshot without running invalid revisions', async t => {
+  const { taskId, api, last, show, dir } = await workspace(t)
+  const shot = join(dir, 'capture.png')
+  writeFileSync(shot, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'))
+  const run = (code, rev = '1') => testCommand('run', [taskId, 'api', '--revision', rev, '--screenshot', shot,
+    '--json', '--', process.execPath, '-e', code])
+  await assert.rejects(run('process.exit(2)', '99'), /current plan revision/)
+  await run('console.log(process.cwd())')
+  const event = last()
+  assert.equal(event.run.source, 'command')
+  assert.equal(event.run.status, 'passed')
+  const evidence = await request('work.evidence', { taskId: api.id, seq: event.seq })
+  assert.equal(evidence.log.trim(), api.effectiveWorkingDirectory)
+  assert.match(evidence.screenshot, /^data:image\/png;base64,/)
+  const exitCode = process.exitCode
+  try {
+    await run('console.error("expected failure"); process.exit(7)')
+    assert.equal(process.exitCode, 7)
+    assert.equal(last().run.status, 'failed')
+  } finally { process.exitCode = exitCode }
+  assert.ok(attention(await show()).some(item => item.includes('Failed')))
+  await testCommand('record', [taskId, 'full', '--revision', '1', '--summary', 'Checked in app', '--status', 'passed'])
+  assert.equal(last().run.source, 'reported')
+  await testCommand('list', [api.id, '--json'])
+  assert.equal(last().length, 1)
+  assert.equal(last()[0].last.run.exitCode, 7)
+})
+
+test('a worker change invalidates only its unit and integration results, and races cannot overwrite results', async t => {
+  const { taskId, api, show, report, dir } = await workspace(t)
+  for (const id of ['api', 'ui', 'full']) await report(id)
+  const { cursor } = await show()
+  await request('work.add', { taskId: api.id, kind: 'change', summary: 'API changed' })
+  assert.deepEqual((await show()).checks.map(c => c.status), ['stale', 'passed', 'stale'])
+  const stale = { planTaskId: taskId, testId: 'api', revision: 1, since: cursor, source: 'reported', status: 'passed', cwd: dir }
+  await assert.rejects(request('test.record', stale), /changed during/)
+  const before = (await show()).cursor
+  await report('api')
+  await assert.rejects(request('test.record', { ...stale, since: before }), /changed during/)
+  assert.deepEqual((await show()).checks.map(c => c.status), ['passed', 'passed', 'stale'])
+})
+
+test('test results survive cosmetic edits and become stale on expectation edits or removed and reused IDs', async t => {
+  const { taskId, plan, report, show } = await workspace(t)
+  await report('api')
+  await report('ui')
+  plan.prs[0].title = 'Updated title'
+  const renamed = await request('plan.update', { taskId, plan })
+  assert.equal((await show()).checks[0].status, 'passed')
+  renamed.tests[0].then = 'Different outcome'
+  const updated = await request('plan.update', { taskId, plan: renamed })
+  assert.deepEqual((await show()).checks.map(c => c.status), ['stale', 'passed', 'not_run'])
+  await assert.rejects(report('api', renamed.revision), /current plan revision/)
+  await report('api', updated.revision)
+  const removed = updated.tests.shift()
+  const without = await request('plan.update', { taskId, plan: updated })
+  without.tests.unshift(removed)
+  await request('plan.update', { taskId, plan: without })
+  assert.equal((await show()).checks[0].status, 'stale')
+})
+
+test('recorded Git status, tracked diff and handoff survive server-side store reload', async t => {
+  const { execFileSync } = require('node:child_process')
+  const { TaskStore } = require('../dist/runtime/server/task-store')
+  const { PlanStore } = require('../dist/runtime/server/plan-store')
+  const { WorkStore } = require('../dist/runtime/server/work-store')
+  const { evidence } = require('../dist/runtime/cli/evidence')
+  const { dir, api, taskId } = await workspace(t)
+  const cwd = api.effectiveWorkingDirectory
+  const git = (...args) => execFileSync('git', args, { cwd, env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' } })
+  git('init', '-q', '-b', 'feature/api')
+  writeFileSync(join(cwd, 'api.ts'), 'initial\n')
+  git('add', 'api.ts')
+  git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'initial')
+  writeFileSync(join(cwd, 'api.ts'), 'updated\n')
+  const event = await request('work.add', { taskId: api.id, kind: 'change', summary: 'Updated API',
+    evidence: evidence({ git: true }, cwd) })
+  const tasks = new TaskStore(join(dir, 'tasks.json'))
+  const plans = new PlanStore(join(dir, 'plans'), tasks, () => {})
+  const restored = new WorkStore(join(dir, 'work'), tasks, plans, () => {})
+  assert.equal(restored.show(taskId).events.at(-1).seq, event.seq)
+  const snapshot = restored.evidence(api.id, event.seq).git
+  assert.equal(snapshot.branch, 'feature/api')
+  assert.match(snapshot.diff, /\+updated/)
+  assert.match(snapshot.status, /api.ts/)
+})
+
+test('agents can mark ordered phases independently of plan edits and commit verification', async t => {
+  const { taskId, last } = await workspace(t)
+  const old = await request('plan.show', { taskId })
+  const phases = [{ id: 'design', title: 'Design' }, { id: 'build', title: 'Build' }]
+  const updated = await request('plan.update', { taskId, plan: { ...old, phases } })
+  assert.deepEqual(updated.phases.map(p => p.status), ['pending', 'pending'])
+  const args = [taskId, 'design', '--revision', String(updated.revision), '--status', 'completed', '--json']
+  await planCommand('phase-status', args)
+  const result = last()
+  assert.deepEqual(result.phases.map(p => p.status), ['completed', 'pending'])
+  assert.deepEqual(result.history, updated.history)
+  await assert.rejects(planCommand('phase-status', args), /revision/)
+  await assert.rejects(request('plan.update', { taskId, plan: { ...result, phases: [phases[0], phases[0]] } }), /Duplicate/)
+  await assert.rejects(request('plan.update', { taskId, plan: { ...result, phases: [{ ...phases[1], status: 'completed' }] } }), /phase-status/)
+  const edit = await request('plan.update', { taskId, plan: { ...result, phases: [{ ...phases[0], title: 'New design' }, phases[1]] } })
+  assert.equal(edit.phases[0].status, 'pending')
+})
+
+test('flowchart explanations are revisioned without resetting checked work or shifting prose', async t => {
+  const { taskId, api, plan, report, show } = await workspace(t)
+  const phase = { id: 'save', title: 'Save', taskId: api.id, implementation: 'Keep this paragraph.',
+    commitIds: ['service'], testIds: ['api'] }
+  const saved = await request('plan.update', { taskId, plan: { ...plan, phases: [phase] } })
+  await report('api', saved.revision)
+  const done = await request('plan.phaseStatus', { taskId, phaseId: 'save', revision: saved.revision, status: 'completed' })
+  const confirmed = await request('plan.confirm', { taskId, revision: done.revision })
+  const pipeline = { asIs: '    [저장]\n       ↓', toBe: '    [검증]\n       ↓\n    [저장]' }
+  Object.assign(confirmed.phases[0], { summary: '저장 전에 검사한다.', pipeline })
+  const edited = await request('plan.update', { taskId, plan: confirmed })
+  assert.equal(edited.status, 'draft')
+  assert.equal(edited.phases[0].status, 'completed')
+  assert.equal(edited.phases[0].implementation, phase.implementation)
+  assert.equal((await show()).checks.find(c => c.id === 'api').status, 'passed')
+  assert.deepEqual(assignedPlan(edited, api.id).phases[0].pipeline, pipeline)
+  assert.match(edited.history.at(-1).changes.join(' '), /AS-IS .*TO-BE/)
+  assert.deepEqual(await request('plan.update', { taskId, plan: edited }), edited)
+  for (const change of [{ summary: ' ' }, { pipeline: [] }, { pipeline: { asIs: 'now' } },
+    { pipeline: { ...pipeline, asIs: 1 } }, { pipeline: { ...pipeline, toBe: '\n  ' } },
+    { pipeline: { ...pipeline, extra: 'unrecognized' } }]) {
+    const invalid = structuredClone(edited)
+    Object.assign(invalid.phases[0], change)
+    await assert.rejects(request('plan.update', { taskId, plan: invalid }), /pipeline|phase summary/)
+  }
+  assert.deepEqual(await request('plan.show', { taskId }), edited)
+  delete edited.phases[0].pipeline
+  const removed = await request('plan.update', { taskId, plan: edited })
+  assert.equal(removed.phases[0].pipeline, undefined)
+  assert.match(removed.history.at(-1).changes.join(' '), /Removed AS-IS/)
+})
+
+test('detailed phase text and ownership survive edits, round trips and invalid references', async t => {
+  const { taskId, api, ui, plan, report, show } = await workspace(t)
+  const phases = [
+    { id: 'store', title: 'Save data', implementation: 'In service.ts\n\nUse the shared store.',
+      taskId: api.id, commitIds: ['service'], testIds: ['api'] },
+    { id: 'editor', title: 'Submit form', implementation: 'Reuse form.ts', taskId: ui.id, commitIds: ['form'], testIds: ['ui'] },
+    { id: 'verify', title: 'Verify flow', implementation: 'Exercise both routes.', testIds: ['full'] },
+  ]
+  const saved = await request('plan.update', { taskId, plan: { ...plan, phases } })
+  assert.equal(saved.phases[0].implementation, phases[0].implementation)
+  assert.deepEqual(await request('plan.show', { taskId }), saved)
+  assert.deepEqual(await request('plan.update', { taskId, plan: saved }), saved)
+  assert.deepEqual(assignedPlan(saved, api.id).phases.map(p => p.id), ['store'])
+  for (const patch of [{ taskId: ui.id }, { taskId: 'not-real' }, { commitIds: ['unknown'] },
+    { testIds: ['ui'] }, { testIds: ['unknown'] }, { commitIds: ['service', 'service'] }]) {
+    const invalid = structuredClone(saved)
+    Object.assign(invalid.phases[0], patch)
+    await assert.rejects(request('plan.update', { taskId, plan: invalid }), /phase|different workers/i)
+  }
+  for (const id of ['api', 'ui', 'full']) await report(id, saved.revision)
+  const updated = await request('plan.phaseStatus', { taskId, phaseId: 'store', revision: saved.revision, status: 'completed' })
+  updated.phases[0].implementation = 'New instructions'
+  const edit = await request('plan.update', { taskId, plan: updated, reason: 'review' })
+  assert.equal(edit.phases[0].status, 'pending')
+  assert.match(edit.history.at(-1).changes.join(' '), /Phase store.*implementation/)
+  assert.deepEqual(edit.phases[1], saved.phases[1])
+  assert.deepEqual((await show()).checks.map(c => c.status), ['stale', 'passed', 'stale'])
+})
+
 test('a real zsh command and interactive consent prompt notify the correct Munni workspace', {
   skip: !existsSync('/bin/zsh'), timeout: 12000,
 }, async t => {
@@ -1054,6 +1807,48 @@ test('partial and unreadable layout restores preserve the exact previous file on
   restart()
   await request('tab.create', { cwd: dir })
   assert.deepEqual(backups().sort(), [original, future].sort())
+})
+
+test('external resolutions clear only the original session after its last request', async t => {
+  const { dir, shells } = fixture(t)
+  const { id: taskId } = await request('task.create', { title: 'Review', projectId: dir })
+  const pane = await request('tab.create', { taskId })
+  shells[0].process = 'codex'
+  await hook(pane, 'codex', 'ask', 'startup')
+  const state = async () => (await request('layout.snapshot', {})).sessions[0].agentState
+  const add = fields => request('work.add', { taskId, summary: 'Review', ...fields })
+  const a = await add({ sessionId: pane.sessionId, kind: 'question' })
+  const b = await add({ sessionId: pane.sessionId, kind: 'approval' })
+  await add({ kind: 'resolution', resolves: a.seq, sessionId: pane.sessionId })
+  assert.equal(await state(), 'waiting')
+  await add({ kind: 'resolution', resolves: b.seq })
+  assert.equal(await state(), 'idle')
+})
+
+test('assigning a test invalidates parent evidence and rejects a report still in flight', async t => {
+  const { dir } = fixture(t)
+  const { id: taskId } = await request('task.create', { title: 'Review', projectId: dir })
+  const draft = await request('plan.update', { taskId, plan: {
+    goal: 'Review', approach: 'Assign', phases: [{ id: 'one', title: 'First', testIds: ['test'], dependsOn: [] }],
+    tests: [{ id: 'test', name: 'Unit', level: 'unit', type: 'unit', given: 'a', when: 'b', then: 'c', purpose: 'test' }], prs: [],
+  } })
+  const run = { planTaskId: taskId, testId: 'test', revision: draft.revision, source: 'command',
+    command: ['test'], exitCode: 0, status: 'passed', cwd: dir }
+  const show = () => request('work.show', { taskId })
+  const record = async revision => request('test.record', { ...run, revision, since: (await show()).cursor })
+  await record(draft.revision)
+  const approved = await request('plan.confirmAssigned', { taskId, revision: draft.revision })
+  const child = approved.workers[0].taskId
+  assert.equal((await show()).checks[0].status, 'stale')
+  await assert.rejects(record(draft.revision), /revision/)
+  await record(approved.revision)
+  assert.equal((await show()).checks[0].status, 'passed')
+  const cwd = join(dir, 'new')
+  mkdirSync(cwd)
+  await request('task.update', { taskId: child, patch: { workingDirectory: cwd } })
+  const [check] = (await show()).checks
+  assert.equal(check.status, 'stale')
+  assert.equal(check.last.run.cwd, dir)
 })
 
 test('large pastes apply backpressure, keep surrogate pairs intact and precede the next key', async t => {

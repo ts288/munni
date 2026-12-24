@@ -1,3 +1,4 @@
+import type { Activity, Evidence, Note, TestReport, Work } from './work'
 import type { Plan, TestPlan } from './plan'
 import type {
   Attachment, TerminalOutput, TerminalSession, TaskCreate, TaskPatch, TaskView, TaskStatus,
@@ -23,6 +24,10 @@ export function checkServer(info: ServerInfo | undefined) {
 }
 
 export interface Methods {
+  'work.show': [{ taskId: string; since?: number; before?: number }, Work]
+  'work.add': [Note, Activity]
+  'work.evidence': [{ taskId: string; seq: number }, Evidence]
+  'test.record': [TestReport, Activity]
   'plan.show': [{ taskId: string }, Plan | null]
   'plan.tests': [{ taskId: string }, TestPlan[]]
   'plan.update': [{ taskId: string; plan: unknown; reason?: string; link?: PaneLink }, Plan]
@@ -87,6 +92,7 @@ export type Response =
 export type ServerEvent =
   | { event: 'plan.changed'; taskId: string; revision: number }
   | { event: 'task.changed' }
+  | { event: 'work.changed'; taskId: string }
   | { event: 'layout.changed' }
   | ({ event: 'layout.focus' } & LayoutFocus)
   | { event: 'agent.state'; workspace?: string; sessionId: string; paneId: string; agent: AgentIdentity['provider']; name: string; state: AgentState }
