@@ -1,6 +1,7 @@
 import { existsSync, realpathSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJson } from '../runtime/json-file'
+import { assignedWorktree } from '../runtime/group-git'
 import type { Plan } from '../shared/plan'
 import type { TaskView } from '../shared/types'
 import type { PlanStore } from './plan-store'
@@ -37,6 +38,25 @@ function validateEvidence(input: Evidence) {
 
 function read<T>(file: string): T {
   return JSON.parse(readFileSync(file, 'utf8'))
+}
+
+function matchesDirectory(plan: Plan, task: TaskView, level: Check['level'], cwd: string) {
+  if (level === 'integration' && plan.groups?.some(g => g.worktree)) {
+    return plan.groups.some(g => {
+      if (!g.worktree) return false
+      try { return realpathSync(g.worktree) === cwd } catch { return false }
+    })
+  }
+  // Cleanup intentionally restores inheritance after removing a merged worker.
+  // Its evidence still describes the assigned checkout, never the parent.
+  if (level === 'unit' && !task.workingDirectory && plan.groups) {
+    const phase = plan.phases.find(p => p.taskId === task.id)
+    const group = phase && plan.groups.find(g => g.repository && g.phaseIds.includes(phase.id))
+    if (phase && group) {
+      try { return assignedWorktree(plan, group, phase.id) === cwd } catch { return false }
+    }
+  }
+  return task.effectiveWorkingDirectory === cwd
 }
 
 // Only the terminal server writes this journal. One sequence orders changes
@@ -174,7 +194,9 @@ export class WorkStore {
           status !== (exitCode === 0 ? 'passed' : 'failed')) throw new Error('Invalid test command or exit status')
     } else if (source !== 'reported' || !['passed', 'failed', 'skipped'].includes(status) ||
         exitCode !== undefined || command !== undefined) throw new Error('Invalid test report')
-    if (source === 'command' && work.nodes.find(node => node.id === check.taskId)?.effectiveWorkingDirectory !== report.cwd) {
+    const integrated = check.level === 'integration' && plan.status === 'confirmed' &&
+      plan.groups?.some(group => group.worktree && existsSync(group.worktree) && realpathSync(group.worktree) === report.cwd)
+    if (source === 'command' && !integrated && work.nodes.find(node => node.id === check.taskId)?.effectiveWorkingDirectory !== report.cwd) {
       throw new Error('Test directory changed during execution. Review the assigned worktree.')
     }
     const run: TestRun = { planTaskId, revision, testId, status, source, command, exitCode, cwd: text(report.cwd, 'directory', 4096) }
@@ -240,7 +262,7 @@ export class WorkStore {
         const change = level === 'integration' ? lastChange : changed.get(taskId) ?? 0
         const stale = last && (last.taskId !== taskId || change > last.seq ||
           last.run!.revision < (test.sinceRevision ?? plan.history.at(-1)?.revision ?? plan.revision) ||
-          (last.run!.source === 'command' && byId.get(taskId)!.effectiveWorkingDirectory !== last.run!.cwd))
+          (last.run!.source === 'command' && !matchesDirectory(plan, byId.get(taskId)!, level, last.run!.cwd)))
         checks.push({
           id: test.id, name: test.name, planTaskId: plan.taskId, taskId, level, last,
           status: stale ? 'stale' : last?.run?.status ?? 'not_run',

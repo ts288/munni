@@ -1,3 +1,4 @@
+import { requireIntegrated, workerDirectory } from '../runtime/group-git'
 import { spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { stripVTControlCharacters } from 'node:util'
@@ -8,7 +9,7 @@ import { activitySessionId } from './caller'
 
 const usage = [
   'munni test list PLAN_TASK [--json]',
-  'munni test run PLAN_TASK TEST --revision N [--json] [--git] [--screenshot FILE] -- COMMAND [ARG ...]',
+  'munni test run PLAN_TASK TEST --revision N [--group GROUP_ID] [--json] [--git] [--screenshot FILE] -- COMMAND [ARG ...]',
   'munni test record PLAN_TASK TEST --revision N --status passed|failed|skipped --summary TEXT [--log FILE] [--git] [--screenshot FILE] [--json]',
   'Run executes the exact arguments locally in the test owner’s Task directory. The server never executes submitted commands.',
 ].join('\n')
@@ -38,6 +39,7 @@ export async function testCommand(command: string | undefined, args: string[]) {
   if (!['run', 'record', 'list'].includes(command) || (command === 'run') !== (separator >= 0)) throw new UsageError(usage)
   const { values, positionals } = parse(options, {
     json: boolean, ...(command !== 'list' ? { revision: string, summary: string, git: boolean, screenshot: string } : {}),
+    ...(command === 'run' ? { group: string } : {}),
     ...(command === 'record' ? { status: string, ...evidenceOptions } : {}),
   })
   if (positionals.length !== (command === 'list' ? 1 : 2)) throw new UsageError(usage)
@@ -75,6 +77,18 @@ export async function testCommand(command: string | undefined, args: string[]) {
   }
   let report: TestReport
   if (command === 'run') {
+    const targets = check.level === 'integration' ? (plan.groups ?? []).filter(g => g.worktree) : []
+    const group = values.group === undefined && new Set(targets.map(g => g.worktree)).size === 1
+      ? targets[0] : targets.find(g => g.id === values.group)
+    if (targets.length && (!group || plan.status !== 'confirmed')) {
+      throw new UsageError('통합 테스트를 실행할 최종 worktree의 --group을 지정하고 계획 확정을 확인하세요.')
+    }
+    for (const target of targets) await requireIntegrated(plan, target)
+    if (values.group !== undefined && (check.level !== 'integration' || !group?.worktree || plan.status !== 'confirmed')) {
+      throw new UsageError('--group requires an integration test and confirmed final worktree.')
+    }
+    // Git checks can outlive the plan or the Task assignment. Read both in one
+    // server snapshot immediately before the remaining synchronous checks.
     const current = await request('work.show', { taskId: planTaskId })
     const ref = current.nodes.find(n => n.id === planTaskId)?.ownPlan
     const owner = current.nodes.find(n => n.id === node.id)
@@ -83,7 +97,12 @@ export async function testCommand(command: string | undefined, args: string[]) {
         !current.checks.some(c => c.id === testId && c.planTaskId === planTaskId && c.taskId === node.id && c.level === check.level)) {
       throw new Error('Check the current plan revision and test assignment before running tests.')
     }
-    const cwd = realpathSync(owner.effectiveWorkingDirectory)
+    const phase = check.level === 'unit' && plan.phases.find(p => p.taskId === node.id ||
+      (!p.taskId && (p.testIds?.includes(testId) || (scenario.commitId && p.commitIds?.includes(scenario.commitId)))))
+    const assigned = phase && plan.groups?.find(g => g.repository && g.phaseIds.includes(phase.id))
+    const cwd = phase && assigned
+      ? workerDirectory(plan, assigned, phase.id, phase.taskId ? owner.workingDirectory : null)
+      : realpathSync(group?.worktree ?? owner.effectiveWorkingDirectory)
     const argv = args.slice(separator + 1)
     if (!argv[0] || JSON.stringify(argv).length > 4096) throw new UsageError(usage)
     if (node.worker?.worktree && realpathSync(node.worker.worktree) !== cwd) {

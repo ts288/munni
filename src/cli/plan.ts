@@ -3,10 +3,12 @@ import { planByteLimit, planPageSize, reviewedText } from '../shared/plan'
 import { parseFlows } from '../shared/plan-flow'
 import type { TaskStatus } from '../shared/types'
 import { linkedTask } from '../shared/task-link'
+import { runGroupGit } from './plan-git'
 import { currentLink } from './caller'
 import { boolean, parse, parseRevision, readInput, request, string, UsageError } from './common'
 
 const planUsage = {
+  git: 'git <task-id> <group-id> prepare|status|merge|integrate|publish|cleanup --revision <number> [--allow-push] [--json]',
   show: 'show <task-id> [--json] [--page <number> --revision <number>]',
   tests: 'tests <task-id> [--json]',
   update: 'update <task-id> (--file <path> | --stdin) [--current] [--reason <text>] [--json]\n  Submit goal, approach, ordered phases, prs and tests. Use groups for review units and dev for the local Compose project. Include the latest revision when editing. Use --file - for stdin.\n  In the implementation string use ## sections, ### changes and #### Implementation Details for collapsible technical paragraphs.\n  For diagrams, pair @flow titles in pipeline.asIs and pipeline.toBe. Use one path per line (A -> B or A -> B | condition).',
@@ -28,13 +30,17 @@ export async function planCommand(command: string | undefined, args: string[]) {
     ...(command === 'update' ? { file: string, stdin: boolean, reason: string, current: boolean } : {}),
     ...(progress ? { status: string } : {}),
     ...(command === 'confirm' ? { assign: boolean, dependencies: string } : {}),
+    ...(command === 'git' ? { 'allow-push': boolean } : {}),
     ...(command === 'show' ? { page: string } : {}),
-    ...(progress || ['show', 'confirm'].includes(command) ? { revision: string } : {}),
+    ...(progress || ['git', 'show', 'confirm'].includes(command) ? { revision: string } : {}),
   })
   if (values.help) return console.log(help)
-  if (positionals.length !== (progress ? 2 : 1)) throw new UsageError(help)
+  if (positionals.length !== (command === 'git' ? 3 : progress ? 2 : 1)) throw new UsageError(help)
   const [taskId, itemId] = positionals
   const print = (value: unknown) => console.log(JSON.stringify(value, null, values.json ? undefined : 2))
+  if (command === 'git') {
+    return print(await runGroupGit(taskId, itemId, positionals[2], parseRevision(values.revision), !!values['allow-push']))
+  }
   if (command === 'show') {
     const plan = await request('plan.show', { taskId })
     if (values.page === undefined && values.revision === undefined) return print(plan)

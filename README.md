@@ -181,6 +181,23 @@ Use the documented JSON fields. Unsupported fields are rejected. Store the user 
 
 The server stores each plan in `plans/<task-id>.json` beside `tasks.json` and removes it when the Task is deleted. Input is limited to 3 MiB. When a replacement would exceed the saved plan limit, long change descriptions in the newest history entry may be abbreviated. The current plan body stays complete. The saved plan including history must fit in 3 MiB when encoded as compact JSON. Plan publication never starts workers, runs tests, creates branches, merges PRs or deploys code.
 
+### Grouped implementation, local integration and Dev verification
+
+After reviewing and confirming with `--assign`, the main agent uses the current confirmed revision for each command.
+
+```sh
+munni plan git TASK GROUP prepare --revision N --json
+munni plan git TASK GROUP status --revision N --json
+# Launch and dispatch workers using the assigned Task IDs and Tree settings.
+# Run merge only for groups with a merge agent.
+munni plan git TASK GROUP merge --revision N --json
+munni plan git TASK GROUP integrate --revision N --json
+munni test run TASK TEST --group GROUP --revision N --json -- COMMAND ARG
+```
+
+- Each repository has one final integration checkout per plan. The CLI creates a separate PR branch per group and binds worker directories without revising the plan. Independent work can run concurrently. Prepare dependent groups after upstream integration. Use a preceding PR branch as the base for a stacked change.
+- The merge agent preserves worker commits and records conflict resolutions in the PR checkout. The main agent integrates completed groups locally in dependency order. After a conflict review both sides, finish the merge in the checkout named by the error, and repeat the interrupted action. Use `status` to verify the result.
+- Optional `publish --allow-push` on the same command updates the group branch on GitHub origin and creates or updates its PR via authenticated `gh`. Use it only with explicit permission. `cleanup` removes merged, clean, inactive implementation checkouts and retains branches, PR checkouts and final checkouts.
 ## Task tree and resumption
 
 - Workers publish change notes and questions through `munni context add`. `munni context show TASK --json` reads one goal family. Use `--since SEQ` for new events and `--before SEQ` to page through earlier entries. Reads never resolve requests. `munni context resolve TASK SEQ --summary TEXT` records a response to an open item without sending terminal input or changing agent permissions.
