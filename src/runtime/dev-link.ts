@@ -31,7 +31,7 @@ async function checkout(path: string): Promise<Checkout> {
 }
 
 function read(directory: string, plan: Plan): Link | undefined {
-  if (plan.groups || plan.status !== 'confirmed') return
+  if (plan.groups) return
   try {
     const link: Link = JSON.parse(readFileSync(file(directory, plan.taskId), 'utf8'))
     if (link.planId === plan.id && link.revision === plan.revision) return { ...link, dev: parseDevPlan(link.dev) }

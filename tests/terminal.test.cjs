@@ -2791,6 +2791,24 @@ test('large plan pages preserve every character and refuse a stale continuation'
   await assert.rejects(read(1), /changed/)
 })
 
+test('a completed draft can request a Dev fix from the main agent without confirming the plan', async t => {
+  const { main, root, dir, shells } = await workspaceFixture(t)
+  const draft = await request('plan.update', { taskId: root.id, plan: {
+    goal: 'Preview', approach: 'Check', prs: [], tests: [],
+    phases: [{ id: 'build', title: 'Build', dependsOn: [] }],
+    groups: [{ id: 'api', title: 'API', phaseIds: ['build'], repository: dir, worktree: join(dir, 'app'), branch: 'dev', base: 'main' }],
+    dev: { project: 'example', composeFile: join(dir, 'compose.yml'), services: [{ name: 'api', worktree: join(dir, 'app') }] },
+  } })
+  const target = { taskId: root.id, sessionId: main.sessionId, planId: draft.id, revision: draft.revision, body: '기동 실패' }
+  await request('layout.snapshot', {})
+  await assert.rejects(request('plan.devFix', target), /작업 완료 대기/)
+  const updated = await request('plan.phaseStatus', { taskId: root.id, phaseId: 'build', status: 'completed', revision: draft.revision })
+  await assert.rejects(request('plan.devFix', target), /plan changed/)
+  await request('plan.devFix', { ...target, revision: updated.revision })
+  assert.match(shells[0].writes[0], /Dev 환경 수정 요청.*기동 실패/s)
+  assert.equal((await request('plan.show', { taskId: root.id })).status, 'draft')
+})
+
 test('group planning, worktree handoff, merge, integration test and Dev guards share the approved plan', async t => {
   const { execFileSync } = require('node:child_process')
   const { runDev } = require('../dist/runtime/main/plan-dev')

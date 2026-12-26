@@ -6,6 +6,7 @@ const { renderToStaticMarkup } = require('react-dom/server')
 
 const { executionRows, plannedAgents, stepState, treeEdges } = require('../src/renderer/plan-tree')
 const { TreeView } = require('../src/renderer/TreeView')
+const { useDev } = require('../src/renderer/useDev')
 
 function fixture() {
   const root = { id: 'root', title: '계획', status: 'in_progress', waitingFor: [] }
@@ -149,9 +150,11 @@ test('Dev follows all terminal steps or root integration checks exactly once, in
   const props = fixture()
   const inspected = []
   props.inspect = id => inspected.push(id)
-  props.devStatus = '준비 중'
   const { render, click } = renderer(t, props)
-  assert.doesNotMatch(render(), /Dev 환경/)
+  assert.match(render(), /data-step="dev:root".*Dev 환경 배포 및 테스트/)
+  click('dev:root')
+  assert.deepEqual(inspected, ['dev:root'])
+  props.devStatus = '준비 중'
   props.plan.dev = {}
   props.plan.phases[5].dependsOn = []
   assert.deepEqual(treeEdges(rowsOf(props), ['dev:root']).slice(-2), [
@@ -163,13 +166,27 @@ test('Dev follows all terminal steps or root integration checks exactly once, in
     { from: 'integration:root', to: 'dev:root' })
   assert.match(render(), /Integration tests.*data-row="3" data-step="dev:root"/)
   click('dev:root')
-  assert.deepEqual(inspected, ['dev:root'])
+  assert.deepEqual(inspected, ['dev:root', 'dev:root'])
   delete props.plan.groups
   const legacy = render()
   assert.doesNotMatch(legacy, /전체 펼치기|tree-group-toggle/)
   assert.equal(legacy.match(/Dev 환경 배포 및 테스트/g).length, 1)
   delete props.plan.dev
-  assert.doesNotMatch(render(), /dev:root/)
+  assert.match(render(), /Integration tests.*data-step="dev:root"/)
+})
+
+test('a root without workers or a plan still offers Dev, even offline', t => {
+  const props = fixture()
+  props.work.nodes = props.work.nodes.slice(0, 1)
+  props.planned = []
+  props.plan = null
+  props.connected = false
+  props.inspect = id => { props.selected = id }
+  const { render, click } = renderer(t, props)
+  assert.deepEqual(treeEdges([], ['dev:root']), [{ to: 'dev:root' }])
+  assert.match(render(), /data-row="0" data-step="dev:root"/)
+  assert.match(click('dev:root'), /data-step="dev:root" aria-pressed="true"/)
+})
 
 test('Tree disables implementation for finished tasks regardless of draft or pending tests and re-enables reopened work', () => {
   const props = fixture()
@@ -191,6 +208,40 @@ test('Tree disables implementation for finished tasks regardless of draft or pen
   plan.phases[1].status = 'pending'
   assert.match(render(), /<button type="button" class="preferred" title="현재 버전을 승인하고/)
 })
+
+test('the Dev panel explains missing configuration and preserves deployment checks once configured', () => {
+  const props = fixture()
+  const { plan, work } = props
+  function View({ source, selected, connected }) {
+    const { label, panel } = useDev(source, selected, connected, [], work)
+    return createElement('section', null, label, panel)
+  }
+  const view = (source, selected = true, connected = true) =>
+    renderToStaticMarkup(createElement(View, { source, selected, connected }))
+  assert.match(view({ plan }, false), /^<section>설정 필요<\/section>$/)
+  const setup = view({ plan })
+  assert.match(setup, /설정 필요.*Dev 환경 배포 및 테스트.*구현 계획의 dev 항목.*Docker Compose.*worktree/s)
+  assert.doesNotMatch(setup, /배포 실행|변경 재조회|dev-link/)
+  assert.match(view({ plan: { ...plan, groups: undefined } }), /munni plan dev-link/)
+  assert.match(view({ plan: null }), /계획 필요/)
+  assert.match(view(undefined), /불러오는 중/)
+  assert.match(view({ error: 'failed' }), /조회 실패.*role="alert"/)
+  assert.match(view(undefined, true, false), /연결 끊김.*다시 연결/)
+  const configured = view({ plan: { ...plan, dev: { project: 'demo', services: [], scenarios: [] } } })
+  assert.match(configured, /작업 완료 대기.*demo/)
+  assert.doesNotMatch(configured, /설정 필요|배포 실행/)
+  const dev = { project: 'demo', services: [], scenarios: [] }
+  const tests = [{ id: 'flow', name: 'Flow', level: 'integration' }]
+  const finished = { ...plan, dev, tests, phases: plan.phases.map(p => ({ ...p, status: 'completed' })) }
+  work.nodes[1].status = 'completed'
+  for (const status of ['draft', 'confirmed']) {
+    const panel = view({ plan: { ...finished, status } })
+    assert.match(panel, /변경 재조회/)
+    assert.doesNotMatch(panel, /확정|테스트 통과 대기/)
+  }
+  const waiting = view({ plan: { ...finished, status: 'draft', tests: [{ id: 'unit', level: 'unit', name: 'Save' }] } })
+  assert.match(waiting, /변경 재조회/)
+  assert.doesNotMatch(waiting, /테스트 통과 대기/)
 })
 
 test('the selected group scopes the Plan, Tests and PR list while keeping stable phase IDs', () => {

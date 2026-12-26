@@ -1,48 +1,85 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Work } from '../shared/work'
-import { devBlocker, type DevInput, type DevStatus } from '../shared/dev'
-import type { Plan } from '../shared/plan'
+import { devBlocker, unpassedTests, type DevInput, type DevStatus } from '../shared/dev'
 import type { TerminalSession } from '../shared/types'
 import { DevPanel } from './DevPanel'
+import type { usePlan } from './useWork'
 
-type View = { key: string; status?: DevStatus; busy?: boolean; error?: string; sent?: string }
+type View = { key: string; status?: DevStatus; pending?: DevInput['action'] | 'fix'; error?: string; sent?: string }
 
-export function useDev(plan: Plan | null | undefined, selected: boolean, connected: boolean, sessions: TerminalSession[], work?: Work) {
+function devSetup(source: ReturnType<typeof usePlan>, connected: boolean) {
+  if (!connected) return { label: '연결 끊김', content: <p>터미널 서버에 다시 연결해 주세요.</p> }
+  if (source?.error) return { label: '조회 실패', content: <p role="alert">구현 계획을 불러오지 못했어요. {source.error}</p> }
+  const plan = source?.plan
+  if (plan === undefined) return { label: '불러오는 중', content: <p role="status">구현 계획을 불러오는 중이에요.</p> }
+  const content = <>
+    <p>{plan ? '이 계획에는 아직 Dev 배포 대상이 지정되지 않았어요.' : '먼저 메인 에이전트와 구현 계획을 작성해 주세요.'}</p>
+    <h4 className="plan-kicker">구현 계획의 dev 항목</h4>
+    <ul>
+      <li>Docker Compose 프로젝트 이름과 Compose 파일의 절대 경로</li>
+      <li>배포할 서비스 이름과 각 서비스의 최종 통합 worktree 경로</li>
+      <li>배포 후 직접 확인할 시나리오 (선택)</li>
+    </ul>
+    <h4 className="plan-kicker">설정 방법</h4>
+    {plan && !plan.groups
+      ? <p>그룹이 없는 계획은 작업을 완료한 뒤 munni plan dev-link 명령으로 연결할 수 있어요.</p>
+      : <p>메인 에이전트에게 위 정보를 계획에 추가해 달라고 요청해 주세요.</p>}
+  </>
+  return { label: plan ? '설정 필요' : '계획 필요', content }
+}
+
+export function useDev(source: ReturnType<typeof usePlan>, selected: boolean, connected: boolean, sessions: TerminalSession[], work?: Work) {
+  const plan = source?.plan
   const [view, setView] = useState<View>()
   const [recipient, setRecipient] = useState('')
   const generation = useRef(0)
+  const deployments = useRef(new Map<string, Promise<DevStatus>>())
   const key = plan?.dev ? JSON.stringify([plan.taskId, plan.id, plan.revision, plan.dev]) : ''
   const current = view?.key === key ? view : undefined
   const run = useCallback(async (input: DevInput, fix?: { sessionId: string; body: string }) => {
     const id = ++generation.current
-    setView(v => ({ key, status: v?.key === key ? v.status : undefined, busy: true }))
+    // Reopening the node should follow the same deployment, not replace it with an inspection.
+    const active = deployments.current.get(key)
+    const pending = active ? 'deploy' : fix ? 'fix' : input.action
+    setView(v => ({ key, status: v?.key === key ? v.status : undefined, pending }))
     try {
-      if (fix) {
+      if (fix && !active) {
         const { taskId, planId, revision } = input
         await window.munni.plans.devFix({ taskId, planId, revision, ...fix })
         if (id === generation.current) setView(v => ({ key, status: v?.status, sent: '메인에게 수정 요청을 전달했어요.' }))
       } else {
-        const status = await window.munni.plans.dev(input)
+        const result = active ?? window.munni.plans.dev(input)
+        if (pending === 'deploy' && !active) deployments.current.set(key, result)
+        const status = await result
         if (id === generation.current) setView({ key, status })
       }
     } catch (error) {
       if (id === generation.current) setView(v => ({ key, status: v?.status,
         error: String(error).replace(/^Error: Error invoking remote method '[^']+': Error: /, '') }))
+    } finally {
+      if (pending === 'deploy' && !active) deployments.current.delete(key)
     }
   }, [key])
   const blocker = plan?.dev && work ? devBlocker(plan, work) : undefined
-  const ready = connected && selected && plan?.status === 'confirmed' && !!plan.dev && !blocker
+  const ready = connected && selected && !!plan?.dev && !blocker
   useEffect(() => {
     if (ready) void run({ taskId: plan.taskId, planId: plan.id, revision: plan.revision, action: 'inspect' })
   }, [ready, run, plan?.taskId, plan?.id, plan?.revision])
-  if (!plan?.dev) return {}
+  if (!plan?.dev) {
+    const { label, content } = devSetup(source, connected)
+    return { label, panel: selected && <div className="plan-content">
+      <h3>Dev 환경 배포 및 테스트</h3>
+      {content}
+    </div> }
+  }
   const main = sessions.filter(s => s.agent && s.processStatus === 'running' && s.taskId === plan.taskId)
   const agent = main.length === 1 ? main[0] : main.find(s => s.id === recipient)
-  const label = blocker?.split(' · ')[0] ?? (current?.busy ? '처리 중' : current?.error ? '확인 필요' : current?.status?.label)
+  const deploying = current?.pending === 'deploy'
+  const label = blocker?.split(' · ')[0] ?? (deploying ? '배포 중' : current?.pending ? '처리 중' : current?.error ? '확인 필요' : current?.status?.label)
   const panel = selected && <div className="plan-content">
     <h3>Dev 환경 배포 및 테스트</h3>
     {!ready ? <>
-      <p className="reason">{connected ? blocker ?? '계획을 확정하면 서비스 변경을 확인할 수 있어요.' : '터미널 서버에 다시 연결해 주세요.'}</p>
+      <p className="reason">{connected ? blocker : '터미널 서버에 다시 연결해 주세요.'}</p>
       <h4 className="plan-kicker">{plan.dev.project}</h4>
       {plan.dev.services.map(s => <p key={s.name}>{s.name} · {s.worktree}</p>)}
       {!!plan.dev.scenarios.length && <h4 className="plan-kicker">수동 시나리오</h4>}
@@ -53,7 +90,8 @@ export function useDev(plan: Plan | null | undefined, selected: boolean, connect
         {main.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
       </select></label>}
       {current?.sent && <p role="status">{current.sent}</p>}
-      <DevPanel plan={plan} status={current?.status} busy={!!current?.busy} run={run} error={current?.error}
+      <DevPanel plan={plan} status={current?.status} busy={!!current?.pending} deploying={deploying} run={run} error={current?.error}
+        testWarnings={work && unpassedTests(plan, work)}
         requestFix={body => {
           if (!agent) return setView({ ...current, key, error: '수정 요청을 받을 메인 에이전트를 연결하거나 선택해 주세요.' })
           void run({ taskId: plan.taskId, planId: plan.id, revision: plan.revision, action: 'inspect' }, { sessionId: agent.id, body })

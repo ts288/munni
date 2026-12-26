@@ -1,15 +1,17 @@
 /// <reference types="vite/client" />
 import { useState } from 'react'
 import type { Plan } from '../shared/plan'
-import { deployTargets, readyForChecks, type DevInput, type DevStatus } from '../shared/dev'
+import { deployTargets, readyForChecks, type DevInput, type DevStatus, type unpassedTests } from '../shared/dev'
 
 if (typeof document !== 'undefined') void import('./DevPanel.css')
 
 interface Props {
   plan: Plan
   status?: DevStatus
+  testWarnings?: ReturnType<typeof unpassedTests>
   run: (input: DevInput) => void
   busy: boolean
+  deploying?: boolean
   error?: string
   requestFix: (body: string) => void
 }
@@ -34,28 +36,30 @@ export function DevPanel(props: Props) {
       <button disabled={busy} onClick={() => run({ taskId, planId, revision, action: 'inspect' })}>변경 재조회</button>
     </header>
     <code>{dev.composeFile}</code>
-    <p role="status">{busy ? '처리 중…' : current?.label}</p>
+    <p role="status">{props.deploying ? '배포 중' : busy ? '처리 중…' : current?.label}</p>
     {error && <p role="alert">{error}</p>}
-    {plan.status !== 'confirmed' && <p>계획을 확정하면 배포할 수 있어요.</p>}
     {current && <Preview key={current.preview} {...props} status={current} />}
   </section>
 }
 
-function Preview({ plan, status, run, busy, error, requestFix }: Props & { status: DevStatus }) {
+function Preview({ plan, status, run, busy, deploying, requestFix, testWarnings = [] }: Props & { status: DevStatus }) {
   const [note, setNote] = useState('')
   const [initial, setInitial] = useState<string[]>([])
+  const [emptySelection, setEmptySelection] = useState(false)
   const { services, retained, checks, logs, preview, taskId, planId, revision } = status
+  const firstBuilds = services.filter(s => s.change === 'unknown').map(s => s.name)
   const targets = deployTargets(services, initial)
   const keep = [...services.filter(s => !targets.includes(s)), ...retained]
-  const locked = busy || !!error || plan.status !== 'confirmed'
   const failures = services.filter(s => s.failure || s.health === 'unhealthy' || s.health === 'stopped')
   const send = (action: Omit<DevInput, 'taskId' | 'planId' | 'revision'>) => run({ taskId, planId, revision, ...action })
   return <>
-    {status.notice && <p className="dev-notice" role="status">{status.notice}</p>}
-    {services.some(s => s.change === 'unknown') && <p>
-      Munni에 빌드 기록이 없는 서비스는 직접 선택해 주세요. 선택한 서비스만 첫 빌드에 포함돼요.
-    </p>}
-    <h3>서비스 상태</h3>
+    {!deploying && status.notice && <p className="dev-notice" role="status">{status.notice}</p>}
+    <header>
+      <h3>서비스 상태</h3>
+      {!!firstBuilds.length && <button type="button" disabled={busy || firstBuilds.every(name => initial.includes(name))}
+        onClick={() => setInitial(firstBuilds)}>변경된 서비스 모두 빌드에 포함</button>}
+    </header>
+    {!!firstBuilds.length && <p>변경이 확인된 서비스는 자동으로 포함돼요. 모두 포함하면 첫 빌드 대상도 함께 선택돼요.</p>}
     {services.map(s => <article key={s.name}>
       <header>
         <strong>{s.name}</strong>
@@ -67,7 +71,7 @@ function Preview({ plan, status, run, busy, error, requestFix }: Props & { statu
       {s.builtAt && <small>최근 빌드 {new Date(s.builtAt).toLocaleString('ko-KR')} · {s.owner}</small>}
       {s.failure && <p role="alert">{s.failure}</p>}
       {s.change === 'unknown' && <label>
-        <input type="checkbox" disabled={locked} checked={initial.includes(s.name)}
+        <input type="checkbox" disabled={busy} checked={initial.includes(s.name)}
           onChange={e => setInitial(e.target.checked ? [...initial, s.name] : initial.filter(name => name !== s.name))} />
         첫 빌드에 포함
       </label>}
@@ -82,16 +86,25 @@ function Preview({ plan, status, run, busy, error, requestFix }: Props & { statu
     {targets.some(s => s.change === 'workspace') &&
       <p className="dev-notice">다른 Workspace에서 배포한 서비스가 교체됩니다.</p>}
     <small>의존 서비스와 기존 볼륨은 유지합니다.</small>
+    {!!testWarnings.length && <details>
+      <summary className="dev-notice">통과하지 않은 테스트 {testWarnings.length}건 · 배포 전 확인 필요</summary>
+      {testWarnings.map(test => <p key={test.id}>{test.label}</p>)}
+    </details>}
     <div className="dev-actions">
-      <button className="primary-button" disabled={locked || !targets.length}
-        onClick={() => send({ action: 'deploy', preview, initial })}>배포 실행 ({targets.length})</button>
+      <button className="primary-button" disabled={busy} onClick={() => {
+        if (!targets.length) return setEmptySelection(true)
+        send({ action: 'deploy', preview, initial })
+      }}>{deploying ? '배포 중' : `배포 실행 (${targets.length})`}</button>
       <button disabled={busy} onClick={() => send({ action: 'verify' })}>상태 재검증</button>
     </div>
+    {emptySelection && !targets.length && <p role="status" className="dev-notice">
+      {firstBuilds.length ? '빌드할 서비스를 하나 이상 선택해 주세요.' : '배포할 변경 사항이 없어요.'}
+    </p>}
     {!!checks.length && <>
       <h3>수동 시나리오 · {checks.filter(Boolean).length}/{checks.length}</h3>
       {!readyForChecks(services) && <p>배포 후 서비스가 실행되면 확인할 수 있어요.</p>}
       {plan.dev!.scenarios.map((scenario, i) => <label key={i}>
-        <input type="checkbox" disabled={locked || !readyForChecks(services)} checked={checks[i]}
+        <input type="checkbox" disabled={busy || !readyForChecks(services)} checked={checks[i]}
           onChange={e => send({ action: 'manual', preview, scenario: i, checked: e.target.checked })} />
         {scenario}
       </label>)}

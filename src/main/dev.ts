@@ -198,7 +198,6 @@ export class DevManager {
     const { action, taskId, planId, revision } = input
     if (taskId !== plan.taskId || planId !== plan.id || revision !== plan.revision ||
         !['inspect', 'deploy', 'logs', 'verify', 'manual'].includes(action)) throw new Error('Dev 요청과 계획을 확인해 주세요.')
-    if (plan.status !== 'confirmed' && (action === 'deploy' || action === 'manual')) throw new Error('계획을 먼저 확정해 주세요.')
     const dev = parseDevPlan(plan.dev)
     const { project, composeFile } = dev
     const base = ['compose', '--project-name', project, '--file', composeFile]

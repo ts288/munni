@@ -1502,7 +1502,8 @@ test('tree displays mixed planned and assigned workers in real dependency waves,
     [['api', 'phase/b'], ['phase/c'], ['phase/d', 'phase/e']]
   )
   const html = render(TreeView, { ...props, plan, planned })
-  assert.equal(html.match(/class="tree-level"/g).length, 3)
+  assert.equal(html.match(/class="tree-branches"/g).length, 3)
+  assert.match(html, /data-row="3" data-step="dev:goal"/)
   assert.doesNotMatch(html, /level-title|\d+단계/)
   assert.equal(html.match(/병렬 2개/g).length, 2)
   assert.match(html, /01 \+ 02 완료 후 시작/)

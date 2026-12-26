@@ -176,6 +176,26 @@ async function smoke() {
   await clickLink(imageLink, realpathSync(doc))
   assert.equal(page.getURL(), 'munni://workspace/index.html')
   await checkMouse(page, read, until, after.sessions[0].id)
+  // An empty task still has a Dev node. A plan arriving later must keep it
+  // selected and insert its integration checks immediately above it.
+  const { request } = require('../dist/runtime/cli/common')
+  const { id: sessionId, paneId } = after.sessions[0]
+  const pane = { sessionId, paneId, tabId: after.tabs[0].id }
+  await read(`window.munni.tasks.create(${JSON.stringify(pane)}, 'Preview', ${JSON.stringify(dir)})`)
+  const taskId = await read('(async () => (await window.munni.layout.snapshot()).sessions[0].taskId)()')
+  assert.ok(taskId)
+  await read('document.querySelector(\'[title="Task tree"]\').click()')
+  const dev = `document.querySelector('[data-step="dev:${taskId}"]')`
+  await until(dev + "?.textContent.includes('계획 필요')")
+  await read(dev + '.click()')
+  await until("document.querySelector('.detail-sidebar')?.textContent.includes('먼저 메인 에이전트')")
+  const preview = await request('plan.update', { taskId, plan: { goal: 'Preview', approach: 'Check', prs: [], tests: [
+    { id: 'flow', level: 'integration', name: 'Flow', type: 'Integration', purpose: 'Check', given: 'A', when: 'B', then: 'C' },
+  ] } })
+  await until(dev + "?.textContent.includes('설정 필요') && " + dev + "?.dataset.row === '1'")
+  assert.equal(await read(dev + ".getAttribute('aria-pressed')"), 'true')
+  assert.equal(await read("document.querySelectorAll('[data-step^=\"dev:\"]').length"), 1)
+  await until("document.querySelector('.detail-sidebar')?.textContent.includes('Docker Compose')")
   await read('window.munni.terminal.kill(' + JSON.stringify(after.sessions[0].id) + ')')
   await until("!!document.querySelector('.workspace-empty .primary-button:not(:disabled)')")
 }

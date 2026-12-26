@@ -6,6 +6,7 @@ import type { PlanStore } from './plan-store'
 import type { TaskStore } from './task-store'
 import type { SessionManager } from './session-manager'
 import { withLocalDev } from '../runtime/dev-link'
+import { unfinishedImplementation } from '../shared/work'
 
 function current({ taskId, planId, revision }: PlanTarget, plans: PlanStore) {
   const plan = plans.show(taskId)
@@ -102,10 +103,12 @@ export function requestRevision(batch: PlanReview[], plans: PlanStore, tasks: Ta
 
 export function requestDevFix(input: PlanTarget & { body: string }, plans: PlanStore, tasks: TaskStore, sessions: SessionManager, directory: string) {
   const plan = withLocalDev(directory, current(input, plans))
-  if (!plan?.dev || plan.status !== 'confirmed' || tasks.get(plan.taskId).parentTaskId ||
+  if (!plan?.dev || tasks.get(plan.taskId).parentTaskId ||
       typeof input.body !== 'string' || !input.body.trim() || Buffer.byteLength(input.body) > 12000) {
-    throw new Error('확정된 상위 계획과 수정 요청 내용을 확인해 주세요.')
+    throw new Error('상위 계획의 Dev 설정과 수정 요청 내용을 확인해 주세요.')
   }
+  const unfinished = unfinishedImplementation(plan, id => tasks.get(id).status)
+  if (unfinished !== undefined) throw new Error('작업 완료 대기 · ' + unfinished)
   sessions.sendReview(input.sessionId, plan.taskId, [
     'Munni Dev 환경 수정 요청 · Task ' + plan.taskId + ' · Rev. ' + plan.revision,
     '최신 계획과 Dev 환경에서 발견한 문제를 확인하고 담당 에이전트와 함께 수정해줘.',

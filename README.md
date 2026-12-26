@@ -300,6 +300,8 @@ The server stores each plan in `plans/<task-id>.json` beside `tasks.json` and re
 
 ### Grouped implementation, local integration and Dev verification
 
+Every linked task tree ends with **Dev 환경 배포 및 테스트**, directly below **Integration tests** when present. Select it to see how to configure Dev if the plan or deployment settings are missing. Draft and confirmed plans can deploy once work is complete and the Dev service worktrees are clean and integrated. If any unit or integration test failed, was skipped, has not run or needs retesting, **배포 실행** asks for confirmation. **그래도 배포하기** applies only to that deployment and preserves all test results. **취소** leaves the services unchanged.
+
 For new plans see the [grouped planning example](skills/munni-terminal/SKILL.md#group-parallel-agents-for-review). Use a separate review group per change and repository. Tree shows each group as a single task. Select the card to expand its agents in place and inspect their scoped plan on the right. Groups can stay open together. A group with parallel implementation phases has a final merge agent. A single implementer can use the PR checkout directly. Plans without groups keep their existing layout.
 
 After reviewing and confirming with `--assign`, the main agent uses the current confirmed revision for each command.
@@ -318,12 +320,13 @@ munni test run TASK TEST --group GROUP --revision N --json -- COMMAND ARG
 - The merge agent preserves worker commits and records conflict resolutions in the PR checkout. The main agent integrates completed groups locally in dependency order. After a conflict review both sides, finish the merge in the checkout named by the error, and repeat the interrupted action. Use `status` to verify the result.
 - Optional `publish --allow-push` on the same command updates the group branch on GitHub origin and creates or updates its PR via authenticated `gh`. Use it only with explicit permission. `cleanup` removes merged, clean, inactive implementation checkouts and retains branches, PR checkouts and final checkouts.
 - Configure `dev.project` with the existing Compose project, `dev.composeFile` with an absolute path and `dev.services` with only services eligible for replacement. Use a build context inside the corresponding final worktree. Include shared files in each affected service's optional `paths`, or omit paths to fingerprint the full context. Existing projects need at least one container. Docker and the Compose plugin must be available.
+- After local integration, open **Dev 환경 배포 및 테스트**. Changed services are included automatically. Select first builds individually or use **변경된 서비스 모두 빌드에 포함** to add all first builds at once. Review the build and keep lists. **배포 실행** builds and replaces only the selected or changed services with `up --no-deps`.
 - After integration tests, open **Dev 환경 배포 및 테스트**. Inspect service health and the proposed build and keep lists. Select first builds explicitly when there is no comparison record. **배포 실행** builds and replaces only the selected or changed services with `up --no-deps`. Review logs and recheck health before recording manual scenarios. If deployment stops halfway, completed replacements stay in place. Check the new preview before retrying. The panel can send a correction to the main agent. No production deployment is involved.
 
 ### Connecting an existing ungrouped plan to Dev
 
-For a confirmed plan created before groups and Dev were available, run
-`munni plan dev-link <task-id> --revision <number> --file <dev.json>` after the tasks and tests pass.
+For a plan created before groups and Dev were available, run
+`munni plan dev-link <task-id> --revision <number> --file <dev.json>` after the tasks are complete.
 The file contains the same `project`, `composeFile`, `services` and `scenarios` as a plan's `dev` block.
 Omit `--file` to inspect the link. It applies only to that local plan revision. The reviewed plan, task assignments and test evidence remain unchanged.
 

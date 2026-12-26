@@ -1,5 +1,5 @@
 import type { Plan } from './plan'
-import type { Work } from './work'
+import { testLevel, unfinishedImplementation, type Work } from './work'
 
 export interface DevPlan {
   project: string
@@ -97,18 +97,20 @@ export function readyForChecks(services: DevService[]) {
     (s.health === 'healthy' || s.health === 'running'))
 }
 
+export function unpassedTests(plan: Plan, work: Work) {
+  const labels = { failed: '실패', skipped: '생략', not_run: '미실행', stale: '재검증 필요' }
+  const results = new Map(work.checks.filter(c => c.planTaskId === plan.taskId).map(c => [c.id, c]))
+  return plan.tests.flatMap(test => {
+    const check = results.get(test.id)
+    const status = check?.status ?? 'not_run'
+    if (status === 'passed') return []
+    const level = testLevel(test) === 'unit' ? '단위' : '통합'
+    return [{ id: test.id, status, seq: check?.last?.seq, label: level + ' · ' + labels[status] + ' · ' + test.name }]
+  })
+}
+
 export function devBlocker(plan: Plan, work: Work) {
-  if (plan.status !== 'confirmed' || work.rootId !== plan.taskId) return '상위 작업의 계획을 먼저 확정해 주세요.'
-  for (const phase of plan.phases) {
-    const task = work.nodes.find(n => n.id === phase.taskId)
-    if ((phase.taskId ? task?.status : phase.status) !== 'completed') return '작업 완료 대기 · ' + phase.title
-  }
-  for (const worker of plan.workers) {
-    if (!work.nodes.some(n => n.id === worker.taskId && n.status === 'completed')) return '작업 완료 대기 · ' + worker.role
-  }
-  for (const test of plan.tests) {
-    if (!work.checks.some(c => c.id === test.id && c.planTaskId === plan.taskId && c.status === 'passed')) {
-      return '테스트 통과 대기 · ' + test.name
-    }
-  }
+  if (work.rootId !== plan.taskId) return '상위 작업의 Dev 설정을 확인해 주세요.'
+  const unfinished = unfinishedImplementation(plan, id => work.nodes.find(n => n.id === id)?.status)
+  if (unfinished !== undefined) return '작업 완료 대기 · ' + unfinished
 }

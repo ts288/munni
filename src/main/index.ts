@@ -51,6 +51,20 @@ const codex = new CodexIntegration(app.getPath('userData'), () => {
   return (window ? dialog.showMessageBoxSync(window, options) : dialog.showMessageBoxSync(options)) === 0
 })
 
+async function confirmDevDeployment(project: string, warnings: string[]) {
+  if (!window || window.isDestroyed()) return false
+  const rows = warnings.slice(0, 5)
+  if (warnings.length > rows.length) rows.push('외 ' + (warnings.length - rows.length) + '건')
+  const { response } = await dialog.showMessageBox(window, {
+    type: 'warning', title: 'Dev 환경 배포',
+    message: '아직 통과하지 않은 테스트가 있어요. 그래도 배포할까요?',
+    detail: [project + ' · 통과하지 않은 테스트 ' + warnings.length + '건', ...rows,
+      '', '배포해도 테스트 결과는 그대로 남아요.'].join('\n'),
+    buttons: ['그래도 배포하기', '취소'], defaultId: 1, cancelId: 1, noLink: true,
+  })
+  return response === 0
+}
+
 function focusNotificationPane() {
   // The server only broadcasts layout.focus to subscribed renderers.
   if (!pendingPane || !window || !rendererReady || !watchingLayout) return
@@ -286,7 +300,7 @@ function start(launchInfo?: unknown) {
     handle<[string, number]>('work:evidence', (taskId, seq) => client.request('work.evidence', { taskId, seq }))
     const choices = new WorkerChoices(dataDirectory())
     const dev = new DevManager(dataDirectory())
-    handle<[DevInput]>('plan:dev', input => runDev(client.request.bind(client), dev, input))
+    handle<[DevInput]>('plan:dev', input => runDev(client.request.bind(client), dev, input, confirmDevDeployment))
     handle<[PlanTarget & { body: string }]>('plan:devFix', input => client.request('plan.devFix', input))
     handle<[string]>('plan:choices', taskId => choices.read(taskId))
     handle<[string, string, WorkerExecution | null]>('plan:choose', (taskId, key, value) => choices.set(taskId, key, value))

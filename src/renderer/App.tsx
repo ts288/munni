@@ -182,8 +182,8 @@ export function App() {
   const integration = treeContext && !!inspectedId && work?.checks.some(c => c.level === 'integration' &&
     'integration:' + c.planTaskId === inspectedId) === true
   const group = treeContext ? treePlan?.plan?.groups?.find(g => 'group/' + g.id === inspectedId) : undefined
-  const devSelected = treeContext && !!treePlan?.plan?.dev && inspectedId === 'dev:' + work?.rootId
-  const dev = useDev(treePlan?.plan, devSelected, connected, sessions, work)
+  const devSelected = treeContext && !!work && inspectedId === 'dev:' + work.rootId
+  const dev = useDev(treePlan, devSelected, connected, sessions, work)
   const phase = planned.find(s => s.id === inspectedId)
   const assigned = treePlan?.plan?.phases?.find(p => 'phase/' + p.id === inspectedId)?.taskId
   const nodeId = treeContext ? (integration ? inspectedId!.slice('integration:'.length) : assigned ?? inspectedId) : taskId
