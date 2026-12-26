@@ -158,6 +158,34 @@ test('switching to a title-tracked agent keeps it running through repaints and s
   assert.deepEqual(changes, ['running', 'done', 'idle'])
 })
 
+test('fresh work, approvals and new answers supersede a pending idle prompt', t => {
+  let now = 0, seq = 0
+  t.mock.method(Date, 'now', () => now)
+  const changes = []
+  const activity = new AgentActivity(state => changes.push(state))
+  const draw = (...lines) => activity.observe(++seq, () => ({ lines: lines.map(text => [{ text }]) }))
+  const poll = () => activity.observe(seq, () => assert.fail('unchanged screen should not be reread'))
+  const working = '• Working (4s • esc to interrupt)'
+  draw(working, '›')
+  draw('›')
+  now += 3000
+  draw(working, '›')
+  now += 60000
+  poll()
+  assert.equal(activity.state, 'running')
+  draw('›')
+  draw('Enter to confirm · Esc to cancel')
+  now += 60000
+  poll()
+  assert.equal(activity.state, 'waiting')
+  draw(working, '›')
+  draw('›')
+  draw('• Final answer', '›')
+  now += 500
+  poll()
+  assert.deepEqual(changes, ['running', 'waiting', 'running', 'done'])
+})
+
 test('a live spinner can correct a screen-only completion even after it was read', t => {
   const changes = []
   const activity = new AgentActivity(s => changes.push(s))

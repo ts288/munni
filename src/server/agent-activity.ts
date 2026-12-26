@@ -76,7 +76,7 @@ export class AgentActivity {
   private sawSpinner = false
   private hookTurn = false
   private screenPrompt = false
-  private candidate?: { output: string; since: number }
+  private candidate?: { output?: string; since: number; idle: boolean }
   private lastSequence = -1
   private submitted = false
   private lastCompletion?: string
@@ -117,10 +117,7 @@ export class AgentActivity {
         this.finish('hook')
         break
       case 'interrupt':
-        this.submitted = false
-        this.finished = this.candidate = this.runningOutput = undefined
-        this.hookTurn = this.sawSpinner = this.prompted = this.screenPrompt = false
-        this.set('idle')
+        this.reset()
         break
       case 'seen':
         if (this.state === 'done') this.set('idle')
@@ -141,6 +138,13 @@ export class AgentActivity {
     }
   }
 
+  private reset() {
+    this.submitted = false
+    this.finished = this.candidate = this.runningOutput = undefined
+    this.hookTurn = this.sawSpinner = this.prompted = this.screenPrompt = false
+    this.set('idle')
+  }
+
   private finish(source: 'hook' | 'screen') {
     // A late Stop confirms the same turn, even if already acknowledged.
     if (this.finished) {
@@ -153,12 +157,18 @@ export class AgentActivity {
     this.set(this.prompted ? 'waiting' : 'done')
   }
 
+  get settling() {
+    return !!this.candidate
+  }
+
   private checkCompletion() {
-    // Prefer a Stop hook, but a partially installed hook set must not leave
-    // a finished agent permanently running.
-    if (this.candidate && Date.now() - this.candidate.since >= (this.hookTurn ? 1500 : 500)) {
-      this.finish('screen')
-    }
+    if (!this.candidate) return
+    const elapsed = Date.now() - this.candidate.since
+    // A resize can briefly hide the spinner. Only a stable, ready composer
+    // with no new answer can return a hookless turn to idle without a notice.
+    if (this.candidate.idle) {
+      if (elapsed >= 5000) this.reset()
+    } else if (elapsed >= (this.hookTurn ? 1500 : 500)) this.finish('screen')
   }
 
   observe(sequence: number, frame: () => TerminalFrame, titleState?: ReturnType<typeof titleCue>) {
@@ -196,15 +206,14 @@ export class AgentActivity {
       this.set('running')
     } else if (cue === 'interrupted') this.signal('interrupt')
     else if (cue === 'ready') {
-      const output = outputLine(lines)
-      if (!output || (output === this.runningOutput && !shortTurn && this.candidate?.output !== output)) {
-        this.candidate = undefined
-        return
-      }
       if (!shortTurn && !this.candidate && !(this.sawSpinner && this.state === 'running')) return
+      const output = outputLine(lines)
       // Streaming output restarts the timer. Repainting the cursor or footer
       // while the answer is unchanged does not.
-      if (this.candidate?.output !== output) this.candidate = { output, since: Date.now() }
+      if (!this.candidate || this.candidate.output !== output) {
+        const idle = !output || (output === this.runningOutput && !shortTurn)
+        this.candidate = idle && this.hookTurn ? undefined : { output, idle, since: Date.now() }
+      }
       this.checkCompletion()
     }
   }

@@ -159,23 +159,14 @@ export function App() {
         activeSession.agentVersion === undefined) return
     const id = activeSession.id
     const version = activeSession.agentVersion
-    let timer: number | undefined
     function observe() {
-      window.clearTimeout(timer)
-      if (!document.hidden && document.hasFocus()) {
-        timer = window.setTimeout(() => {
-          if (!document.hidden && document.hasFocus()) void terminal.seen(id, version).catch(report)
-        }, 1000)
-      }
+      if (!document.hidden && document.hasFocus()) void terminal.seen(id, version).catch(report)
     }
     observe()
     window.addEventListener('focus', observe)
-    window.addEventListener('blur', observe)
     document.addEventListener('visibilitychange', observe)
     return () => {
-      window.clearTimeout(timer)
       window.removeEventListener('focus', observe)
-      window.removeEventListener('blur', observe)
       document.removeEventListener('visibilitychange', observe)
     }
   }, [connected, loaded, terminalVisible, browsing, activeSession?.id, activeSession?.agentState, activeSession?.agentVersion, report])

@@ -1742,6 +1742,35 @@ test('opening and resizing a running agent cannot acknowledge it or finish it fr
   assert.equal((await state()).agentState, 'idle')
 })
 
+test('a settled prompt clears a hookless spinner without announcing an unread reply', async t => {
+  const { dir, shells } = fixture(t)
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  for (const [agent, spinner, title, text] of [
+    ['codex', '⠋ Agent', 'Agent', '• Previous reply\r\n›'],
+    ['claude', '◐ Agent', '✳ Agent', '❯'],
+  ]) {
+    const { sessionId } = await request('tab.create', { cwd: dir })
+    const shell = shells.at(-1)
+    shell.process = agent
+    const state = async () => (await request('layout.snapshot', {})).sessions.find(s => s.id === sessionId)
+    shell.output('\x1b]2;' + spinner + '\x07' + text)
+    const active = await state()
+    assert.equal(active.agentState, 'running')
+    now += 60000
+    assert.equal((await state()).agentState, 'running')
+    shell.output('\x1b]2;' + title + '\x07')
+    await state()
+    now += 3000
+    shell.output('\r\nusage updated')
+    assert.equal((await state()).agentState, 'running')
+    now += 2000
+    const idle = await state()
+    assert.equal(idle.agentState, 'idle')
+    assert.equal(idle.agentVersion, active.agentVersion + 1)
+  }
+})
+
 test('Codex OSC activity supersedes stale permission signals and old forms without duplicate alerts', async t => {
   const { dir, shells } = fixture(t)
   const pane = await request('tab.create', { cwd: dir })

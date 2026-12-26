@@ -557,6 +557,9 @@ test('sidebar selection is independent from the agent state and workspace priori
   assert.deepEqual(states(), ['idle', 'idle', 'idle'])
   sessions[0].agentState = 'running'
   assert.deepEqual(states(), ['running', 'running', 'idle'])
+  sessions[0].agentState = 'idle'
+  assert.deepEqual(states(), ['idle', 'idle', 'idle'])
+  sessions[0].agentState = 'running'
   sessions[1].agentState = 'done'
   assert.deepEqual(states(), ['done', 'running', 'done'])
   sessions[0].agentState = 'waiting'
