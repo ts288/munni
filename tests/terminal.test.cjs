@@ -2548,6 +2548,19 @@ test('Tree revises multiple plans in one paste only after all revisions and the 
   assert.deepEqual(await request('plan.show', { taskId }), plan)
 })
 
+test('worker completion disables the Tree action without changing server delivery', async t => {
+  const { taskId, api, ui, plan, shells } = await workspace(t)
+  const { sessionId } = await request('tab.create', { taskId })
+  shells[0].process = 'codex'
+  await request('layout.snapshot', {})
+  for (const task of [api, ui]) {
+    await request('task.update', { taskId: task.id, revision: task.revision, patch: { status: 'completed' } })
+  }
+  await request('plan.implementAssigned', { taskId, planId: plan.id, sessionId, revision: plan.revision })
+  assert.equal(shells[0].writes.length, 1)
+  assert.match(shells[0].writes[0], /Munni 계획대로 구현 요청/)
+})
+
 test('Tree implementation sends the selected revision and launch instructions only to the idle main agent', async t => {
   const { taskId, api, plan, shells } = await workspace(t)
   const { sessionId } = await request('tab.create', { taskId })

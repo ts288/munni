@@ -252,6 +252,8 @@ Tree shows a count of review comments on each task. Before execution, a dashed r
 
 **계획대로 구현** authorizes the displayed revision and asks the main agent to confirm it if needed and begin implementation. If you have unsent feedback, choose whether to proceed without it or cancel. Both actions require an idle main Codex or Claude terminal. A delivery receipt means the request reached the terminal. Check the resulting plan or implementation progress separately.
 
+Tree disables **계획대로 구현** once all assigned Tasks and any unassigned phases are complete. Plans without phases or workers use commit status, or the main Task status if there are no commits. Pending tests do not reopen implementation. **의견 반영 요청** remains available for new feedback.
+
 Tree groups work by prerequisite depth. For independent planned workers, set `phases[].dependsOn` to `[]`. For dependent workers, list prerequisite phase IDs. Already assigned workers use `workers[].dependsOn` with sibling Task IDs. Some older numbered work-order paragraphs can show a preview. Verify it against the original plan before confirming.
 
 After authorization, the main agent runs the following commands from the linked parent terminal. Confirmation with `--assign` binds missing workers in the reviewed revision and keeps integration scenarios on the parent. Legacy drafts can supply missing edges with `--dependencies '{"search":[],"analysis":[],"api":["search","analysis"]}'`. An actual content edit still requires another review.

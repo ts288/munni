@@ -5,7 +5,7 @@ import type { TaskStatus, TerminalTab } from '../shared/types'
 import { containsPane } from '../shared/layout'
 import { WorkerGroup, WorkerNode } from './WorkerNode'
 import type { WorkNode } from '../shared/work'
-import { attention, nextAction, sessionsFor, testLevel } from '../shared/work'
+import { attention, implementationComplete, nextAction, sessionsFor, testLevel } from '../shared/work'
 import { Entry, type WorkProps } from './Activity'
 import { Icon, IconButton } from './icons'
 import { TreePlanActions } from './TreePlanActions'
@@ -372,6 +372,7 @@ export function TreeView(input: TreeProps) {
       <span>{props.reconnecting ? '터미널 서버에 연결 중…' : '터미널 서버 연결이 끊겼어요. 마지막으로 확인한 상태예요.'}</span>
       <button type="button" disabled={props.reconnecting} onClick={() => props.reconnect()}>서버 재연결</button>
     </div> : plan && <TreePlanActions key={plan.id + '.' + plan.revision} plan={plan} feedback={feedback}
+      completed={implementationComplete(plan, id => input.work.nodes.find(n => n.id === id)?.status)}
       sessions={props.sessions} connected={props.connected} open={props.open} />}
     overview={<>
       <p><b>{reasons.length ? 'Attention · ' + reasons.length : 'Next'}</b> {reasons[0] ??

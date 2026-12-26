@@ -170,6 +170,27 @@ test('Dev follows all terminal steps or root integration checks exactly once, in
   assert.equal(legacy.match(/Dev 환경 배포 및 테스트/g).length, 1)
   delete props.plan.dev
   assert.doesNotMatch(render(), /dev:root/)
+
+test('Tree disables implementation for finished tasks regardless of draft or pending tests and re-enables reopened work', () => {
+  const props = fixture()
+  const { plan, work } = props
+  props.sessions = [{ taskId: 'root', id: 'main', processStatus: 'running', agent: 'codex', agentState: 'idle' }]
+  work.nodes[1].status = 'completed'
+  for (const phase of plan.phases) if (!phase.taskId) phase.status = 'completed'
+  work.checks.push({ id: 'it', planTaskId: 'root', taskId: 'root', status: 'failed', level: 'integration' })
+  const render = () => renderToStaticMarkup(createElement(TreeView, props))
+  for (const status of ['confirmed', 'draft']) {
+    plan.status = status
+    const html = render()
+    assert.match(html, /구현 완료/)
+    assert.match(html, /<button[^>]+disabled=""[^>]+이미 구현이 완료된 계획이에요.*?계획대로 구현/s)
+  }
+  work.nodes[1].status = 'pending'
+  assert.match(render(), /<button type="button" class="preferred" title="현재 버전을 승인하고/)
+  work.nodes[1].status = 'completed'
+  plan.phases[1].status = 'pending'
+  assert.match(render(), /<button type="button" class="preferred" title="현재 버전을 승인하고/)
+})
 })
 
 test('the selected group scopes the Plan, Tests and PR list while keeping stable phase IDs', () => {

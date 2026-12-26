@@ -6,9 +6,9 @@ import { deliverFeedback, type treeFeedback } from './plan-feedback'
 
 type Action = 'revise' | 'implement'
 
-export function TreePlanActions({ plan, feedback, sessions, connected, open }: {
+export function TreePlanActions({ plan, feedback, sessions, connected, completed, open }: {
   plan: Plan; feedback: ReturnType<typeof treeFeedback>; sessions: TerminalSession[]
-  connected: boolean; open: (id: string) => void
+  connected: boolean; completed: boolean; open: (id: string) => void
 }) {
   const [recipient, setRecipient] = useState('')
   const [pending, setPending] = useState<Action>()
@@ -22,9 +22,10 @@ export function TreePlanActions({ plan, feedback, sessions, connected, open }: {
       agent?.agentState === 'waiting' ? '메인 터미널의 질문에 먼저 답해 주세요.' : ''
   const disabled = !connected || !agent || !!unavailable || !!pending || feedback.busy
   const remaining = !!feedback.count || feedback.draft
+  const confirming = !completed && confirm && remaining
 
   async function send(action: Action) {
-    if (disabled || !agent) return
+    if (disabled || !agent || (action === 'implement' && completed)) return
     setSent(undefined)
     setError('')
     if (action === 'implement' && remaining && !confirm) {
@@ -54,7 +55,7 @@ export function TreePlanActions({ plan, feedback, sessions, connected, open }: {
 
   return <div className="tree-plan-actions">
     <div className="tree-action-row" role="group" aria-label="메인 에이전트에게 요청">
-      <span>Rev. {plan.revision} · {plan.status === 'draft' ? '초안' : '확정'}</span>
+      <span title="계획 버전">Rev. {plan.revision} · {plan.status === 'draft' ? '초안' : '확정'}{completed && ' · 구현 완료'}</span>
       {main.length > 1 && <select aria-label="메인 에이전트" value={agent?.id ?? ''} disabled={!!pending}
         onChange={e => { setRecipient(e.target.value); setConfirm(false) }}>
         <option value="">메인 터미널 선택</option>
@@ -66,14 +67,14 @@ export function TreePlanActions({ plan, feedback, sessions, connected, open }: {
         <Icon name="context" />{pending === 'revise' ? '전달 중…' : '의견 반영 요청'}
         {!!feedback.count && <b>{feedback.count}</b>}
       </button>
-      {confirm && remaining && <button type="button" onClick={() => setConfirm(false)}>취소</button>}
-      <button type="button" className={remaining && !confirm ? '' : 'preferred'} disabled={disabled}
-        title="현재 버전을 승인하고 메인 에이전트에게 구현을 요청합니다" onClick={() => void send('implement')}>
+      {confirming && <button type="button" onClick={() => setConfirm(false)}>취소</button>}
+      <button type="button" className={completed || (remaining && !confirm) ? '' : 'preferred'} disabled={disabled || completed}
+        title={completed ? '이미 구현이 완료된 계획이에요.' : '현재 버전을 승인하고 메인 에이전트에게 구현을 요청합니다'} onClick={() => void send('implement')}>
         <Icon name="play" />{pending === 'implement' ? '전달 중…' :
-          confirm && remaining ? '의견 제외하고 구현' : '계획대로 구현'}
+          confirming ? '의견 제외하고 구현' : '계획대로 구현'}
       </button>
     </div>
-    {error ? <p role="alert">{error}</p> : confirm && remaining ?
+    {error ? <p role="alert">{error}</p> : confirming ?
       <p role="status">미전달 의견은 남겨두고 현재 계획대로 구현할까요?</p> :
       sent && <p role="status">{sent.label}
         <button type="button" className="text-action" onClick={() => open(sent.id)}>메인 터미널 열기</button>

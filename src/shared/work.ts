@@ -1,5 +1,5 @@
 import { hasPhaseDetail, type Plan, type PlanContent, type TestPlan, type WorkerPlan } from './plan'
-import type { TaskView, TerminalSession } from './types'
+import type { TaskStatus, TaskView, TerminalSession } from './types'
 
 export const noteKinds = ['discussion', 'decision', 'change', 'deviation', 'progress', 'question', 'approval'] as const
 export type NoteKind = typeof noteKinds[number]
@@ -78,6 +78,24 @@ export interface Work {
   events: Activity[]
   conversations?: Activity[]
   truncated: boolean
+}
+
+// Assigned phases follow their Task, even when a plan edit resets phase progress.
+export function unfinishedImplementation(plan: Plan, statusOf: (taskId: string) => TaskStatus | undefined) {
+  for (const phase of plan.phases) {
+    if ((phase.taskId ? statusOf(phase.taskId) : phase.status) !== 'completed') return phase.title
+  }
+  for (const worker of plan.workers) {
+    if (statusOf(worker.taskId) !== 'completed') return worker.role
+  }
+  if (plan.phases.length || plan.workers.length) return
+  const commits = plan.prs.flatMap(pr => pr.commits)
+  if (commits.length) return commits.find(c => c.status !== 'completed')?.message
+  if (statusOf(plan.taskId) !== 'completed') return plan.goal
+}
+
+export function implementationComplete(plan: Plan, statusOf: (taskId: string) => TaskStatus | undefined) {
+  return unfinishedImplementation(plan, statusOf) === undefined
 }
 
 export function testLevel(test: TestPlan) {
