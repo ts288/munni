@@ -1,4 +1,5 @@
 import type { Activity, Evidence, Note, TestReport, Work } from './work'
+import type { InboxCaller, InboxPage, Report } from './inbox'
 import type { Plan, TestPlan } from './plan'
 import type { WorkerExecution } from './worker-execution'
 import type {
@@ -25,6 +26,10 @@ export function checkServer(info: ServerInfo | undefined) {
 }
 
 export interface Methods {
+  'inbox.send': [InboxCaller & { text: string; key?: string }, Report]
+  'inbox.read': [InboxCaller & { unread?: boolean; after?: number }, InboxPage]
+  'inbox.wait': [InboxCaller & { timeout: number }, InboxPage]
+  'inbox.ack': [InboxCaller & { ids: number[] }, { acked: number[] }]
   'work.show': [{ taskId: string; since?: number; before?: number }, Work]
   'work.add': [Note, Activity]
   'work.evidence': [{ taskId: string; seq: number }, Evidence]
@@ -49,7 +54,8 @@ export interface Methods {
   'session.read': [{ sessionId: string }, string]
   'session.attach': [{ sessionId: string }, Attachment]
   'session.detach': [{ sessionId: string }, undefined]
-  'session.write': [{ sessionId: string; data: string }, undefined]
+  'session.composition': [{ sessionId: string; active: boolean }, undefined]
+  'session.write': [{ sessionId: string; data: string; fromSessionId?: string }, undefined]
   'session.resize': [{ sessionId: string; cols: number; rows: number; width: number; height: number }, undefined]
   'session.kill': [{ sessionId: string }, undefined]
   'layout.snapshot': [{ watch?: boolean }, LayoutSnapshot]

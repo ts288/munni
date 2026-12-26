@@ -103,6 +103,12 @@ export class Screens {
 
   input(id: string, input: TerminalInput) {
     const view = this.get(id)
+    if (input?.kind === 'composition') {
+      // Older servers have no automatic inbox wakes to suppress.
+      return this.client.request('session.composition', { sessionId: id, active: input.active }).catch(error => {
+        if (error.message !== 'Unknown terminal server method') throw error
+      })
+    }
     if (!input || !Number.isInteger(input.mods) || input.mods < 0 || input.mods > 7) throw new Error('Invalid modifiers')
     let data: string
     if (input.kind === 'wheel') {

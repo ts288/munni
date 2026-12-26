@@ -17,6 +17,9 @@ import { execution, type WorkerExecution } from '../shared/worker-execution'
 
 const historyLimit = 512 * 1024
 const historyChunkLimit = 4096
+// Ghostty sends SGR, URXVT or legacy mouse reports. A wheel tick can repeat
+// up to five reports in one write. None of these edits the agent's draft.
+const mouseReports = /^(?:\x1b\[(?:<\d+;\d+;\d+[Mm]|\d+;\d+;\d+M|M[ -\u07ff]{3})){1,5}$/u
 
 interface Session {
   restoring?: RestoreTarget
@@ -26,6 +29,7 @@ interface Session {
   activity?: AgentActivity
   shellActivity: ShellActivity
   draftInput?: boolean
+  composing?: Set<object>
   agentVersion: number
   implementationSentAt?: number
   pty: IPty
@@ -100,7 +104,8 @@ export class SessionManager {
   private readonly sessions = new Map<string, Session>()
 
   constructor(private readonly emit: (event: ServerEvent) => void,
-    private readonly onVerified?: (id: string, target: RestoreTarget) => void) {}
+    private readonly onVerified?: (id: string, target: RestoreTarget) => void,
+    private readonly onInput?: (id: string) => void) {}
 
   restoring(id: string) {
     return this.sessions.get(id)?.restoring
@@ -166,9 +171,10 @@ export class SessionManager {
     if (session && session.agentVersion === version) session.activity?.signal('seen')
   }
 
-  refreshAgents() {
+  refreshAgents(onlyId?: string) {
     let changed = false
     for (const session of this.sessions.values()) {
+      if (onlyId && session.info.id !== onlyId) continue
       const agent = session.info.processStatus === 'running' ? foregroundAgent(session.pty) : undefined
       // A failed CLI launch may fall back to the login shell before the
       // first poll. Don't reserve that shell for a future unrelated CLI.
@@ -355,18 +361,54 @@ export class SessionManager {
     if (implementation && session.implementationSentAt && Date.now() - session.implementationSentAt < 3000) {
       throw new Error('Implementation request already sent. Wait for the main agent to respond.')
     }
-    if (session.draftInput) throw new Error(`Finish the current input in the ${recipient} terminal first.`)
+    if (session.draftInput || session.composing?.size) throw new Error(`Finish the current input in the ${recipient} terminal first.`)
     this.write(id, '\x1b[200~' + prompt + '\x1b[201~\r')
     // Reject a second dispatch even before the CLI redraws or emits its first hook.
     if (recipient === 'worker') session.activity?.signal('submit')
     if (implementation) session.implementationSentAt = Date.now()
   }
 
+  // IME pre-edit text lives in the renderer until it is committed. Track
+  // only the composing clients, never the contents of their drafts.
+  composition(id: string, client: object, active: boolean) {
+    const session = this.sessions.get(id)
+    if (!session) return
+    if (active) (session.composing ??= new Set()).add(client)
+    else session.composing?.delete(client)
+  }
+
+  wakeInbox(taskId: string) {
+    // A Task can be attached to multiple terminals. Never guess a recipient
+    // or paste into a shell, an approval, a live turn or an unfinished draft.
+    const candidates = this.list().filter(s => s.taskId === taskId && this.foreground(s.id))
+    if (candidates.length !== 1) return
+    const session = this.get(candidates[0].id)
+    const { info, screen } = session
+    this.refreshAgents(info.id)
+    const { agent, activity } = session
+    if (!agent || !activity || session.restoring || session.draftInput || session.composing?.size ||
+        info.cols * info.rows > 50000) return
+    if (activity.settling) return 'settling'
+    if ((activity.state !== 'idle' && activity.state !== 'done') ||
+        titleCue(agent, screen.title()) || screenCue(screen.frame()) !== 'ready') return
+    this.sendReview(info.id, taskId, '<munni>하위 Task 보고가 도착했어요. munni inbox read --unread --json 으로 조회하고 처리한 ID만 munni inbox ack 로 확인해 주세요.</munni>')
+    return 'sent'
+  }
+
   write(id: string, data: string) {
     const session = this.get(id)
     if (typeof data !== 'string') throw new Error('Expected terminal input as text')
     if (session.info.processStatus !== 'running') throw new Error('Terminal process has exited')
+    if (mouseReports.test(data)) {
+      session.pty.write(data)
+      return
+    }
     const typed = !!data && !/^\x1b\[[IO]$/.test(data)
+    // Capture a first draft even if the foreground poll hasn't run yet.
+    if (typed && !session.agent) {
+      const agent = this.foreground(id)
+      if (agent) this.track(session, agent)
+    }
     const retry = typed && session.codexResume?.userInput(data, session.sequence)
     session.pty.write(data)
     if (session.agent) {
@@ -375,6 +417,7 @@ export class SessionManager {
     }
     if (session.activity) session.activity.input(data)
     else session.shellActivity.input(data)
+    if (typed) this.onInput?.(id)
   }
 
   resize(id: string, cols: number, rows: number, width: number, height: number) {

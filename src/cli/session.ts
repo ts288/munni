@@ -1,4 +1,5 @@
 import { stripVTControlCharacters } from 'node:util'
+import { activitySessionId } from './caller'
 import { boolean, maxInput, parse, pathOption, readInput, request, string, UsageError } from './common'
 
 const usage = {
@@ -81,13 +82,13 @@ export async function sessionCommand(command: string | undefined, rest: string[]
       const input = values.stdin ? await readInput() : argument
       if (Buffer.byteLength(input) > maxInput) throw new UsageError('Input exceeds 512 KiB')
       const data = values.paste ? `\x1b[200~${input}\x1b[201~` : input
-      await request('session.write', { sessionId, data: values.enter ? data + '\r' : data })
+      await request('session.write', { sessionId, data: values.enter ? data + '\r' : data, fromSessionId: await activitySessionId() })
       break
     }
     case 'key': {
       const data = keys.get(argument.toLowerCase())
       if (!data) throw new UsageError(`Unsupported key: ${argument}`)
-      await request('session.write', { sessionId, data })
+      await request('session.write', { sessionId, data, fromSessionId: await activitySessionId() })
       break
     }
     case 'read': {

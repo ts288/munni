@@ -258,6 +258,7 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
           aria-label="Terminal input" autoCapitalize="off" autoComplete="off" spellCheck={false}
           onCompositionStart={event => {
             composing.current = true
+            send({ kind: 'composition', active: true })
             event.currentTarget.classList.add('composing')
           }}
           onInput={event => {
@@ -267,7 +268,11 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
             const element = event.currentTarget
             composing.current = false
             element.classList.remove('composing')
-            queueMicrotask(() => { if (!composing.current && element.isConnected) commitText(element) })
+            queueMicrotask(() => {
+              if (composing.current || !element.isConnected) return
+              commitText(element)
+              send({ kind: 'composition', active: false })
+            })
           }} />
         {frame && frame.total > frame.lines.length && frame.offset + frame.lines.length < frame.total &&
           <div className="vt-scroll" style={{ top: `${100 * frame.offset / frame.total}%`, height: `${100 * frame.lines.length / frame.total}%` }} />}

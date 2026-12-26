@@ -15,6 +15,8 @@ import { requestDevFix, requestReview, requestRevision, requestImplementation } 
 import { PlanStore } from './plan-store'
 import { SessionManager } from './session-manager'
 import { WorkStore } from './work-store'
+import { Inbox } from './inbox'
+import { InboxStore } from './inbox-store'
 import { TaskStore } from './task-store'
 import { WorkerChoices } from '../runtime/worker-choices'
 import { removeDevLink } from '../runtime/dev-link'
@@ -24,7 +26,9 @@ export function createTerminalServer(dataDirectory: string) {
   const clients = new Map<Socket, Set<string>>()
   const layoutViewers = new Set<Socket>()
   let stopping = false
+  let inbox: Inbox
   const emit = (event: ServerEvent) => {
+    if (!stopping) inbox?.changed(event)
     for (const [socket, attached] of clients) {
       if (event.event === 'session.output' && !attached.has(event.sessionId)) continue
       if (event.event === 'session.removed') attached.delete(event.sessionId)
@@ -58,7 +62,7 @@ export function createTerminalServer(dataDirectory: string) {
   }
   const sessions = new SessionManager(layoutEvent, (id, target) => {
     if (!stopping) agents.restoreVerified(id, target)
-  })
+  }, id => inbox.input(id))
   let agentTimer: NodeJS.Timeout | undefined
   function watchLayout(socket: Socket, watch: boolean) {
     if (watch) {
@@ -100,12 +104,20 @@ export function createTerminalServer(dataDirectory: string) {
   const conversations = new ConversationStore(dataDirectory)
   const layout = new Layout(sessions, tasks, layoutEvent, dataDirectory, conversations, plans)
   const agents = new AgentLinks(sessions, layout, tasks, conversations, () => layoutEvent({ event: 'layout.changed' }))
+  inbox = new Inbox(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), tasks, sessions, agents)
   const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations)
   const server = createServer(socket => {
     const attached = new Set<string>()
+    const composing = new Set<string>()
+    function endComposition(id: string) {
+      if (!composing.delete(id)) return
+      sessions.composition(id, socket, false)
+      if (!stopping && attached.has(id)) inbox.input(id)
+    }
     clients.set(socket, attached)
     socket.on('error', () => socket.destroy())
     socket.on('close', () => {
+      composing.forEach(endComposition)
       clients.delete(socket)
       watchLayout(socket, false)
     })
@@ -130,7 +142,10 @@ export function createTerminalServer(dataDirectory: string) {
           case 'layout.snapshot': {
             if (!layoutViewers.size) sessions.refreshAgents()
             if (request.params.watch !== undefined) watchLayout(socket, request.params.watch === true)
-            if (request.params.watch === false) attached.clear()
+            if (request.params.watch === false) {
+              composing.forEach(endComposition)
+              attached.clear()
+            }
             const snapshot = layout.snapshot()
             const pairing = request.params.watch === true ? agents.requests() : undefined
             for (const session of snapshot.sessions) {
@@ -221,6 +236,15 @@ export function createTerminalServer(dataDirectory: string) {
           case 'tab.close':
             workspaces.capture(request.params.tabId)
             return respond(layout.closeTab(request.params.tabId))
+          case 'inbox.send':
+            return respond(inbox.send(request.params, request.params.text, request.params.key))
+          case 'inbox.read':
+            return respond(inbox.read(request.params, request.params.unread, request.params.after))
+          case 'inbox.ack':
+            return respond(inbox.ack(request.params, request.params.ids))
+          case 'inbox.wait':
+            return inbox.wait(request.params, request.params.timeout, socket, respond,
+              error => sendMessage(socket, { id: request.id, ok: false, error: error.message }))
           case 'work.show':
             return respond(work.show(request.params.taskId, request.params.since, request.params.before))
           case 'work.add': {
@@ -349,6 +373,7 @@ export function createTerminalServer(dataDirectory: string) {
             try { conversations.removeTask(taskId) } catch (error) { console.error('Could not remove conversation links', error) }
             if (task.parentTaskId) work.track(task.parentTaskId, 'task', 'Removed · ' + task.title)
             try { work.remove(taskId) } catch (error) { console.error('Could not remove Task history', error) }
+            try { inbox.remove(taskId) } catch (error) { console.error('Could not remove Task reports', error) }
             // A failed cleanup cannot roll back the already committed Task deletion.
             try { plans.remove(taskId) } catch (error) { console.error('Could not remove Task plan', error) }
             try { removeDevLink(dataDirectory, taskId) } catch (error) { console.error('Could not remove Dev link', error) }
@@ -384,10 +409,31 @@ export function createTerminalServer(dataDirectory: string) {
             return respond(snapshot)
           }
           case 'session.detach':
+            endComposition(request.params.sessionId)
             attached.delete(request.params.sessionId)
             return respond()
-          case 'session.write':
-            return respond(sessions.write(request.params.sessionId, request.params.data))
+          case 'session.composition': {
+            const { sessionId, active } = request.params
+            if (!attached.has(sessionId) || typeof active !== 'boolean') throw new Error('Invalid terminal composition')
+            if (active) {
+              composing.add(sessionId)
+              sessions.composition(sessionId, socket, true)
+            } else endComposition(sessionId)
+            return respond()
+          }
+          case 'session.write': {
+            const { sessionId, data, fromSessionId } = request.params
+            if (fromSessionId && fromSessionId !== sessionId) {
+              const target = sessions.info(sessionId).taskId
+              let source = sessions.info(fromSessionId).taskId
+              while (source && target) {
+                source = tasks.get(source).parentTaskId ?? undefined
+                if (source === target) throw new Error('Use munni inbox send to report to a parent Task. Do not type into its terminal.')
+              }
+            }
+            sessions.write(sessionId, data)
+            return respond()
+          }
           case 'session.resize': {
             const { sessionId, cols, rows, width, height } = request.params
             return respond(sessions.resize(sessionId, cols, rows, width, height))
@@ -417,6 +463,7 @@ export function createTerminalServer(dataDirectory: string) {
     // the desktop client has disconnected and its polling timer is off.
     agents.prune()
     stopping = true
+    inbox.stop()
     server.close()
     for (const socket of clients.keys()) {
       if (socket === requester) socket.end()

@@ -134,7 +134,7 @@ export class AgentLinks {
 
   // Resolve the caller before a mutation. A hook or a confirmed pairing
   // also covers GUI actions and CLIs without a conversation environment.
-  caller(sessionId: string, link?: PaneLink, target?: string | null) {
+  caller(sessionId: string, link?: Pick<PaneLink, 'paneId' | 'agent'>, target?: string | null) {
     this.prune()
     const current = this.current(sessionId)
     if (link?.agent) {

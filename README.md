@@ -261,6 +261,23 @@ munni plan dispatch "$task" "$worker" --session "$session" --revision "$confirme
 
 Use the returned revision and worker IDs, and the session ID from launch. Reuse an existing terminal for the same worker. Dispatch only when the agent is ready for input. The server checks dependencies on both launch and dispatch. Mark the prerequisite Tasks completed after verifying their results. Dispatch sends the current plan verbatim, excluding revision history. Documents larger than 128 KiB use version-checked pages. Generic terminal splits and conversation resumes keep their existing behavior.
 
+### Worker reports
+
+Workers report to their immediate parent Task through its inbox. Run the first command in the worker terminal and the others in the parent terminal.
+
+```sh
+munni inbox send "Unit tests passed. See context event 42." --key rev3-unit-1 --json
+munni inbox wait --timeout 120 --json
+munni inbox read --unread --json
+munni inbox ack 7 8 --json  # use the IDs you processed
+```
+
+The server uses the calling terminal's current Task and stores reports in `work/inbox.json` in the Munni data directory. Send up to 8 KiB as text or via `--stdin`. Reusing a key for the same child and parent returns the original receipt for an identical report. Use a new key for new information. Reads and waits leave reports unread until explicitly acknowledged. After reconnection, read unread reports again. To review history, omit `--unread`. Pages contain up to 50 reports in ID order. When `more` is true, pass `--after ID` with the last returned ID or acknowledge the processed page and read unread reports again.
+
+An inbox wait returns the backlog immediately or subscribes over the Unix socket for up to 120 seconds by default (1–3600 seconds). A timeout returns `timedOut: true`. A waiting parent receives the report through the command result. Otherwise, Munni groups pending notifications and submits only a fixed `<munni>` notice to a single ready parent Codex or Claude terminal after three seconds of quiet. This notice can appear as a user message. Munni defers it during drafting, active work and approval prompts. If the destination is ambiguous, use the inbox directly. The CLI rejects `session send` and `session key` from a linked child to an ancestor. Initial plan dispatch and parent-to-worker corrections still use the worker terminal.
+
+### Plan content and revisions
+
 Write `phases[].implementation` as a single string with [reviewable sections](skills/munni-terminal/SKILL.md#implementation-reading-levels). Use `##` for Background, Current Behavior, Problems, Implementation and Acceptance Criteria as relevant. Use `###` for each problem or change and follow it with its key point. `#### 상세 구현` or `#### Implementation Details` folds technical paragraphs until the next heading. Keep outcomes and constraints visible outside it. Lists use one `- ` line per item. Munni renders this subset as text, with inline code in backticks. Review quotes still use exact offsets into the original string. Expand details before dragging a selection across them.
 
 Opening an older plan never rewrites its body. For long unstructured implementations with a phase summary and linked commit purposes, Plan shows those planned changes and the linked test expectations alongside the expandable original. Reauthoring the implementation through the CLI is a content edit and can reset progress and checks.

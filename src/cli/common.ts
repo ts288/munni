@@ -35,7 +35,10 @@ export async function request<M extends keyof Methods>(method: M, params: Method
             if (!legacy || !['session.list', 'session.read', 'session.write'].includes(method)) return reject(error)
             console.error('munni: ' + (error as Error).message)
           }
-          sendMessage(socket, { id: 1, method, params } as Request)
+          // Only a subscribed inbox wait may exceed the normal RPC timeout.
+          const command = { id: 1, method, params } as Request
+          if (command.method === 'inbox.wait') socket.setTimeout(command.params.timeout * 1000 + 5000)
+          sendMessage(socket, command)
           return
         }
         if (response.id !== 1) return

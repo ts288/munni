@@ -1,4 +1,5 @@
 import { contextCommand } from './context'
+import { inboxCommand } from './inbox'
 import { testCommand } from './test-results'
 import { UsageError } from './common'
 import { layoutCommand } from './layout'
@@ -8,13 +9,14 @@ import { taskCommand } from './task'
 
 async function main(args: string[]) {
   const [group, command, ...rest] = args
+  if (group === 'inbox') return inboxCommand(command, rest)
   if (group === 'context') return contextCommand(command, rest)
   if (group === 'test') return testCommand(command, rest)
   if (group === 'plan') return planCommand(command, rest)
   if (group === 'task') return taskCommand(command, rest)
   if (group === 'pane' || group === 'tab') return layoutCommand(group, command, rest)
   if (group === '--help' || !group) {
-    console.log('Usage: munni <session|task|plan|context|test|pane|tab> <command>\n\nRun munni <group> --help for commands.')
+    console.log('Usage: munni <session|task|plan|context|inbox|test|pane|tab> <command>\n\nRun munni <group> --help for commands.')
     return
   }
   if (group === 'session') return sessionCommand(command, rest)

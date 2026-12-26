@@ -150,6 +150,7 @@ export interface TerminalFrame {
 }
 
 export type TerminalInput =
+  | { kind: 'composition'; active: boolean }
   | { kind: 'key'; code: string; text: string; mods: number }
   | { kind: 'wheel'; delta: number; x: number; y: number; mods: number }
 
