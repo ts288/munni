@@ -1,11 +1,24 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import type { ServerSettings, Theme } from '../shared/types'
+import type { DesktopSettings } from '../shared/desktop-api'
+import type { Theme } from '../shared/types'
 import { IconButton } from './icons'
 import { loadPreference, savePreference } from './workspace'
 
 export function Settings() {
   const dialog = useRef<HTMLDialogElement>(null)
-  const [server, setServer] = useState<ServerSettings>()
+  const [settings, setSettings] = useState<DesktopSettings>()
+  const [changingCodex, setChangingCodex] = useState(false)
+  const [codexError, setCodexError] = useState('')
+  async function setCodexEnabled(enabled: boolean) {
+    setChangingCodex(true)
+    setCodexError('')
+    try {
+      const codex = await window.munni.settings.setCodexEnabled(enabled)
+      setSettings(current => current && { ...current, codex })
+    } catch (error) {
+      setCodexError('규칙을 변경하지 못했어요. ' + (error as Error).message)
+    } finally { setChangingCodex(false) }
+  }
   const [testing, setTesting] = useState(false)
   const [result, setResult] = useState('')
   async function testNotification(kind: 'done' | 'waiting') {
@@ -21,13 +34,17 @@ export function Settings() {
     savePreference('theme', theme)
     void window.munni.settings.setTheme(theme).catch(console.error)
   }, [theme])
-  useLayoutEffect(() => window.munni.settings.onOpen(setServer), [])
+  useLayoutEffect(() => window.munni.settings.onOpen(info => {
+    setCodexError('')
+    setSettings(info)
+  }), [])
   useLayoutEffect(() => {
-    if (server && !dialog.current?.open) dialog.current?.showModal()
-  }, [server])
+    if (settings && !dialog.current?.open) dialog.current?.showModal()
+  }, [settings])
 
-  if (!server) return null
-  return <dialog ref={dialog} className="settings-dialog" aria-labelledby="settings-title" onClose={() => setServer(undefined)}>
+  if (!settings) return null
+  const { codex } = settings
+  return <dialog ref={dialog} className="settings-dialog" aria-labelledby="settings-title" onClose={() => setSettings(undefined)}>
     <header>
       <h2 id="settings-title">Settings</h2>
       <IconButton icon="close" label="Close settings" onClick={() => dialog.current?.close()} />
@@ -44,13 +61,24 @@ export function Settings() {
     </div>
     <section className="notification-setting">
       <h3>터미널 알림</h3>
-      {server.notification && <p>{server.notification}</p>}
+      {settings.notification && <p>{settings.notification}</p>}
       <div>
         <button type="button" className="quiet-button" disabled={testing} onClick={() => void testNotification('done')}>완료 알림 테스트</button>
         <button type="button" className="quiet-button" disabled={testing} onClick={() => void testNotification('waiting')}>승인 요청 테스트</button>
       </div>
       {result && <p role="status">{result}</p>}
     </section>
-    <details><summary>{server.message}</summary><p>{server.detail}</p></details>
+    <section className="codex-setting">
+      <div>
+        <h3 id="codex-title">Codex 연동</h3>
+        <button type="button" role="switch" aria-checked={codex.enabled}
+          aria-labelledby="codex-title" aria-describedby="codex-description"
+          disabled={changingCodex || !!codex.error} onClick={() => void setCodexEnabled(!codex.enabled)} />
+      </div>
+      <p id="codex-description">모든 Codex 워크스페이스에서 munni 명령을 자동 허용합니다. 변경 후 실행 중인 Codex를 다시 시작해 주세요.</p>
+      {codex.enabled && <p>끄면 munni-all.rules만 삭제돼요. 다른 규칙은 그대로 유지돼요.</p>}
+      {(codex.error || codexError) && <p role="alert">{codex.error || codexError}</p>}
+    </section>
+    <details><summary>{settings.message}</summary><p>{settings.detail}</p></details>
   </dialog>
 }

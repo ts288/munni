@@ -8,9 +8,13 @@ import type {
   TaskChoice, TaskSummary, TerminalFrame, TerminalInput, Theme, WorkspaceResult,
 } from './types'
 
+export interface CodexStatus { enabled: boolean; error?: string }
+export interface DesktopSettings extends ServerSettings { codex: CodexStatus }
+
 export interface MunniApi {
   settings: {
-    onOpen(listener: (info: ServerSettings) => void): () => void
+    onOpen(listener: (info: DesktopSettings) => void): () => void
+    setCodexEnabled(enabled: boolean): Promise<CodexStatus>
     setTheme(theme: Theme): Promise<void>
     testNotification(kind: 'waiting' | 'done'): Promise<string>
     onNotificationError(listener: (message: string) => void): () => void

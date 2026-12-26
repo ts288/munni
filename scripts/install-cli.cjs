@@ -1,6 +1,7 @@
-const { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } = require('node:fs')
+const { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync } = require('node:fs')
 const { homedir } = require('node:os')
 const { delimiter, join } = require('node:path')
+const { allCommandsFile, allCommandsRule, codexHome, installRule } = require('../dist/runtime/main/codex-integration')
 
 const args = process.argv.slice(2)
 const [mode, scope] = args
@@ -16,16 +17,11 @@ if (args.length && !panes && !agents && !all) {
 const bin = join(homedir(), '.local', 'bin')
 const target = join(bin, 'munni')
 const source = realpathSync(join(__dirname, '../bin/munni'))
-const rulesDir = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'rules')
+const rulesDir = join(codexHome, 'rules')
 
 function installRules(filename, rules) {
   const file = join(rulesDir, filename)
-  if (existsSync(file)) {
-    if (readFileSync(file, 'utf8') !== rules) throw new Error('Different rules already exist at ' + file)
-  } else {
-    mkdirSync(rulesDir, { recursive: true, mode: 0o700 })
-    writeFileSync(file, rules, { flag: 'wx', mode: 0o600 })
-  }
+  installRule(file, rules)
   console.log('Codex rules installed at ' + file)
 }
 
@@ -53,9 +49,9 @@ try {
   }
   if (all) {
     console.warn('All Codex workspaces will be able to run every munni command without approval, including shell input, session termination and task deletion.')
-    installRules('munni-all.rules', 'prefix_rule(pattern=["munni"], decision="allow")\n')
+    installRules(allCommandsFile, allCommandsRule)
   } else if (panes || agents) {
-    if (existsSync(join(rulesDir, 'munni-all.rules'))) {
+    if (existsSync(join(rulesDir, allCommandsFile))) {
       console.warn('munni-all.rules still grants access to every munni command. Remove that file to narrow access.')
     }
     installRules('munni-panes.rules', readFileSync(join(__dirname, 'munni-panes.rules'), 'utf8'))

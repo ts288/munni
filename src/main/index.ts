@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ServerClient } from './server-client'
 import { serverSettings } from './server-settings'
+import { CodexIntegration } from './codex-integration'
 import { notificationLaunch, TerminalNotifications } from './notifications'
 
 const renderer = join(__dirname, '../../renderer')
@@ -35,6 +36,20 @@ if (app.isPackaged && existsSync(profile)) {
 let window: BrowserWindow | undefined
 let pendingPane: string | undefined
 let watchingLayout = false
+
+// Enabling the rule always requires a native prompt, even when requested by Settings.
+const codex = new CodexIntegration(app.getPath('userData'), () => {
+  const options: Electron.MessageBoxSyncOptions = {
+    type: 'question', title: 'Codex 연동',
+    message: 'Codex가 모든 munni 명령을 승인 없이 실행하도록 허용할까요?',
+    detail: [
+      '이 계정의 모든 Codex 워크스페이스에 적용돼요. Codex가 다른 터미널의 출력을 읽고 명령을 실행하거나, 세션을 종료하고 Task를 삭제할 수 있어요.',
+      '설정에서 언제든 변경할 수 있어요. 이미 실행 중인 Codex는 다시 시작해야 적용돼요.',
+    ].join('\n\n'),
+    buttons: ['허용하기', '나중에'], defaultId: 1, cancelId: 1, noLink: true,
+  }
+  return (window ? dialog.showMessageBoxSync(window, options) : dialog.showMessageBoxSync(options)) === 0
+})
 
 function focusNotificationPane() {
   // The server only broadcasts layout.focus to subscribed renderers.
@@ -103,7 +118,7 @@ function showSettings() {
   }
   if (window.isMinimized()) window.restore()
   if (!window.isVisible()) window.show()
-  publish('settings:open', { ...serverSettings(client.status), notification: notifications.status })
+  publish('settings:open', { ...serverSettings(client.status), notification: notifications.status, codex: codex.status() })
 }
 
 function installMenu() {
@@ -223,6 +238,7 @@ function start(launchInfo?: unknown) {
       if (!selection.canceled) return selection.filePaths[0]
     }))
     handle('server:status', () => client.status)
+    handle('settings:codex', (enabled: boolean) => codex.setEnabled(enabled))
     handle('settings:test-notification', kind => notifications.test(kind))
     handle('settings:theme', (theme: unknown) => {
       if (theme !== 'light' && theme !== 'dark') throw new Error('Unknown theme')
@@ -234,7 +250,7 @@ function start(launchInfo?: unknown) {
       if (window && !window.isVisible() && !window.isMinimized()) window.show()
       if (pendingSettings) {
         pendingSettings = false
-        publish('settings:open', { ...serverSettings(client.status), notification: notifications.status })
+        showSettings()
       }
       focusNotificationPane()
       return app.isPackaged ? app.getName() : undefined
@@ -333,6 +349,10 @@ function start(launchInfo?: unknown) {
       if (typeof text !== 'string') throw new Error('Expected clipboard text')
       clipboard.writeText(text)
     })
+    try { codex.offerOnStartup() }
+    catch (error) {
+      dialog.showErrorBox('Codex 연동을 설정하지 못했어요', (error as Error).message + '\n설정에서 다시 시도할 수 있어요.')
+    }
     installMenu()
     if (isMac) app.on('activate', activateWindow)
     nativeTheme.themeSource = 'dark'

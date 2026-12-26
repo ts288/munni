@@ -260,10 +260,22 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
 .theme-sample.dark { background: #282c34; box-shadow: inset 5px 0 #181825; }
 .settings-dialog details { font-size: 12px; color: var(--subtle); padding: 16px 0; }
 .settings-dialog summary { cursor: pointer; }
-.notification-setting { border-bottom: 1px solid var(--line); padding: 16px 0; }
+.notification-setting, .codex-setting { border-bottom: 1px solid var(--line); padding: 16px 0; }
 .notification-setting > div { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .notification-setting button { padding: 6px 10px; font-size: 13px; }
-.notification-setting p { color: var(--subtle); font-size: 13px; line-height: 1.6; }
+.notification-setting p, .codex-setting p { color: var(--subtle); font-size: 13px; line-height: 1.6; }
+.codex-setting > div { display: flex; align-items: center; justify-content: space-between; }
+.codex-setting [role="alert"] { color: var(--danger); }
+.codex-setting [role="switch"] {
+  width: 40px; height: 24px; padding: 4px; border-radius: 12px;
+  background: var(--strip); box-shadow: inset 0 0 0 1px var(--border);
+}
+.codex-setting [role="switch"]::before {
+  content: ''; display: block; width: 16px; height: 16px; border-radius: 50%; background: var(--subtle);
+}
+.codex-setting [aria-checked="true"] { background: var(--accent); box-shadow: none; }
+.codex-setting [aria-checked="true"]::before { margin-left: auto; background: var(--on-accent); }
+.codex-setting [role="switch"]:focus-visible { outline-offset: 3px; }
 .settings-dialog p { margin-top: 10px; user-select: text; white-space: pre-line; overflow-wrap: anywhere; }
 .workspace-dialog { margin: auto; width: min(92vw, 480px); background: var(--active); color: var(--text);
   border: 1px solid var(--line); box-shadow: 0 12px 48px #0006; }

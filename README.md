@@ -76,6 +76,10 @@ Use `session send ID --enter` to submit text and Enter together in a single writ
 
 Start the installed `codex` directly in the target pane. Munni passes the session identity to the shell and leaves shell startup files and Codex arguments alone. If a shell from an older build still shows `codex: function` for the old Munni launcher in `whence -w codex`, use `command codex` in that shell.
 
+When the desktop app first finds a Codex home directory or a `codex` executable on PATH, it offers to allow every `munni` command. **허용하기** installs the same user-wide rule as `--codex-all` below. Any Codex workspace can then read terminal output, run commands in other sessions, end sessions and delete Tasks without prompting, subject to managed restrictions. Only allow this if you trust the `munni` executable on PATH. **나중에** leaves Codex unchanged and dismisses the prompt for this Munni profile.
+
+Use **Settings → Codex 연동** to change this choice. The switch reflects `$CODEX_HOME/rules/munni-all.rules` (default `~/.codex/rules/munni-all.rules`). Munni recognizes an existing CLI installation and only removes the unmodified standard file when you turn the switch off. Other rules remain active. Deleting the file manually also turns the switch off the next time Settings opens. Munni will not recreate it without consent. Restart running Codex clients after a change. New Munni terminals already have the bundled CLI on PATH.
+
 For Codex installations that restrict Unix sockets, review [the two pane rules](scripts/munni-panes.rules). To install both the CLI and these optional user-wide [Codex rules](https://developers.openai.com/codex/rules/), run this once in a regular terminal from a trusted checkout.
 
 ```sh

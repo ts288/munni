@@ -15,6 +15,7 @@ ipcRenderer.on('terminal:dirty', (_event, id: string) => {
 const api: MunniApi = {
   settings: {
     onOpen: listener => subscribe('settings:open', listener),
+    setCodexEnabled: enabled => ipcRenderer.invoke('settings:codex', enabled),
     setTheme: theme => ipcRenderer.invoke('settings:theme', theme),
     testNotification: kind => ipcRenderer.invoke('settings:test-notification', kind),
     onNotificationError: listener => subscribe('settings:notification-error', listener),
