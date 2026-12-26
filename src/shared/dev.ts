@@ -17,6 +17,7 @@ export interface DevInput {
   action: DevAction
   preview?: string
   initial?: string[]
+  redeploy?: boolean
   service?: string
   scenario?: number
   checked?: boolean
@@ -42,6 +43,7 @@ export interface DevStatus {
   label: string
   preview: string
   services: DevService[]
+  lastDeployment?: string[]
   retained: DevContainer[]
   checks: boolean[]
   logs?: { service: string; text: string }
@@ -88,8 +90,11 @@ export function parseDevPlan(raw: unknown): DevPlan {
   return { project, composeFile, services, scenarios: scenarios.map(s => text(s, 'scenarios')) }
 }
 
-export function deployTargets(services: DevService[], initial: string[] = []) {
-  return services.filter(s => s.change === 'unknown' ? initial.includes(s.name) : s.change !== 'same')
+export function deployTargets(services: DevService[], initial: string[] = [], redeploy?: string[]) {
+  const changed = services.filter(s => s.change === 'unknown' ? initial.includes(s.name) : s.change !== 'same')
+  if (changed.length || !redeploy?.length) return changed
+  const previous = services.filter(s => s.change === 'same' && redeploy.includes(s.name))
+  return previous.length === redeploy.length ? previous : []
 }
 
 export function readyForChecks(services: DevService[]) {

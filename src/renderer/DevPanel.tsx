@@ -48,7 +48,8 @@ function Preview({ plan, status, run, busy, deploying, requestFix, testWarnings 
   const [emptySelection, setEmptySelection] = useState(false)
   const { services, retained, checks, logs, preview, taskId, planId, revision } = status
   const firstBuilds = services.filter(s => s.change === 'unknown').map(s => s.name)
-  const targets = deployTargets(services, initial)
+  const targets = deployTargets(services, initial, status.lastDeployment)
+  const redeploy = targets.length > 0 && targets.every(s => s.change === 'same')
   const keep = [...services.filter(s => !targets.includes(s)), ...retained]
   const failures = services.filter(s => s.failure || s.health === 'unhealthy' || s.health === 'stopped')
   const send = (action: Omit<DevInput, 'taskId' | 'planId' | 'revision'>) => run({ taskId, planId, revision, ...action })
@@ -93,8 +94,8 @@ function Preview({ plan, status, run, busy, deploying, requestFix, testWarnings 
     <div className="dev-actions">
       <button className="primary-button" disabled={busy} onClick={() => {
         if (!targets.length) return setEmptySelection(true)
-        send({ action: 'deploy', preview, initial })
-      }}>{deploying ? '배포 중' : `배포 실행 (${targets.length})`}</button>
+        send({ action: 'deploy', preview, initial, redeploy })
+      }}>{deploying ? '배포 중' : readyForChecks(targets) ? '재배포' : `배포 실행 (${targets.length})`}</button>
       <button disabled={busy} onClick={() => send({ action: 'verify' })}>상태 재검증</button>
     </div>
     {emptySelection && !targets.length && <p role="status" className="dev-notice">

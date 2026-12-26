@@ -4,6 +4,7 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs'
 import { lstat, readdir, readFile, readlink, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { writeJson } from '../runtime/json-file'
 import { localContexts } from '../runtime/dev-link'
@@ -14,6 +15,7 @@ import {
 import type { Plan } from '../shared/plan'
 
 type Runner = (args: string[], cwd: string) => Promise<string>
+const deploymentTimeout = 900000
 const execute = promisify(execFile)
 const docker: Runner = async (args, cwd) => {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('COMPOSE_')))
@@ -21,7 +23,7 @@ const docker: Runner = async (args, cwd) => {
   if (process.platform === 'darwin') env.PATH = [env.PATH, '/usr/local/bin', '/opt/homebrew/bin',
     join(homedir(), '.docker', 'bin'), '/Applications/Docker.app/Contents/Resources/bin'].filter(Boolean).join(':')
   const { stdout } = await execute('docker', args, {
-    cwd, encoding: 'utf8', timeout: args.includes('build') || args.includes('up') ? 900000 : 30000,
+    cwd, encoding: 'utf8', timeout: args.includes('build') || args.includes('up') ? deploymentTimeout : 30000,
     maxBuffer: 16 * 1024 * 1024, env: { ...env, COMPOSE_REMOVE_ORPHANS: 'false' },
   })
   return stdout
@@ -43,6 +45,7 @@ interface SavedService {
 
 interface SavedProject {
   services: SavedService[]
+  lastDeployment?: { taskId: string; planId: string; names: string[] }
   manual?: { preview: string; checks: boolean[] }
 }
 
@@ -253,9 +256,13 @@ export class DevManager {
       })
       const retained = [...new Set(live.map(c => c.name))].sort().filter(name => !saved.some(s => s.name === name))
         .map(name => summarize(name, live))
-      const preview = digest([taskId, planId, revision, dev, inputs, identities(live), saved.map(s => s.build)])
+      const last = state.lastDeployment
+      // Older snapshots record individual builds, not which services ran together.
+      const lastDeployment = last?.taskId === taskId && last.planId === planId ? last.names : undefined
+      const preview = digest([taskId, planId, revision, dev, inputs, identities(live), saved.map(s => s.build),
+        ...(last ? [last] : [])])
       const checks = state.manual?.preview === preview ? state.manual.checks : dev.scenarios.map(() => false)
-      return { taskId, planId, revision, label: '', preview, services, retained, checks }
+      return { taskId, planId, revision, label: '', preview, services, retained, checks, lastDeployment }
     }
 
     let observed = await observe()
@@ -267,7 +274,8 @@ export class DevManager {
           input.initial.some(name => !status.services.some(s => s.name === name && s.change === 'unknown')))) {
         throw new Error('첫 빌드 대상을 확인해 주세요.')
       }
-      const targets = deployTargets(status.services, input.initial)
+      const targets = deployTargets(status.services, input.initial, input.redeploy === true ? status.lastDeployment : undefined)
+      const recreate = targets.every(s => s.change === 'same') ? ['--force-recreate'] : []
       if (!targets.length) status.notice = '빌드할 서비스가 없어요.'
       for (const { name } of targets) {
         const index = saved.findIndex(s => s.name === name)
@@ -283,7 +291,7 @@ export class DevManager {
           const beforeUp = await observe()
           if (present(beforeUp).preview !== status.preview) throw new Error('빌드 중 입력이나 컨테이너가 달라져 중단했어요.')
           await validate?.()
-          await command('기동', ...compose, 'up', '--detach', '--no-deps', '--no-build', '--pull', 'never', name)
+          await command('기동', ...compose, 'up', '--detach', '--no-deps', '--no-build', '--pull', 'never', ...recreate, name)
           const after = await observe()
           if (after.inputs[index] !== observed.inputs[index] || summarize(name, after.live).image !== image) {
             throw new Error('빌드 입력 또는 실행 이미지가 예상과 달라요.')
@@ -304,6 +312,39 @@ export class DevManager {
           break
         }
         writeJson(file, state)
+      }
+      const names = targets.map(s => s.name)
+      const deployed = () => status.services.filter(s => names.includes(s.name))
+      if (names.length && !status.notice && !deployed().some(s => s.failure)) {
+        state.lastDeployment = { taskId, planId, names }
+        writeJson(file, state)
+        status = present(observed)
+        // Start all selected services before waiting for health checks that can depend on one another.
+        const deadline = Date.now() + deploymentTimeout
+        let polled = false
+        const replaced = '기동 확인 중 컨테이너가 달라졌어요. 새 미리보기를 확인해 주세요.'
+        while (deployed().some(s => s.health === 'starting') &&
+            !deployed().some(s => s.health === 'stopped' || s.health === 'unhealthy')) {
+          if (Date.now() >= deadline) {
+            status.notice = '서비스 기동 확인 시간이 초과됐어요. 상태를 재검증해 주세요.'
+            break
+          }
+          await delay(1000)
+          polled = true
+          const live = await containers(project, command)
+          status = present({ inputs: observed.inputs, live })
+          if (identities(live) !== identities(observed.live)) {
+            status.notice = replaced
+            break
+          }
+        }
+        // Health checks can take minutes. Refresh build inputs once before
+        // offering another deployment, without hashing the tree on every poll.
+        if (polled) {
+          const latest = await observe()
+          const notice = identities(latest.live) !== identities(observed.live) ? replaced : status.notice
+          status = { ...present(latest), notice }
+        }
       }
     } else if (action === 'manual') {
       const { scenario, checked } = input

@@ -196,6 +196,64 @@ async function smoke() {
   assert.equal(await read(dev + ".getAttribute('aria-pressed')"), 'true')
   assert.equal(await read("document.querySelectorAll('[data-step^=\"dev:\"]').length"), 1)
   await until("document.querySelector('.detail-sidebar')?.textContent.includes('Docker Compose')")
+  // Exercise the actual button, IPC and native prompt without touching Git or Docker.
+  const { DevManager } = require('../dist/runtime/main/dev')
+  const deployments = [], warnings = []
+  let confirmStartup
+  const startup = new Promise(resolve => { confirmStartup = resolve })
+  require('../dist/runtime/runtime/group-git').requireIntegrated = async () => {}
+  DevManager.prototype.run = async (plan, input) => {
+    if (input.action === 'deploy') {
+      deployments.push(input)
+      await startup
+    }
+    const lastDeployment = deployments[0]?.initial
+    return { ...input, preview: 'smoke-' + deployments.length, label: '변경', checks: [], retained: [],
+      lastDeployment, services: ['api', 'worker', 'db'].map(name => ({
+        name, change: name === 'db' || lastDeployment ? 'same' : 'unknown', health: 'running',
+      })) }
+  }
+  dialog.showMessageBox = async (parent, options) => {
+    warnings.push(options)
+    return { response: warnings.length === 1 ? options.cancelId : 0 }
+  }
+  const worktree = join(dir, 'preview')
+  const draft = await request('plan.update', { taskId, plan: { ...preview,
+    tests: [...preview.tests, { ...preview.tests[0], id: 'title', name: 'Title', type: 'Unit', level: 'unit' }],
+    phases: [{ id: 'build', title: 'Build', dependsOn: [] }],
+    groups: [{ id: 'api', title: 'API', phaseIds: ['build'], repository: dir, worktree, branch: 'dev', base: 'main' }],
+    dev: { project: 'example', composeFile: join(dir, 'compose.yml'), services: ['api', 'worker', 'db'].map(name => ({ name, worktree })) },
+  } })
+  await request('plan.phaseStatus', { taskId, phaseId: 'build', status: 'completed', revision: draft.revision })
+  const deploy = "document.querySelector('.dev-actions .primary-button:not(:disabled)')"
+  await until("document.querySelector('.dev-panel')?.textContent.includes('미실행 · Flow')")
+  await until(deploy + ' !== null')
+  await read(deploy + '.click()')
+  await until("document.querySelector('.dev-panel')?.textContent.includes('하나 이상 선택')")
+  assert.equal(warnings.length, 0)
+  await read("[...document.querySelectorAll('.dev-panel button')].find(b => b.textContent.includes('모두 빌드에 포함')).click()")
+  await until(deploy + "?.textContent.includes('(2)')")
+  assert.equal(await read("document.querySelectorAll('.dev-panel article input:checked').length"), 2)
+  await read(deploy + '.click()')
+  await until("document.querySelector('.dev-panel')?.textContent.includes('배포를 취소했어요.')")
+  assert.equal(deployments.length, 0)
+  assert.match(warnings[0].detail, /미실행 · Flow/)
+  assert.match(warnings[0].detail, /단위 · 미실행 · Title/)
+  assert.equal(warnings[0].buttons[0], '그래도 배포하기')
+  assert.equal(warnings[0].cancelId, warnings[0].defaultId)
+  assert.equal(warnings[0].buttons[warnings[0].defaultId], '취소')
+  await read(deploy + '.click()')
+  await until("document.querySelector('.dev-actions .primary-button:disabled')?.textContent === '배포 중'")
+  confirmStartup()
+  await until(deploy + "?.textContent === '재배포'")
+  assert.equal(warnings.length, 2)
+  assert.equal(deployments.length, 1)
+  assert.deepEqual(deployments[0].initial, ['api', 'worker'])
+  await read(deploy + '.click()')
+  await until(deploy + "?.textContent === '재배포'")
+  assert.equal(warnings.length, 3)
+  assert.equal(deployments.length, 2)
+  assert.equal(deployments[1].redeploy, true)
   await read('window.munni.terminal.kill(' + JSON.stringify(after.sessions[0].id) + ')')
   await until("!!document.querySelector('.workspace-empty .primary-button:not(:disabled)')")
 }

@@ -49,6 +49,7 @@ function fixture(t) {
       return Object.values(live).map(i => i.id).join('\n')
     }
     if (args[0] === 'inspect') {
+      fake.onInspect?.()
       assert.deepEqual(args.slice(1, 4), ['--type', 'container', '--format'])
       assert.match(args[4], /\.Image/)
       assert.match(args[4], /with index \.State "Health"/)
@@ -291,7 +292,7 @@ test('a change during a first build blocks up and leaves the baseline unknown', 
 
 test('health changes do not cancel deployment, replacing an unrelated container stops remaining builds', async t => {
   const f = fixture(t)
-  f.onBuild = () => { f.live.api.health = 'starting' }
+  f.onBuild = () => { f.live.api.health = 'starting'; f.onBuild = undefined }
   const first = await f.deploy(['api', 'web'])
   assert.deepEqual(first.services.map(s => s.change), ['same', 'same'])
   f.events.length = 0
@@ -314,6 +315,109 @@ test('after reverting a failed edit, verify can confirm the last successful imag
   f.events.length = 0
   assert.equal((await f.run('verify')).label, '수동 확인 대기')
   assert.deepEqual(f.mutations(), [])
+})
+
+test('deployment waits for selected containers to leave starting and verifies the running image', async t => {
+  const f = fixture(t)
+  let checks = 0
+  f.onUp = () => {
+    f.live.api.health = 'starting'
+    f.onInspect = () => {
+      if (++checks === 2) f.live.api.health = 'healthy'
+    }
+  }
+  f.live.db.health = 'starting'
+  const result = await f.deploy(['api'])
+  assert.equal(checks, 3)
+  assert.equal(result.services[0].health, 'healthy')
+  assert.deepEqual(result.lastDeployment, ['api'])
+  assert.equal(result.services[1].change, 'unknown')
+  assert.deepEqual(f.mutations().map(args => args.at(-1)), ['api', 'api'])
+})
+
+test('edits made while a container starts take priority over redeploying the previous batch', async t => {
+  const f = fixture(t)
+  await f.deploy(['api', 'web'])
+  f.write('api/code', 'new api')
+  f.onUp = () => {
+    f.live.api.health = 'starting'
+    let polls = 0
+    f.onInspect = () => {
+      if (++polls === 2) {
+        f.write('web/code', 'edited while waiting')
+        f.live.api.health = 'healthy'
+      }
+    }
+  }
+  const status = await f.deploy()
+  assert.equal(status.label, '배포 필요')
+  assert.deepEqual(deployTargets(status.services, [], status.lastDeployment).map(s => s.name), ['web'])
+  assert.equal(status.preview, (await f.run()).preview)
+})
+
+test('explicit redeployment repeats only the latest batch, even after reopening, and prioritizes fresh edits', async t => {
+  const f = fixture(t)
+  await f.deploy(['api', 'web'])
+  f.write('api/code', 'changed')
+  await f.deploy()
+  f.restart()
+  const current = await f.run()
+  assert.deepEqual(current.lastDeployment, ['api'])
+  f.events.length = 0
+  await f.run('deploy', { preview: current.preview })
+  assert.deepEqual(f.mutations(), [])
+  const again = await f.run('deploy', { preview: current.preview, redeploy: true })
+  assert.deepEqual(f.mutations().map(args => args.at(-1)), ['api', 'api'])
+  assert.ok(f.mutations()[1].includes('--force-recreate'))
+  assert.ok(f.mutations()[1].includes('--no-deps'))
+  assert.notEqual(again.preview, current.preview)
+  f.write('web/code', 'next')
+  const stale = await f.run('deploy', { preview: again.preview, redeploy: true })
+  assert.match(stale.notice, /중단/)
+  assert.equal(f.mutations().length, 2)
+  assert.deepEqual(deployTargets(stale.services, [], stale.lastDeployment).map(s => s.name), ['web'])
+})
+
+test('legacy build records do not implicitly select all services for a forced restart', async t => {
+  const f = fixture(t)
+  await f.deploy(['api', 'web'])
+  const legacy = JSON.parse(f.saved())
+  delete legacy.lastDeployment
+  writeFileSync(join(f.data, 'dev', readdirSync(join(f.data, 'dev'))[0]), JSON.stringify(legacy))
+  f.restart()
+  f.events.length = 0
+  const status = await f.run()
+  assert.equal(status.lastDeployment, undefined)
+  await f.run('deploy', { preview: status.preview, redeploy: true })
+  assert.deepEqual(f.mutations(), [])
+})
+
+test('Dev panel shows progress only for deployment and offers redeployment only after readiness', async t => {
+  require('./helpers/register-renderer.cjs')
+  const { DevPanel } = require('../src/renderer/DevPanel')
+  const { createElement } = require('react')
+  const { renderToStaticMarkup } = require('react-dom/server')
+  const f = fixture(t)
+  const render = (status, props = {}) => renderToStaticMarkup(createElement(DevPanel, {
+    status, plan: f.plan, busy: false, requestFix: assert.fail, run: assert.fail, ...props,
+  }))
+  const first = await f.run()
+  assert.match(render(first, { busy: true, deploying: true }), /class="primary-button" disabled="">배포 중<\/button>/)
+  assert.doesNotMatch(render(first, { busy: true }), /배포 중|재배포/)
+  const done = await f.deploy(['api'])
+  assert.match(render(done), /빌드 및 기동 · api.*유지 · web, db, legacy.*class="primary-button">재배포<\/button>/s)
+  assert.deepEqual(deployTargets(done.services, ['web'], done.lastDeployment).map(s => s.name), ['web'])
+  for (const health of ['starting', 'unhealthy', 'healthy']) {
+    f.live.api.health = health
+    const html = render(await f.run())
+    assert.equal(html.includes('재배포'), health === 'healthy')
+  }
+  f.live.api.health = ''
+  assert.match(render(await f.run()), /재배포/)
+  f.fail = 'build'
+  const failed = await f.run('deploy', { preview: done.preview, redeploy: true })
+  assert.equal(failed.label, '배포 실패')
+  assert.doesNotMatch(render(failed), /재배포|배포 중/)
 })
 
 test('Dev panel renders an explicit preview and never triggers a deployment while rendering', async t => {
