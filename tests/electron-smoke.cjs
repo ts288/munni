@@ -1,11 +1,12 @@
 // Run with Electron on a desktop. Use a private profile, socket and PTY.
 const assert = require('node:assert/strict')
 const { once } = require('node:events')
-const { existsSync, mkdtempSync, readFileSync, rmSync } = require('node:fs')
-const { tmpdir } = require('node:os')
+const { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs')
+const { hostname, tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
-const { app, dialog, Menu } = require('electron')
+const { app, dialog, Menu, shell } = require('electron')
+const { pathToFileURL } = require('node:url')
 const { createTerminalServer } = require('../dist/runtime/server/service')
 const { runtimePaths } = require('../dist/runtime/runtime/paths')
 
@@ -68,6 +69,37 @@ async function smoke() {
   assert.equal(prompts.length, 2)
   const after = await read('window.munni.layout.snapshot()')
   assert.deepEqual(after.sessions.map(s => [s.id, s.pid]), before.sessions.map(s => [s.id, s.pid]))
+  // Exercise the PTY, native frame, renderer and IPC without launching another app.
+  const opened = []
+  shell.openExternal = async url => { opened.push(url) }
+  shell.openPath = async path => { opened.push(path); return '' }
+  const doc = join(dir, 'test file.png')
+  writeFileSync(doc, 'test')
+  const url = 'https://example.org/terminal'
+  const local = pathToFileURL(doc)
+  local.hostname = hostname()
+  const command = "printf '\\033[2J\\033[H\\033]8;;%s\\007Docs\\033]8;;\\007 %s\\n" +
+    "\\033[4;34m\\033]8;;%s\\007변경된 화면 보기\\033]8;;\\007\\033[0m\\n' " +
+    "'" + url + "' '" + pathToFileURL(doc).href + "' '" + local.href + "'\r"
+  const input = { kind: 'key', code: 'Text', text: command, mods: 0 }
+  await read('window.munni.terminal.input(' + JSON.stringify(after.sessions[0].id) + ', ' + JSON.stringify(input) + ')')
+  const links = "document.querySelectorAll('.vt-line [role=link]')"
+  await until(links + "[0]?.textContent === 'Docs' && " + links + '[1]?.title.startsWith("file:")')
+  await read(`getSelection().selectAllChildren(${links}[0]); ${links}[0].click(); getSelection().removeAllRanges()`)
+  assert.deepEqual(opened, [])
+  async function clickLink(element, expected) {
+    const point = await read(`(() => { const r = (${element}).getBoundingClientRect(); return { x: Math.round(r.x + 5), y: Math.round(r.y + 5) } })()`)
+    const count = opened.length
+    for (const type of ['mouseDown', 'mouseUp']) page.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 })
+    for (let i = 0; i < 40 && opened.length === count; i++) await delay(50)
+    assert.deepEqual(opened.slice(count), [expected])
+  }
+  await clickLink(links + '[0]', url)
+  await clickLink(links + '[1]', realpathSync(doc))
+  const imageLink = `[...${links}].find(el => el.textContent === '화')`
+  await until(`(${imageLink})?.title === ${JSON.stringify(local.href)}`)
+  await clickLink(imageLink, realpathSync(doc))
+  assert.equal(page.getURL(), 'munni://workspace/index.html')
   await read('window.munni.terminal.kill(' + JSON.stringify(after.sessions[0].id) + ')')
   await until("!!document.querySelector('.workspace-empty .primary-button:not(:disabled)')")
 }

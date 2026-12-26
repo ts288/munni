@@ -19,6 +19,7 @@ interface Props {
   onFocused: (stamp: number) => void
   onSelect: () => void
   onClose: () => void
+  report: (error: unknown) => void
 }
 
 const { clipboard, terminal: remote } = window.munni
@@ -32,27 +33,32 @@ function modifiers(event: { shiftKey: boolean; ctrlKey: boolean; altKey: boolean
   return +event.shiftKey | (+event.ctrlKey << 1) | (+event.altKey << 2)
 }
 
+function isLink(target: EventTarget): target is HTMLElement {
+  return target instanceof HTMLElement && target.role === 'link'
+}
+
 // Preserve the DOM (including text selections) for rows that didn't change.
 const Line = memo(function Line({ runs }: { runs: TextRun[] }) {
   const fill = isInputBackground(runs[0]?.bg) ? inputSurface : undefined
   return <div className="vt-line" style={{ backgroundColor: fill }}>
-    {runs.map(({ text, width, fg, bg, flags }, i) =>
-      <span key={i} style={{
+    {runs.map(({ text, width, fg, bg, flags, href }, i) =>
+      <span key={i} role={href ? 'link' : undefined} title={href}
+        tabIndex={href && href !== runs[i - 1]?.href ? 0 : undefined} style={{
         width: width * cellWidth, color: color(fg),
         backgroundColor: fill && isInputBackground(bg) ? undefined : color(bg, 'background'),
         fontWeight: flags & 1 ? 'bold' : undefined,
         fontStyle: flags & 2 ? 'italic' : undefined,
         opacity: flags & 4 ? 'var(--terminal-dim-opacity, .5)' : undefined,
-        textDecoration: [(flags & 0x700) && 'underline', (flags & 64) && 'line-through',
+        textDecorationLine: [(href || (flags & 0x700)) && 'underline', (flags & 64) && 'line-through',
           (flags & 128) && 'overline'].filter(Boolean).join(' '),
       }}>{text}</span>)}
   </div>
 }, (prev, next) => prev.runs.length === next.runs.length && prev.runs.every((run, i) => {
   const b = next.runs[i]
-  return run.text === b.text && run.width === b.width && run.fg === b.fg && run.bg === b.bg && run.flags === b.flags
+  return run.text === b.text && run.width === b.width && run.fg === b.fg && run.bg === b.bg && run.flags === b.flags && run.href === b.href
 }))
 
-export function TerminalView({ id, paneId, session, splitLabel, onSplit, active, visible, connected, focusRequest, onFirstFrame, onFocused, onSelect, onClose }: Props) {
+export function TerminalView({ id, paneId, session, splitLabel, onSplit, active, visible, connected, focusRequest, onFirstFrame, onFocused, onSelect, onClose, report }: Props) {
   const host = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const menu = useRef<HTMLDivElement>(null)
@@ -195,7 +201,17 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
     if (!visible) menu.current?.hidePopover()
   }, [visible])
 
+  function openLink(target: EventTarget) {
+    if (!isLink(target)) return false
+    void remote.openLink(id, target.title).catch(report)
+    return true
+  }
+
   function onKeyDown(event: React.KeyboardEvent) {
+    if (event.key === 'Enter' && openLink(event.target)) {
+      event.preventDefault()
+      return
+    }
     if (event.key === 'Escape' && menu.current?.matches(':popover-open')) {
       event.preventDefault()
       menu.current.hidePopover()
@@ -245,6 +261,9 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
     </div>
     <div className="terminal-body" onContextMenu={event => showContextMenu(event, menu.current!)}>
       <div className="terminal-surface" ref={host} style={{ ...terminalStyle, backgroundColor: frame && color(frame.background, 'background') }}
+        onClick={event => {
+          if (event.button === 0 && window.getSelection()?.isCollapsed) openLink(event.target)
+        }}
         onKeyDown={onKeyDown} onMouseUp={event => {
           if (event.button !== 0) return
           if (window.getSelection()?.isCollapsed) input.current?.focus()

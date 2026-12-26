@@ -510,6 +510,7 @@ export function App() {
               return Array.from(terminalPanes(page), ({ id, sessionId }) => {
                 const session = sessionById.get(sessionId)
                 return <TerminalView key={sessionId} paneId={id} id={sessionId} session={session}
+                  report={report}
                   splitLabel={page.kind === 'split' && session ? agentLabel(session, families) : undefined}
                   onSplit={direction => void createSession({ paneId: id, direction })}
                   active={selected === id} visible={visible} connected={connected && loaded}

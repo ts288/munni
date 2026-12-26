@@ -15,6 +15,8 @@ The desktop app starts the local terminal server. The server answers terminal qu
 
 Each attached view uses native libghostty-vt in Electron's main process for terminal state, scrollback, keyboard and wheel encoding. React draws the visible rows. If the start of the output stream has fallen out of the server's bounded history, the server sends a snapshot of the live terminal screen when possible. Older scrollback and inactive screen buffers may be unavailable.
 
+Click an underlined terminal link to open a web address in your browser or a supported local document in its default app. Hover to see the target of a labeled link (OSC 8). Dragging selects and copies text without opening the link. Relative file paths use the agent or terminal working directory. Line and column suffixes are stripped when opening a file. Executables and arbitrary app URL schemes are blocked.
+
 A **workspace** groups the terminals for one piece of work. Select **+** beside **workspaces** to create one with its first terminal. The **+** on the tab strip adds a tab using the lowest available number in that workspace. Right-click a terminal and choose **Split Right** or **Split Down** to open another session in the same tab. A split tab shows its session count and returns to its last focused pane. **Task details** follows the focused session.
 
 Drag a tab left or right to reorder it within the workspace. Split panes move together and the focused terminal stays selected. Press **Esc** during a drag to cancel. Munni remembers the tab order locally for each workspace.

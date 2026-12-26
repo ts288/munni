@@ -320,6 +320,8 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
   display: inline-block; vertical-align: top; text-align: center; letter-spacing: calc(var(--cell-width) - 1ch);
 }
 .vt-line span::selection { background: light-dark(#cbd9e3, #565e73); color: light-dark(var(--text), white); }
+.vt-line [role="link"] { cursor: pointer; text-underline-offset: 2px; }
+.vt-line [role="link"]:is(:hover, :focus-visible) { text-decoration-thickness: 2px; }
 .vt-input, .vt-cursor, .vt-scroll { position: absolute; pointer-events: none; }
 .vt-input {
   opacity: 0; width: 1px; height: var(--cell-height); padding: 0; border: 0; resize: none;

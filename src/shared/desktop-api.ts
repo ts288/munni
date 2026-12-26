@@ -48,6 +48,7 @@ export interface MunniApi {
     seen(sessionId: string, version: number): Promise<void>
     attach(sessionId: string): Promise<void>
     frame(sessionId: string): Promise<TerminalFrame>
+    openLink(sessionId: string, href: string): Promise<void>
     detach(sessionId: string): Promise<void>
     input(sessionId: string, input: TerminalInput): Promise<void>
     resize(sessionId: string, cols: number, rows: number, width: number, height: number): Promise<void>

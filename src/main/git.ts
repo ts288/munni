@@ -93,7 +93,7 @@ export async function readGit(directory: string, source: GitView['source'], limi
   return view
 }
 
-async function shellDirectory(session: TerminalSession) {
+export async function shellDirectory(session: TerminalSession) {
   if (!Number.isSafeInteger(session.pid) || session.pid <= 0) return
   try {
     if (process.platform === 'linux') return await readlink('/proc/' + session.pid + '/cwd')

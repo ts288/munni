@@ -53,6 +53,7 @@ const api: MunniApi = {
     attach: id => ipcRenderer.invoke('terminal:attach', id),
     detach: id => ipcRenderer.invoke('terminal:detach', id),
     frame: id => ipcRenderer.invoke('terminal:frame', id),
+    openLink: (id, href) => ipcRenderer.invoke('terminal:open-link', id, href),
     input: (id, input) => ipcRenderer.invoke('terminal:input', id, input),
     resize: (id, cols, rows, width, height) => ipcRenderer.invoke('terminal:resize', id, cols, rows, width, height),
     rename: (id, name) => ipcRenderer.invoke('terminal:rename', id, name),

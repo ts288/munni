@@ -2,6 +2,8 @@ import type { TerminalInput, TerminalOutput } from '../shared/types'
 import { Screen } from '../runtime/screen'
 import { cellHeight, cellWidth } from '../shared/terminal-metrics'
 import type { ServerClient } from './server-client'
+import { shellDirectory } from './git'
+import { localDocument, terminalLinks } from './terminal-links'
 
 interface View {
   screen: Screen
@@ -9,6 +11,7 @@ interface View {
   queued: TerminalOutput[]
   writing?: Promise<void>
   dirty: boolean
+  links?: ReturnType<typeof terminalLinks>
   error?: Error
 }
 
@@ -90,7 +93,24 @@ export class Screens {
   frame(id: string) {
     const view = this.get(id)
     view.dirty = false
-    return view.screen.frame()
+    const frame = view.screen.frame()
+    view.links = terminalLinks(frame)
+    return frame
+  }
+
+  async link(id: string, href: string) {
+    // IPC can only select a target from this terminal's last rendered frame.
+    const link = this.get(id).links?.get(href)
+    if (!link) throw new Error('This terminal link is no longer visible.')
+    if ('url' in link) return link
+    const file = await localDocument(link.file, async () => {
+      const session = (await this.client.request('session.list', undefined)).find(item => item.id === id)
+      if (!session) throw new Error('Terminal session unavailable.')
+      if (session.agentCwd) return session.agentCwd
+      const cwd = session.processStatus === 'running' ? await shellDirectory(session) : undefined
+      return cwd ?? session.initialCwd
+    })
+    return { file }
   }
 
   resize(sessionId: string, cols: number, rows: number, width: number, height: number) {

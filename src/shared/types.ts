@@ -133,6 +133,7 @@ export interface ConnectionState {
 
 export interface TextRun {
   text: string
+  href?: string
   width: number
   fg: number
   bg: number
@@ -141,6 +142,8 @@ export interface TextRun {
 
 export interface TerminalFrame {
   lines: TextRun[][]
+  /** Rows whose text continues on the next row without a newline. */
+  wraps?: number[]
   x: number
   y: number
   cursor: boolean

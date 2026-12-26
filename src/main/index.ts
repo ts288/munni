@@ -12,7 +12,7 @@ import { dataDirectory } from '../runtime/paths'
 import type { WorkerExecution } from '../shared/worker-execution'
 import { WorkerChoices } from '../runtime/worker-choices'
 import type { GitTarget } from '../shared/git'
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, MenuItem, nativeTheme, net, Notification, protocol } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, MenuItem, nativeTheme, net, Notification, protocol, shell } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -339,6 +339,12 @@ function start(launchInfo?: unknown) {
     handle<[string]>('terminal:attach', id => screens.attach(id))
     handle<[string]>('terminal:detach', id => screens.detach(id))
     handle<[string]>('terminal:frame', id => screens.frame(id))
+    handle<[string, string]>('terminal:open-link', async (id, href) => {
+      const link = await screens.link(id, href)
+      if ('url' in link) return shell.openExternal(link.url)
+      const error = await shell.openPath(link.file)
+      if (error) throw new Error(error)
+    })
     handle<[string, TerminalInput]>('terminal:input', (id, input) => screens.input(id, input))
     handle<[string, number, number, number, number]>('terminal:resize', (id, cols, rows, width, height) =>
       screens.resize(id, cols, rows, width, height))

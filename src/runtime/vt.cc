@@ -5,6 +5,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 
 // Server screens answer live PTY queries. View screens render and encode input.
 class Screen : public Napi::ObjectWrap<Screen> {
@@ -16,6 +17,7 @@ class Screen : public Napi::ObjectWrap<Screen> {
   GhosttyKeyEvent key{};
   GhosttyMouseEncoder mouse{};
   GhosttyMouseEvent wheel{};
+  bool renderLinks = false;
   std::string replies;
   // Match terminal-metrics.ts before the first renderer resize.
   GhosttySizeReportSize geometry{24, 80, 8, 20};
@@ -54,6 +56,7 @@ class Screen : public Napi::ObjectWrap<Screen> {
   static unsigned packed(GhosttyColorRgb c) { return (c.r << 16) | (c.g << 8) | c.b; }
 
   void configure(bool headless) {
+    renderLinks = !headless;
     check(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_USERDATA, this));
     check(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void*)reply));
     check(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES, (const void*)attributes));
@@ -154,13 +157,28 @@ class Screen : public Napi::ObjectWrap<Screen> {
     return Napi::String::New(args.Env(), replies);
   }
 
-  // Merge adjacent cells of the same style. Keep multibyte graphemes in
+  // OSC 8 labels need not contain the address. Use the VT's current grid so
+  // overwrites, reflow and scrolling update the target along with the label.
+  std::string hyperlink(unsigned x, unsigned y) {
+    GhosttyPoint point{};
+    point.tag = GHOSTTY_POINT_TAG_VIEWPORT;
+    point.value.coordinate.x = x;
+    point.value.coordinate.y = y;
+    GhosttyGridRef ref{};
+    if (ghostty_terminal_grid_ref(vt, point, &ref) != GHOSTTY_SUCCESS) return {};
+    uint8_t uri[8192];
+    size_t len = 0;
+    if (ghostty_grid_ref_hyperlink_uri(&ref, uri, sizeof(uri), &len) != GHOSTTY_SUCCESS) return {};
+    return std::string(reinterpret_cast<const char*>(uri), len);
+  }
+
+  // Merge adjacent cells of the same style and target. Keep multibyte graphemes in
   // their own grid slots so font fallback cannot shift following columns.
-  Napi::Array row(Napi::Env env, GhosttyColorRgb fg, GhosttyColorRgb bg) {
+  Napi::Array row(Napi::Env env, GhosttyColorRgb fg, GhosttyColorRgb bg, unsigned y, bool links) {
     check(ghostty_render_state_row_get(rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells));
     auto runs = Napi::Array::New(env);
     unsigned index = 0, width = 0, lastFg = 0, lastBg = 0, flags = 0;
-    std::string text;
+    std::string text, href;
     auto flush = [&]() {
       if (!width) return;
       auto run = Napi::Object::New(env);
@@ -169,17 +187,29 @@ class Screen : public Napi::ObjectWrap<Screen> {
       run.Set("fg", lastFg);
       run.Set("bg", lastBg);
       run.Set("flags", flags);
+      if (!href.empty()) run.Set("href", href);
       runs.Set(index++, run);
       width = 0;
       text.clear();
     };
+    unsigned column = 0;
     while (ghostty_render_state_row_cells_next(cells)) {
+      const auto x = column++;
       GhosttyCell cell{};
       GhosttyCellWide wide{};
       GhosttyStyle style{};
       check(ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &cell));
       check(ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide));
       if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) continue;
+      if (links) {
+        bool linked = false;
+        check(ghostty_cell_get(cell, GHOSTTY_CELL_DATA_HAS_HYPERLINK, &linked));
+        auto next = linked ? hyperlink(x, y) : std::string{};
+        if (next != href) {
+          flush();
+          href = std::move(next);
+        }
+      }
       check(ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style));
       GhosttyColorRgb ink{}, paper{};
       if (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &ink) != GHOSTTY_SUCCESS) ink = fg;
@@ -196,12 +226,16 @@ class Screen : public Napi::ObjectWrap<Screen> {
         result = ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &buf);
       }
       check(result);
-      if (buf.len > 1 || packed(ink) != lastFg || packed(paper) != lastBg || style.flags != flags) flush();
+      // A wide glyph that wraps with one cell left paints a blank, but it
+      // doesn't insert a space in the middle of a URL or file name.
+      const bool spacer = wide == GHOSTTY_CELL_WIDE_SPACER_HEAD;
+      if (spacer || buf.len > 1 || packed(ink) != lastFg || packed(paper) != lastBg || style.flags != flags) flush();
       lastFg = packed(ink);
       lastBg = packed(paper);
       flags = style.flags;
       width += wide == GHOSTTY_CELL_WIDE_WIDE ? 2 : 1;
-      if (buf.len) text.append(reinterpret_cast<char*>(buf.ptr), buf.len);
+      if (spacer) flush();
+      else if (buf.len) text.append(reinterpret_cast<char*>(buf.ptr), buf.len);
       else text += ' ';
       if (buf.len > 1) flush();
     }
@@ -228,13 +262,25 @@ class Screen : public Napi::ObjectWrap<Screen> {
     frame.Set("cursor", cursor.visible && cursor.viewport_has_value);
     frame.Set("background", packed(bg));
     auto lines = Napi::Array::New(env);
+    auto wraps = Napi::Array::New(env);
     check(ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &rows));
     unsigned y = 0;
     while (ghostty_render_state_row_iterator_next(rows)) {
       Napi::HandleScope scope(env);
-      lines.Set(y++, row(env, fg, bg));
+      bool links = false;
+      if (renderLinks) {
+        GhosttyRow raw{};
+        bool wrap = false;
+        check(ghostty_render_state_row_get(rows, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &raw));
+        check(ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP, &wrap));
+        check(ghostty_row_get(raw, GHOSTTY_ROW_DATA_HYPERLINK, &links));
+        if (wrap) wraps.Set(wraps.Length(), y);
+      }
+      lines.Set(y, row(env, fg, bg, y, links));
+      ++y;
     }
     frame.Set("lines", lines);
+    if (wraps.Length()) frame.Set("wraps", wraps);
     return frame;
   }
 
