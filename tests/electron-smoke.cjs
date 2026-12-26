@@ -5,7 +5,7 @@ const { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 const { hostname, tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
-const { app, dialog, Menu, shell } = require('electron')
+const { app, clipboard, dialog, Menu, shell } = require('electron')
 const { pathToFileURL } = require('node:url')
 const { createTerminalServer } = require('../dist/runtime/server/service')
 const { runtimePaths } = require('../dist/runtime/runtime/paths')
@@ -16,6 +16,81 @@ app.setPath('userData', dir)
 app.setPath('sessionData', dir)
 const service = createTerminalServer(dir)
 service.server.listen(runtimePaths().socket)
+
+// A real PTY client that expands a summary only on an exact SGR click.
+// Store reports in the private profile so the test can check drag ownership.
+function mouseClient() {
+  const log = __filename + '.log'
+  process.stdin.setRawMode(true)
+  process.stdout.write('\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[2J\x1b[H▸ Ran npm test\r\ncopy this text')
+  let received = ''
+  process.stdin.on('data', chunk => {
+    require('node:fs').appendFileSync(log, chunk)
+    received += chunk
+    if (received.includes('\x1b[<0;1;1M\x1b[<0;1;1m')) {
+      process.stdout.write('\x1b[H▾ Ran npm test\x1b[3;1HExpanded')
+      received = ''
+    }
+    if (chunk.includes(3)) {
+      process.stdout.write('\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[2J\x1b[Hplain text\r\n')
+      process.exit(0)
+    }
+  })
+}
+
+async function checkMouse(page, read, until, sessionId) {
+  const script = join(dir, 'mouse.cjs')
+  writeFileSync(script, '(' + mouseClient.toString() + ')()')
+  const input = text => read('window.munni.terminal.input(' + JSON.stringify(sessionId) + ', ' +
+    JSON.stringify({ kind: 'key', code: 'Text', text, mods: 0 }) + ')')
+  const copies = []
+  clipboard.writeText = text => { copies.push(text) }
+  await input('node "$MUNNI_RUNTIME_DIR/mouse.cjs"\r')
+  const surface = "document.querySelector('.terminal-surface')"
+  const toast = "document.querySelector('.terminal-copy-toast')"
+  await until(surface + ".textContent.includes('▸ Ran npm test')")
+  const { x, y } = await read('(' + surface + ').getBoundingClientRect().toJSON()')
+  const { cellWidth, cellHeight } = require('../dist/runtime/shared/terminal-metrics')
+  function mouse(type, col, row, modifiers = []) {
+    page.sendInputEvent({ type, x: Math.round(x + cellWidth * col + 1), y: Math.round(y + cellHeight * row + 5),
+      button: 'left', clickCount: 1, modifiers })
+  }
+  function drag(row, shift = false) {
+    const mods = shift ? ['shift'] : []
+    mouse('mouseDown', 0, row, mods)
+    mouse('mouseMove', 4, row, [...mods, 'leftButtonDown'])
+    mouse('mouseUp', 4, row, mods)
+  }
+  // On macOS a focused textarea with no caret loses Korean IME composition.
+  const hasCaret = "document.activeElement.matches('.vt-input') && getSelection().type === 'Caret'"
+  await read("document.querySelector('.vt-input').focus()")
+  assert.equal(await read(hasCaret), true, 'terminal starts with an insertion point')
+  mouse('mouseDown', 0, 0)
+  mouse('mouseUp', 0, 0)
+  await until(surface + ".textContent.includes('Expanded')")
+  assert.equal(await read(hasCaret), true, 'a reported click preserves the IME insertion point')
+  drag(1)
+  const reports = () => readFileSync(script + '.log', 'utf8')
+  for (let i = 0; i < 40 && !reports().includes('\x1b[<0;5;2m'); i++) await delay(25)
+  assert.ok(reports().includes('\x1b[<0;1;2M\x1b[<32;5;2M\x1b[<0;5;2m'), JSON.stringify(reports()))
+  assert.deepEqual(copies, [])
+  assert.equal(await read('!!' + toast), false)
+  const before = reports()
+  drag(1, true)
+  await until(toast + "?.textContent.includes('복사했어요')")
+  assert.deepEqual(copies, ['copy'])
+  assert.equal(reports(), before)
+  mouse('mouseDown', 2, 1)
+  mouse('mouseUp', 2, 1)
+  await until(hasCaret)
+  assert.deepEqual(copies, ['copy'])
+  await input('\x03')
+  await until(surface + ".textContent.includes('plain text')")
+  drag(0)
+  await until(toast + "?.textContent.includes('복사했어요')")
+  await until('!' + toast)
+  assert.deepEqual(copies, ['copy', 'plai'])
+}
 
 async function smoke() {
   const prompts = []
@@ -100,6 +175,7 @@ async function smoke() {
   await until(`(${imageLink})?.title === ${JSON.stringify(local.href)}`)
   await clickLink(imageLink, realpathSync(doc))
   assert.equal(page.getURL(), 'munni://workspace/index.html')
+  await checkMouse(page, read, until, after.sessions[0].id)
   await read('window.munni.terminal.kill(' + JSON.stringify(after.sessions[0].id) + ')')
   await until("!!document.querySelector('.workspace-empty .primary-button:not(:disabled)')")
 }

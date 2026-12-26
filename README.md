@@ -13,7 +13,9 @@ Run `npm run package` to build the app for the current platform and architecture
 
 The desktop app starts the local terminal server. The server answers terminal queries using libghostty-vt even before a terminal is opened in the GUI. Close the window or quit the app with `⌘Q` to leave sessions running. Opening Munni again reconnects to the same processes and shows the last selected workspace, terminal or tree. The selected terminal receives keyboard focus when attached.
 
-Each attached view uses native libghostty-vt in Electron's main process for terminal state, scrollback, keyboard and wheel encoding. React draws the visible rows. If the start of the output stream has fallen out of the server's bounded history, the server sends a snapshot of the live terminal screen when possible. Older scrollback and inactive screen buffers may be unavailable.
+Each attached view uses native libghostty-vt in Electron's main process for terminal state, scrollback, keyboard and mouse encoding. React draws the visible rows. If the start of the output stream has fallen out of the server's bounded history, the server sends a snapshot of the live terminal screen when possible. Older scrollback and inactive screen buffers may be unavailable.
+
+Drag to select and copy text in a regular shell. Programs that enable mouse tracking receive clicks and any drag or hover events they request. In those programs, use **Shift + drag** to select and copy with Munni or **Shift + right-click** to open the terminal menu. A brief **복사했어요** toast confirms a successful copy.
 
 Click an underlined terminal link to open a web address in your browser or a supported local document in its default app. Hover to see the target of a labeled link (OSC 8). Dragging selects and copies text without opening the link. Relative file paths use the agent or terminal working directory. Line and column suffixes are stripped when opening a file. Executables and arbitrary app URL schemes are blocked.
 

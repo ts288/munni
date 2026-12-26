@@ -142,6 +142,8 @@ export interface TextRun {
 
 export interface TerminalFrame {
   lines: TextRun[][]
+  /** Absent in scrollback or when the foreground program has not requested reports. */
+  mouseTracking?: 'click' | 'drag' | 'motion'
   /** Rows whose text continues on the next row without a newline. */
   wraps?: number[]
   x: number
@@ -152,7 +154,18 @@ export interface TerminalFrame {
   offset: number
 }
 
+export type TerminalMouse = {
+  kind: 'mouse'
+  action: 'press' | 'release' | 'move'
+  /** DOM button number, or -1 for motion without a pressed button. */
+  button: -1 | 0 | 1 | 2
+  x: number
+  y: number
+  mods: number
+}
+
 export type TerminalInput =
+  | TerminalMouse
   | { kind: 'composition'; active: boolean }
   | { kind: 'key'; code: string; text: string; mods: number }
   | { kind: 'wheel'; delta: number; x: number; y: number; mods: number }

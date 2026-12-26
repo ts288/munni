@@ -1,6 +1,7 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { SplitDirection, TerminalFrame, TerminalInput, TerminalSession, TextRun } from '../shared/types'
+import type { SplitDirection, TerminalFrame, TerminalInput, TerminalMouse, TerminalSession, TextRun } from '../shared/types'
+import { Icon } from './icons'
 import { cellHeight, cellWidth, terminalFontSize } from '../shared/terminal-metrics'
 import { inputSurface, isInputBackground, terminalColor as color } from './terminal-colors'
 import { showContextMenu } from './workspace'
@@ -37,6 +38,11 @@ function isLink(target: EventTarget): target is HTMLElement {
   return target instanceof HTMLElement && target.role === 'link'
 }
 
+function position(event: React.PointerEvent<HTMLDivElement>) {
+  const rect = event.currentTarget.getBoundingClientRect()
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top, mods: modifiers(event) & ~1 }
+}
+
 // Preserve the DOM (including text selections) for rows that didn't change.
 const Line = memo(function Line({ runs }: { runs: TextRun[] }) {
   const fill = isInputBackground(runs[0]?.bg) ? inputSurface : undefined
@@ -67,9 +73,12 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
   const [ready, setReady] = useState(false)
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
+  const [copied, setCopied] = useState(0)
+  const pressed = useRef<{ pointerId: number; input: TerminalMouse } | null>(null)
   const exists = !!session
   const running = session?.processStatus === 'running'
   const interactive = connected && ready && running
+  const tracking = interactive && visible ? frame?.mouseTracking : undefined
 
   const [container] = useState(() => {
     const node = document.createElement('div')
@@ -180,16 +189,85 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
     if (visible && active && ((ready && frame) || error)) onFirstFrame?.()
   }, [visible, active, ready, !!frame, error, onFirstFrame])
 
-  function send(event: TerminalInput) {
+  const send = useCallback((event: TerminalInput) => {
     if (!interactive) return
     void remote.input(id, event).catch(error => setError(String(error)))
+  }, [id, interactive])
+
+  // Decide who owns the gesture on press. Holding Shift or starting on a
+  // link keeps the browser's text selection and Munni's link handling.
+  function pointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (!tracking || event.pointerType !== 'mouse' || pressed.current) return
+    const button = event.button
+    if (event.shiftKey) {
+      // Start selection at the pointer. Clearing ranges while the textarea
+      // is focused would also remove the caret macOS needs for composition.
+      const field = input.current
+      if (button === 0 && field && document.activeElement === field) {
+        field.blur()
+        window.getSelection()?.removeAllRanges()
+      }
+      return
+    }
+    if (button === 0 && isLink(event.target)) return
+    if (button !== 0 && button !== 1 && button !== 2) return
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    // Focus clears a prior drag selection and preserves an existing IME caret.
+    input.current?.focus()
+    const data: TerminalMouse = { kind: 'mouse', action: 'press', button, ...position(event) }
+    pressed.current = { pointerId: event.pointerId, input: data }
+    send(data)
+  }
+
+  function pointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    if (!tracking || event.pointerType !== 'mouse') return
+    const drag = pressed.current
+    if (drag) {
+      if (drag.pointerId !== event.pointerId || tracking === 'click') return
+      drag.input = { ...drag.input, action: 'move', ...position(event) }
+      send(drag.input)
+    } else if (tracking === 'motion' && !event.buttons && !event.shiftKey) {
+      send({ kind: 'mouse', action: 'move', button: -1, ...position(event) })
+    }
+  }
+
+  const release = useCallback((event?: React.PointerEvent<HTMLDivElement>) => {
+    const drag = pressed.current
+    if (!drag || (event && event.pointerId !== drag.pointerId)) return
+    pressed.current = null
+    send({ ...drag.input, ...(event?.type === 'pointerup' ? position(event) : {}), action: 'release' })
+  }, [send])
+
+  useLayoutEffect(() => {
+    if (!tracking) return
+    const cancel = () => release()
+    window.addEventListener('blur', cancel)
+    return () => {
+      window.removeEventListener('blur', cancel)
+      cancel()
+    }
+  }, [!!tracking, release])
+
+  useEffect(() => {
+    if (!copied) return
+    const timeout = window.setTimeout(() => setCopied(0), 1600)
+    return () => window.clearTimeout(timeout)
+  }, [copied])
+
+  function contextMenu(event: React.MouseEvent) {
+    if (tracking && event.button === 2 && !event.shiftKey && host.current?.contains(event.target as Node)) {
+      event.preventDefault()
+      return
+    }
+    showContextMenu(event, menu.current!)
   }
 
   function copy() {
     const selection = window.getSelection()
     if (!selection || !host.current?.contains(selection.anchorNode) || selection.isCollapsed) return
     const text = selection.toString().replace(/[ \t]+$/gm, '')
-    if (text) void clipboard.copy(text).catch(error => setError(String(error)))
+    if (text) void clipboard.copy(text).then(() => setCopied(n => n + 1)).catch(report)
   }
 
   function paste(text: string) {
@@ -259,8 +337,10 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
       <hr />
       <button type="button" className="delete-item" onClick={onClose} disabled={!connected}>End session</button>
     </div>
-    <div className="terminal-body" onContextMenu={event => showContextMenu(event, menu.current!)}>
+    <div className="terminal-body" onContextMenu={contextMenu}>
       <div className="terminal-surface" ref={host} style={{ ...terminalStyle, backgroundColor: frame && color(frame.background, 'background') }}
+        onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={release}
+        onPointerCancel={release} onLostPointerCapture={release}
         onClick={event => {
           if (event.button === 0 && window.getSelection()?.isCollapsed) openLink(event.target)
         }}
@@ -296,6 +376,9 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
         {frame && frame.total > frame.lines.length && frame.offset + frame.lines.length < frame.total &&
           <div className="vt-scroll" style={{ top: `${100 * frame.offset / frame.total}%`, height: `${100 * frame.lines.length / frame.total}%` }} />}
       </div>
+      {!!copied && visible && <div className="terminal-copy-toast" role="status">
+        <Icon name="check" />복사했어요
+      </div>}
       {connected && (!ready || error) && <div className="terminal-message">
         <span role={error ? 'alert' : undefined}>{error || (exists ? 'Attaching to terminal…' : 'Session unavailable')}</span>
         {error && exists && <button type="button" className="quiet-button" onClick={() => setAttempt(value => value + 1)}>Retry</button>}

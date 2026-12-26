@@ -131,7 +131,14 @@ export class Screens {
     }
     if (!input || !Number.isInteger(input.mods) || input.mods < 0 || input.mods > 7) throw new Error('Invalid modifiers')
     let data: string
-    if (input.kind === 'wheel') {
+    if (input.kind === 'mouse') {
+      const { action, button, x, y, mods } = input
+      if (!['press', 'release', 'move'].includes(action) || !Number.isInteger(button) ||
+          button < (action === 'move' ? -1 : 0) || button > 2 || ![x, y].every(Number.isFinite)) {
+        throw new Error('Invalid mouse input')
+      }
+      data = view.screen.pointer(action, button, x, y, mods)
+    } else if (input.kind === 'wheel') {
       const { delta, x, y, mods } = input
       if (!Number.isInteger(delta) || Math.abs(delta) > 100000 || ![x, y].every(Number.isFinite)) {
         throw new Error('Invalid wheel input')
@@ -143,7 +150,8 @@ export class Screens {
         (code !== 'Text' && code !== 'Paste' && text.length > 32)) throw new Error('Invalid key input')
       data = view.screen.input(code, text, mods)
     } else throw new Error('Invalid terminal input kind')
-    this.invalidate(id, view)
+    // Pointer reports do not change the viewport. PTY output will invalidate it.
+    if (input.kind !== 'mouse') this.invalidate(id, view)
     // Serialize each session independently so a later key cannot split a paste.
     if (!data) return Promise.resolve()
     const write = () => {

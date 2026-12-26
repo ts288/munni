@@ -16,7 +16,7 @@ class Screen : public Napi::ObjectWrap<Screen> {
   GhosttyKeyEncoder keyboard{};
   GhosttyKeyEvent key{};
   GhosttyMouseEncoder mouse{};
-  GhosttyMouseEvent wheel{};
+  GhosttyMouseEvent mouseEvent{};
   bool renderLinks = false;
   std::string replies;
   // Match terminal-metrics.ts before the first renderer resize.
@@ -78,7 +78,7 @@ class Screen : public Napi::ObjectWrap<Screen> {
 
   void release() {
     if (!vt) return;
-    if (wheel) ghostty_mouse_event_free(wheel);
+    if (mouseEvent) ghostty_mouse_event_free(mouseEvent);
     if (mouse) ghostty_mouse_encoder_free(mouse);
     if (key) ghostty_key_event_free(key);
     if (keyboard) ghostty_key_encoder_free(keyboard);
@@ -93,6 +93,12 @@ class Screen : public Napi::ObjectWrap<Screen> {
     GhosttyTerminalModeConfig config{id, false};
     check(ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_MODE, &config));
     return config.value;
+  }
+
+  bool tracksMouse(const GhosttyTerminalScrollbar& bar) {
+    bool tracking = false;
+    check(ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &tracking));
+    return tracking && bar.offset + bar.len >= bar.total;
   }
 
   void scroll(int delta, bool bottom = false) {
@@ -257,6 +263,10 @@ class Screen : public Napi::ObjectWrap<Screen> {
     check(ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar));
     frame.Set("offset", double(bar.offset));
     frame.Set("total", double(bar.total));
+    if (tracksMouse(bar)) {
+      frame.Set("mouseTracking", mode(GHOSTTY_MODE_MOUSE_EVENT_ANY) ? "motion" :
+        mode(GHOSTTY_MODE_MOUSE_EVENT_BUTTON) ? "drag" : "click");
+    }
     frame.Set("x", cursor.viewport_has_value ? int(cursor.viewport_x) : -1);
     frame.Set("y", cursor.viewport_has_value ? int(cursor.viewport_y) : -1);
     frame.Set("cursor", cursor.visible && cursor.viewport_has_value);
@@ -340,26 +350,52 @@ class Screen : public Napi::ObjectWrap<Screen> {
     return Napi::String::New(args.Env(), text);
   }
 
+  std::string mouseReport(GhosttyMouseAction action, GhosttyMouseButton button, float x, float y, int mods) {
+    check(ghostty_mouse_encoder_set_from_terminal(mouse, vt));
+    const bool pressed = button != GHOSTTY_MOUSE_BUTTON_UNKNOWN && action != GHOSTTY_MOUSE_ACTION_RELEASE;
+    check(ghostty_mouse_encoder_set(mouse, GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &pressed));
+    check(ghostty_mouse_event_set_action(mouseEvent, action));
+    if (button == GHOSTTY_MOUSE_BUTTON_UNKNOWN) check(ghostty_mouse_event_clear_button(mouseEvent));
+    else check(ghostty_mouse_event_set_button(mouseEvent, button));
+    check(ghostty_mouse_event_set_mods(mouseEvent, mods));
+    // Pointer capture also delivers drag releases outside the pane.
+    check(ghostty_mouse_event_set_position(mouseEvent, {
+      std::clamp(x, 0.f, float(geometry.columns * geometry.cell_width - 1)),
+      std::clamp(y, 0.f, float(geometry.rows * geometry.cell_height - 1))
+    }));
+    uint8_t buf[128];
+    size_t len = 0;
+    check(ghostty_mouse_encoder_encode(mouse, mouseEvent, buf, sizeof(buf), &len));
+    return std::string(reinterpret_cast<char*>(buf), len);
+  }
+
+  Napi::Value pointer(const Napi::CallbackInfo& args) {
+    const auto name = args[0].As<Napi::String>().Utf8Value();
+    int button = args[1].As<Napi::Number>().Int32Value();
+    int mods = args[4].As<Napi::Number>().Int32Value();
+    GhosttyTerminalScrollbar bar{};
+    check(ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar));
+    // The CLI may have exited or disabled mouse tracking since the last frame.
+    if (!tracksMouse(bar) || (mods & GHOSTTY_MODS_SHIFT)) return Napi::String::New(args.Env(), "");
+    const auto action = name == "press" ? GHOSTTY_MOUSE_ACTION_PRESS :
+      name == "release" ? GHOSTTY_MOUSE_ACTION_RELEASE : GHOSTTY_MOUSE_ACTION_MOTION;
+    const auto which = button == 0 ? GHOSTTY_MOUSE_BUTTON_LEFT : button == 1 ? GHOSTTY_MOUSE_BUTTON_MIDDLE :
+      button == 2 ? GHOSTTY_MOUSE_BUTTON_RIGHT : GHOSTTY_MOUSE_BUTTON_UNKNOWN;
+    return Napi::String::New(args.Env(), mouseReport(action, which,
+      args[2].As<Napi::Number>().FloatValue(), args[3].As<Napi::Number>().FloatValue(), mods));
+  }
+
   Napi::Value scrollWheel(const Napi::CallbackInfo& args) {
     int delta = args[0].As<Napi::Number>().Int32Value();
     int mods = args[3].As<Napi::Number>().Int32Value();
-    bool tracking = false;
     GhosttyTerminalScreen active{};
     GhosttyTerminalScrollbar bar{};
-    check(ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &tracking));
     check(ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &active));
     check(ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar));
     std::string report;
-    if (tracking && !(mods & GHOSTTY_MODS_SHIFT) && bar.offset + bar.len >= bar.total) {
-      check(ghostty_mouse_encoder_set_from_terminal(mouse, vt));
-      check(ghostty_mouse_event_set_action(wheel, GHOSTTY_MOUSE_ACTION_PRESS));
-      check(ghostty_mouse_event_set_button(wheel, delta < 0 ? GHOSTTY_MOUSE_BUTTON_FOUR : GHOSTTY_MOUSE_BUTTON_FIVE));
-      check(ghostty_mouse_event_set_mods(wheel, mods));
-      check(ghostty_mouse_event_set_position(wheel, {args[1].As<Napi::Number>().FloatValue(), args[2].As<Napi::Number>().FloatValue()}));
-      uint8_t buf[128];
-      size_t len = 0;
-      check(ghostty_mouse_encoder_encode(mouse, wheel, buf, sizeof(buf), &len));
-      report.assign(reinterpret_cast<char*>(buf), len);
+    if (tracksMouse(bar) && !(mods & GHOSTTY_MODS_SHIFT)) {
+      report = mouseReport(GHOSTTY_MOUSE_ACTION_PRESS, delta < 0 ? GHOSTTY_MOUSE_BUTTON_FOUR : GHOSTTY_MOUSE_BUTTON_FIVE,
+        args[1].As<Napi::Number>().FloatValue(), args[2].As<Napi::Number>().FloatValue(), mods);
     } else if (active == GHOSTTY_TERMINAL_SCREEN_PRIMARY) {
       scroll(delta);
     } else if (!(mods & GHOSTTY_MODS_SHIFT) && mode(GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL)) {
@@ -380,7 +416,9 @@ public:
       check(ghostty_key_encoder_new(nullptr, &keyboard));
       check(ghostty_key_event_new(nullptr, &key));
       check(ghostty_mouse_encoder_new(nullptr, &mouse));
-      check(ghostty_mouse_event_new(nullptr, &wheel));
+      check(ghostty_mouse_event_new(nullptr, &mouseEvent));
+      const bool trackCell = true;
+      check(ghostty_mouse_encoder_set(mouse, GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL, &trackCell));
       configure(args.Length() > 0 && args[0].ToBoolean().Value());
     } catch (...) {
       release();
@@ -395,7 +433,8 @@ public:
       InstanceMethod("write", &Screen::write), InstanceMethod("resize", &Screen::resize),
       InstanceMethod("snapshot", &Screen::snapshot), InstanceMethod("title", &Screen::title),
       InstanceMethod("frame", &Screen::frame), InstanceMethod("input", &Screen::input),
-      InstanceMethod("wheel", &Screen::scrollWheel), InstanceMethod("dispose", &Screen::dispose)
+      InstanceMethod("pointer", &Screen::pointer), InstanceMethod("wheel", &Screen::scrollWheel),
+      InstanceMethod("dispose", &Screen::dispose)
     }));
     return exports;
   }
