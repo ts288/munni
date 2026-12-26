@@ -1,0 +1,100 @@
+# Munni CLI
+
+[Munni](../README.md) · [All guides](../README.md#documentation)
+
+New shells inside Munni already have `munni` on PATH. Use the installer below if you want to run commands from an external terminal. Start the desktop app first so the local server is available.
+
+## Installation
+
+Build the CLI and link it into your user PATH from the repository root.
+
+```sh
+npm run build
+npm run cli:install
+munni session --help
+```
+
+The installer links `~/.local/bin/munni` to this checkout's `bin/munni` and leaves other installations intact. Keep the checkout in place. If needed, add `export PATH="$HOME/.local/bin:$PATH"` to your shell startup file and start a new shell. New Munni shells also receive the app's own `bin` directory. The command uses Node from PATH and connects to the same Unix socket as the desktop app. If you override `MUNNI_RUNTIME_DIR`, use the same absolute directory for both.
+
+## Sessions
+
+The following example creates a new shell, sends a command, reads its output and ends that shell.
+
+```sh
+munni session list --json
+id=$(munni session create --name backend --cwd "$PWD")
+munni session rename "$id" "API implementation"
+munni session send "$id" --enter 'printf "ready\n"'
+munni session read "$id" --lines 40
+munni session kill "$id"
+```
+
+Use `session send ID --enter` to submit text and Enter together in a single write. With `--paste --enter` the Enter follows the bracketed paste. Omitting `--enter` preserves the original input.
+
+`send` writes text as supplied and does not append Enter. Use `--stdin` for piped or redirected input and `--paste` for interactive programs that support bracketed paste. `read` returns a recent bounded history even when the desktop app is closed. Text mode strips common ANSI sequences and treats carriage returns as line boundaries. `--raw` retains the terminal control sequences within the selected output. For full-screen applications, use the terminal view to inspect the active screen.
+
+## Workspaces and panes
+
+The CLI uses `munni tab` to manage workspaces. The `--tab` option, `tabId` field and `MUNNI_TAB_ID` variable refer to a workspace ID.
+
+```sh
+munni pane current --json
+munni pane split --current --direction right --json --name "API worker"
+munni pane list --tab "$tab_id" --json
+munni pane focus "$pane_id"
+munni pane close "$pane_id"
+
+munni tab create --name "Review" --json
+munni tab rename "$tab_id" "Code review"
+munni tab list --task "$task_id" --json
+munni tab focus "$tab_id"
+munni tab close "$tab_id"
+```
+
+Run `munni pane --help` and `munni tab --help` for all options. Run `pane current` inside a Munni terminal. A running session with its view closed still returns its pane and Task IDs, with `"tabId": null`. Splitting requires an open view. From elsewhere, use `pane list` and pass an explicit `--pane ID` to split. The server resolves the current layout from `MUNNI_SESSION_ID`. The `MUNNI_PANE_ID`, `MUNNI_TAB_ID`, and `MUNNI_TASK_ID` values describe the placement at shell launch. General panes return `"taskId": null` in JSON.
+
+Splitting starts a separate PTY to the right, left, above, or below the target on the same page. Splits inherit the target session’s Task. Pass `--task ID` to start a child in the same workspace. A new workspace always starts unlinked unless `--task ID` is specified. The `tab list --task ID` filter matches any open pane in a workspace. The working directory is the explicit `--cwd`, the Task's effective directory, or the source pane's initial directory for a general split. A general workspace created from the CLI uses the caller's working directory. A missing or inaccessible chosen directory fails creation. Both create and split return the pane, workspace, session, and Task IDs with `--json`. Use the returned `sessionId` with `session send`, `key`, and `read`.
+
+The server holds open workspaces and layouts for its lifetime, including while the GUI is closed. The GUI restores that layout on reconnect and stores its own active selections and split sizes. CLI creation preserves the GUI's current selection. Use `pane focus` or `tab focus` to request selection in a connected GUI. With no open GUI window, the command reports that no request was delivered. `pane close` and `tab close` close views and leave the PTYs available. Use `session kill` to end a PTY and remove its pane.
+
+## Tasks
+
+Manage Tasks through the CLI. The project ID is the canonical absolute project directory. Select a session to view its Task in the right sidebar. Attaching or detaching keeps the pane, workspace and shell directory in place. Expand the Git panel’s worktree summary to compare the terminal launch directory with the Task directory. A manual Git connection affects only the view. Use `munni pane current --json` to compare `initialCwd`, `taskCwd` and the calling process’s `callerCwd`. Check the actual worktree and branch before editing.
+
+```sh
+parent=$(munni task create --project "$PWD" --title "Feature")
+child=$(munni task create --parent "$parent" --title "Implementation")
+session=$(munni session create --task "$child" --name "Implementation shell")
+munni task show "$child" --json
+# Use task.revision from the reviewed task show result.
+munni task update "$child" --status in_progress --revision "$task_revision" --json
+```
+
+Run `munni task --help` for list, show, create, update, attach, detach, and delete. An unqualified top-level creation uses a matching known project or the current directory for an empty Task store. Use `--project` to select a different or ambiguous project. `--cwd` assigns an existing directory, and `task update --inherit-cwd` restores inheritance.
+
+Task status updates require the Task revision. Keep the returned revision for the next update. A conflict requires reviewing the latest assignment. Earlier Task files load at revision 1.
+
+## Context
+
+The right panel remembers the selected section for each terminal and tree selection. **Context → All** shows user actions at the top and conversation summaries in chronological order. The agent writes a pair with `munni context turn TASK --question TEXT --answer TEXT [--action TEXT]`. The optional action is for the user. Older discussion summaries remain intact. Decisions and changes have separate filters.
+
+Workers publish change notes and questions through `munni context add`. `munni context show TASK --json` reads one goal family. Use `--since SEQ` for new events and `--before SEQ` to page through earlier entries. Reads never resolve requests. `munni context resolve TASK SEQ --summary TEXT` records a response to an open item without sending terminal input or changing agent permissions.
+
+## Worker reports
+
+Workers report to their immediate parent Task through its inbox. Run the first command in the worker terminal and the others in the parent terminal.
+
+```sh
+munni inbox send "Unit tests passed. See context event 42." --key rev3-unit-1 --json
+munni inbox wait --timeout 120 --json
+munni inbox read --unread --json
+munni inbox ack 7 8 --json  # use the IDs you processed
+```
+
+The server uses the calling terminal's current Task and stores reports in `work/inbox.json` in the Munni data directory. Send up to 8 KiB as text or via `--stdin`. Reusing a key for the same child and parent returns the original receipt for an identical report. Use a new key for new information. Reads and waits leave reports unread until explicitly acknowledged. After reconnection, read unread reports again. To review history, omit `--unread`. Pages contain up to 50 reports in ID order. When `more` is true, pass `--after ID` with the last returned ID or acknowledge the processed page and read unread reports again.
+
+An inbox wait returns the backlog immediately or subscribes over the Unix socket for up to 120 seconds by default (1–3600 seconds). A timeout returns `timedOut: true`. A waiting parent receives the report through the command result. Otherwise, Munni groups pending notifications and submits only a fixed `<munni>` notice to a single ready parent Codex or Claude terminal after three seconds of quiet. This notice can appear as a user message. Munni defers it during drafting, active work and approval prompts. If the destination is ambiguous, use the inbox directly. The CLI rejects `session send` and `session key` from a linked child to an ancestor. Initial plan dispatch and parent-to-worker corrections still use the worker terminal.
+
+## Plans and checks
+
+Use [implementation plans](implementation-plans.md) for revisions and worker dispatch, [Git worktrees](git-worktrees.md) for local integration and [testing](testing.md) for scenario commands. Run `munni <group> --help` to inspect an individual command group.

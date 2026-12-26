@@ -1,0 +1,71 @@
+# Workspaces and terminals
+
+[Munni](../README.md) · [All guides](../README.md#documentation)
+
+A **workspace** groups the terminals for one piece of work. Select **+** beside **workspaces** to create one with its first terminal. The **+** on the tab strip adds a tab using the lowest available number in that workspace. Right-click a terminal and choose **Split Right** or **Split Down** to open another session in the same tab. A split tab shows its session count and returns to its last focused pane. **Task details** follows the focused session.
+
+Drag a tab left or right to reorder it within the workspace. Split panes move together and the focused terminal stays selected. Press **Esc** during a drag to cancel. Munni remembers the tab order locally for each workspace.
+
+Each new worker launched through **계획대로 구현** gets its own tab in the parent workspace. Munni labels worker tabs by plan order, for example **02 · 노트 분석 추적**. Moving a tab keeps its number. Automatic labels fit in 15 characters including spaces and the middle dot. Plans can supply a short `phases[].tabTitle` (up to 10 characters for two-digit numbers). For older plans, Munni shortens the Task title as needed. Reconnecting uses the same naming rule. Hover over a tab to read the session name or right-click and choose **Rename** for a custom label.
+
+New general workspaces in the desktop app start in your home directory. Adding a terminal uses the workspace’s original terminal as the default for its Task and directory. Closing that view makes the first remaining terminal the default. Splits use the target pane's initial directory. Terminals linked to a Task use its effective working directory. Existing shells keep their own working directories.
+
+## Selecting text and opening links
+
+Drag to select and copy text in a regular shell. Programs that enable mouse tracking receive clicks and any drag or hover events they request. In those programs, use **Shift + drag** to select and copy with Munni or **Shift + right-click** to open the terminal menu. A brief **복사했어요** toast confirms a successful copy.
+
+Click an underlined terminal link to open a web address in your browser or a supported local document in its default app. Hover to see the target of a labeled link (OSC 8). Dragging selects and copies text without opening the link. Relative file paths use the agent or terminal working directory. Line and column suffixes are stripped when opening a file. Executables and arbitrary app URL schemes are blocked.
+
+Use **Settings…** (⌘, on macOS or Ctrl+, on Linux) to choose **Light** or **Dark**. The app remembers your choice. The workbench and all open terminals change colors together without restarting the shell.
+
+## Agents and notifications
+
+Select an agent in **Tree** or **Agents** to focus its terminal. Clicking a notification selects the originating workspace, tab and pane when the session is still running.
+
+**Agents** appears when a terminal runs `codex` or `claude` in the foreground. Select an entry to open that terminal, even if its workspace was closed. When the agent exits, the shell stays in its terminal tab and the entry disappears. The server checks the foreground process name every half second while the desktop app watches the layout. A wrapper that keeps its own process in the foreground can prevent detection.
+
+The sidebar uses hollow dots for idle terminals, yellow for running agents, red for input or permission requests and green for unread answers. A workspace prioritizes red, green, then yellow. Selecting a running agent leaves its yellow dot in place. Without a prompt submission hook, a spinner that disappears and leaves the input prompt ready for five seconds with no new answer returns to idle without a completion alert. The green dot clears as soon as the completed terminal is selected and visible in the focused app. Selecting the tree leaves the result unread. A reminder recorded with `context turn --action` appears in Context and lets the answer finish normally. Use `context add --kind question` or `--kind approval` for a blocker and resolve it when answered.
+
+While Munni is open, each transition to waiting or done triggers a desktop notification for that agent. Click the notification to focus the corresponding terminal. On macOS, keep one installed copy of Munni and update it in place. Multiple builds share the same bundle ID, so macOS may open a different copy on a click. Updated builds forward the notification ID to the running instance. Older builds and notifications created before this update lack this routing information.
+
+See [status detection](architecture.md#status-detection) and [notification troubleshooting](troubleshooting.md#notifications).
+
+## Closing a workspace or a terminal
+
+Right-click a workspace, tab or agent and choose **Rename** to edit its name independently. Press Enter to save or Escape to cancel. **Close** in the tab menu ends all sessions in that tab. **End session** in the terminal menu, **Delete session** in the sidebar and `⌘W` in a terminal end only that session. Munni asks for confirmation before ending an agent that is working or waiting for input or approval. Closing a split tab always prompts once for the group and lists any busy agents. **Delete workspace** and the workspace’s `×` leave the sessions running. Use `munni session list` to find all sessions, including detached shells.
+
+On macOS, `⌘W` ends the focused terminal session and moves focus to a neighboring pane, page, or workspace. A successful shell exit removes the session and pane. Closing the last pane closes its workspace. The app stays open when all workspaces are closed. Shells that exit with an error keep their output and exit status until you remove them.
+
+Explicit termination also signals jobs that belong to the same POSIX session and forcibly stops remaining jobs after 1.5 seconds. Processes that start their own POSIX session are independent. On Linux, job enumeration requires access to `/proc`.
+
+## Open a saved workspace
+
+Select the **workspaces** heading or use the **Saved workspaces** button on the empty screen. Search by title, path or Task ID. Each top-level Task has one entry. Its workers belong to that workspace.
+
+Use the panel icons in the **workspaces** and **task** headers to collapse each sidebar. Reopen a collapsed panel at the corresponding edge of the terminal toolbar, including in Tree view.
+
+- **Switch** returns to an open workspace without launching another agent.
+- **Restore** reopens the workspace with its terminal tabs, splits, tree and task details. Running terminals reconnect in place. For an ended main or worker session, Munni starts the linked Codex or Claude conversation in a fresh terminal. If a live shell has moved on to a different program, it stays intact and the conversation gets a separate terminal.
+- A Task without a recorded conversation opens with its existing plan, test records and context. For older Tasks with multiple possible conversations, use `/resume` to select one.
+
+Closing a workspace keeps its live processes and records its layout under `~/.local/share/munni/closed-workspaces/` (or the configured runtime directory). Each saved pane can include the Task, working directory and verified provider and conversation ID. No command history or terminal output is replayed. Quitting only the desktop app leaves the server and its sessions running. Reopening the app reconnects to the last visible workspaces.
+
+## Returning after a restart
+
+Quitting the GUI keeps the server and its terminals running. Reopening Munni reconnects to those same processes. A full server stop or reboot ends the processes. On the next launch, Munni restores the open layout with fresh shells. It resumes each linked Codex or Claude conversation once, using its saved ID, matching Task and working directory. Selecting a workspace during startup returns to its existing tab. The layout file contains no terminal output, commands or process IDs.
+
+See [agent integration](agent-integration.md) to link a conversation, or [workspace recovery](troubleshooting.md#workspace-recovery) if a saved layout fails to open.
+
+## Navigating the task tree
+
+- Switch between **Terminal**, **Tree** and **Panel** at the right end of the toolbar. **Panel** moves the current details into the center and keeps the live terminal on the right. Drag the divider to resize the terminal or collapse it to read the full document. Select **Terminal** to restore the original layout. A workspace remembers its selected view and terminal. Opening a worker with one live session takes you to that terminal, including a previously closed pane. Use the details icon to inspect it in place. If there are several matching sessions, pick one in the right panel.
+- In **Tree**, peers stay on one row at every scale. Use **−** and **+** to zoom, click the percentage for 100%, or select **Fit tree to view** to recenter and show the whole graph. Drag empty space or a task card to pan up to one scaled tree width left or right and one scaled tree height up or down. You can also scroll with two fingers or zoom around the pointer with a pinch or ⌘/Ctrl + mouse wheel. Only the graph scales. Munni remembers the zoom setting for each workspace and goal.
+- Tree displays a card for each planned implementation phase even before an agent has been assigned. Select a pending card to inspect its plan, tests and commits. Linking the phase to a child Task replaces that card with the assigned worker. Opening Tree never starts agents.
+- Select a task heading in **Plan** to collapse its implementation, tests and PRs together. Select an item in **Task order** to expand and jump to it. **Plan** and **Git** group commits by repository and PR title. Set `prs[].repository` in the plan. Older plans can use a scope beginning with `repository · `.
+- The tree shows goals, dependencies, parallel groups, progress and optional integration checks. Selecting a workspace restores its view. Only viewing the tree updates its local checkpoint. Expanding a change reveals the recorded reason, source terminal if available and attached evidence.
+
+Tree uses solid borders for execution status. Yellow indicates work in progress, red indicates a blocked task or a request for input or approval, and green indicates completion. A prompt temporarily takes priority over the saved progress. The card returns to its current status when the prompt clears.
+
+The selected card has a lighter background in dark mode and a darker background in light mode. If the terminal server disconnects, Tree keeps the last known task order and lets you inspect cached details. Use **서버 재연결** to reconnect in place or **터미널 재연결** on a card to return to its pane. For a closed agent with one saved conversation, the latter action resumes that conversation in a separate tab. Munni leaves existing shells untouched and does not send an implementation prompt.
+
+For plan feedback and worker assignments, see [implementation plans](implementation-plans.md).
