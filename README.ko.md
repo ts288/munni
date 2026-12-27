@@ -62,6 +62,8 @@ npm start
 2. 설치한 `codex` 또는 `claude`를 실행하세요. **Agents** 목록에서 에이전트를 선택하면 해당 터미널로 돌아갑니다.
 3. 새 워크스페이스에서 [예시 작업 트리](docs/getting-started.md#open-your-first-tree)를 열어 보세요. Codex에 계획 등록을 맡기려면 [Munni 스킬](docs/agent-integration.md#codex-skill)을 설치하세요.
 
+다른 앱을 쓰다가 **⌘ ⇧ Space**(Linux는 **Ctrl Shift Space**)를 누르면 [빠른 세션 창](docs/workspaces.md#quick-sessions)이 열립니다. 처음에는 워크스페이스를 선택해 Codex를 실행하고, 다음부터는 해당 워크스페이스의 마지막 대화를 이어갑니다. **⌘,** 설정에서 창 위치와 새 세션의 기본 에이전트를 고를 수 있습니다. **⌘ N**으로 새 세션을 열고 **⌘ Enter**로 메시지를 전송한 뒤 창을 숨길 수 있습니다. 답변 표시에는 [에이전트 훅](docs/agent-integration.md#restore-tasks-with-codex-or-claude-code)이 필요합니다.
+
 > [!IMPORTANT]
 > 처음 실행할 때 나오는 Codex 연동은 선택 사항입니다. **나중에**를 누르면 기존 설정을 유지합니다.
 > **허용하기**를 누르면 모든 Codex 워크스페이스에서 `munni` 명령을 자동으로 허용합니다. 다른 터미널의 출력 읽기, 명령 입력, 세션 종료, 작업 삭제까지 포함하므로 [허용 범위](docs/agent-integration.md#codex-inside-munni)를 먼저 확인하세요.

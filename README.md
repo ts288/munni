@@ -62,6 +62,8 @@ npm start
 2. Start an installed `codex` or `claude` CLI. Select its entry under **Agents** to return to the terminal.
 3. [Try a sample task tree](docs/getting-started.md#open-your-first-tree) in a fresh workspace or [set up the Codex skill](docs/agent-integration.md#codex-skill) to have Codex publish a plan.
 
+Press **⌘ Shift Space** (**Ctrl Shift Space** on Linux) from another app to open a [quick session](docs/workspaces.md#quick-sessions). Pick a workspace to start Codex. The shortcut returns to that workspace’s last quick conversation. Choose a window position and default agent in **Settings…** (**⌘,**). Press **⌘ N** for a new session or **⌘ Enter** to send a message and hide the window. Answers require the [agent hooks](docs/agent-integration.md#restore-tasks-with-codex-or-claude-code).
+
 > [!IMPORTANT]
 > The first-run Codex permission prompt is optional. Choose **나중에** (Later) to keep your settings.
 > **허용하기** (Allow) lets Codex run all `munni` commands across workspaces, including reading other terminals, sending input, ending sessions, and deleting Tasks. [Review the access options](docs/agent-integration.md#codex-inside-munni).

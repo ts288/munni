@@ -10,6 +10,22 @@ Each new worker launched through **계획대로 구현** gets its own tab in the
 
 New general workspaces in the desktop app start in your home directory. Adding a terminal uses the workspace’s original terminal as the default for its Task and directory. Closing that view makes the first remaining terminal the default. Splits use the target pane's initial directory. Terminals linked to a Task use its effective working directory. Existing shells keep their own working directories.
 
+## Quick sessions
+
+While Munni is running, press **⌘ Shift Space** from any app or click the lightning bolt beside **+** on the terminal strip. If another app owns the shortcut, the button and the **빠른 세션 열기** menu item still work. On Linux, use **Ctrl** in place of **⌘**.
+
+The first time, choose an open workspace with the arrow keys and **Enter**. Munni creates a normal terminal there and starts Codex. In **Settings…** (**⌘,**), choose Codex or Claude Code for future sessions.
+
+The quick window starts at 460 × 510 on the display under the pointer. Drag its header or resize it to keep that position and size until you quit Munni. Selecting a bottom-left, center or bottom-right preset in **Settings…** repositions the window and keeps your current size. Restarting Munni restores the default size at your saved preset.
+
+The quick window shows your messages, final Markdown answers and progress. Creating a quick session adds a terminal tab in the background. Your main window keeps its current workspace and tab. Select **본창에서 열기** to switch to the session in the main window and see logs, approve a request, finish a draft or sign in. Install and approve the [agent hooks](agent-integration.md#restore-tasks-with-codex-or-claude-code) to receive answers.
+
+- **Enter** sends the message. **Shift Enter** inserts a line break. **⌘ Enter** sends the message once and hides the window.
+- **Esc** closes only the quick window. The session continues, and any unsent text is discarded. On macOS, opening it over another app leaves that app active when you close it.
+- **⌘ N** opens the workspace picker for a fresh session. Each workspace remembers its last quick session. An ordinary tab leaves that choice intact. If the session ended or predates quick chat, the shortcut opens the picker again.
+
+After updating from an older terminal server, save active work before following the [server update instructions](troubleshooting.md#running-an-older-server). Stopping the server ends all running terminals.
+
 ## Selecting text and opening links
 
 Drag to select and copy text in a regular shell. Programs that enable mouse tracking receive clicks and any drag or hover events they request. In those programs, use **Shift + drag** to select and copy with Munni or **Shift + right-click** to open the terminal menu. A brief **복사했어요** toast confirms a successful copy.

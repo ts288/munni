@@ -256,6 +256,7 @@ async function smoke() {
   assert.equal(deployments[1].redeploy, true)
   await read('window.munni.terminal.kill(' + JSON.stringify(after.sessions[0].id) + ')')
   await until("!!document.querySelector('.workspace-empty .primary-button:not(:disabled)')")
+  await require('./helpers/quick-session.cjs')(win, read, until)
 }
 
 async function finish(error) {

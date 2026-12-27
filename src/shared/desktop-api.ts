@@ -1,3 +1,4 @@
+import type { QuickSettings, QuickSnapshot, QuickTarget, QuickSend } from './quick'
 import type { WorktreeApi } from './git'
 import type { Work, Evidence } from './work'
 import type { Plan, PlanReview, PlanTarget, TestRemoval } from './plan'
@@ -9,11 +10,23 @@ import type {
 } from './types'
 
 export interface CodexStatus { enabled: boolean; error?: string }
-export interface DesktopSettings extends ServerSettings { codex: CodexStatus }
+export interface DesktopSettings extends ServerSettings { codex: CodexStatus; quick: QuickSettings }
 
 export interface MunniApi {
+  quick: {
+    isWindow: boolean
+    create(tabId: string): Promise<PaneInfo>
+    show(target: QuickTarget): Promise<QuickSnapshot>
+    send(input: QuickSend): Promise<void>
+    onChanged(listener: (id: string) => void): () => void
+    open(): Promise<void>
+    shortcut(): Promise<string>
+    reveal(paneId?: string): Promise<void>
+    onOpen(listener: () => void): () => void
+  }
   settings: {
     onOpen(listener: (info: DesktopSettings) => void): () => void
+    setQuick(settings: QuickSettings): Promise<QuickSettings>
     setCodexEnabled(enabled: boolean): Promise<CodexStatus>
     setTheme(theme: Theme): Promise<void>
     testNotification(kind: 'waiting' | 'done'): Promise<string>

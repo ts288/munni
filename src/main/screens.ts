@@ -5,7 +5,14 @@ import type { ServerClient } from './server-client'
 import { shellDirectory } from './git'
 import { localDocument, terminalLinks } from './terminal-links'
 
+export type Display = 'main' | 'quick'
+type Size = [number, number, number, number]
+
 interface View {
+  displays: Set<Display>
+  sizes: Map<Display, Size>
+  attaching?: Promise<void>
+  composing?: Display
   screen: Screen
   sequence?: number
   queued: TerminalOutput[]
@@ -17,6 +24,7 @@ interface View {
 
 export class Screens {
   private readonly views = new Map<string, View>()
+  private focused: Display = 'main'
 
   constructor(private readonly client: ServerClient, private readonly notify: (id: string) => void) {}
 
@@ -65,12 +73,26 @@ export class Screens {
     this.invalidate(sessionId, view)
   }
 
-  async attach(sessionId: string) {
+  // Both windows render the same VT. Share the replay, output sequence and
+  // input queue, and release the server subscription only on the last detach.
+  async attach(sessionId: string, display: Display = 'main') {
     if (typeof sessionId !== 'string') throw new Error('Invalid session ID')
-    this.views.get(sessionId)?.screen.dispose()
+    const current = this.views.get(sessionId)
+    if (current && !current.error) {
+      current.displays.add(display)
+      return current.attaching
+    }
+    current?.screen.dispose()
     const screen = new Screen()
-    const view: View = { screen, queued: [], dirty: false }
+    const view: View = { screen, queued: [], dirty: false,
+      displays: new Set([display]), sizes: new Map() }
     this.views.set(sessionId, view)
+    view.attaching = this.replay(sessionId, view)
+    return view.attaching
+  }
+
+  private async replay(sessionId: string, view: View) {
+    const { screen } = view
     try {
       const snapshot = await this.client.request('session.attach', { sessionId })
       if (this.views.get(sessionId) !== view) return
@@ -85,7 +107,7 @@ export class Screens {
       for (const event of view.queued) this.output(event)
       view.queued.length = 0
     } catch (error) {
-      if (this.views.get(sessionId) === view) this.detach(sessionId)
+      if (this.views.get(sessionId) === view) this.release(sessionId, view)
       throw error
     }
   }
@@ -113,17 +135,45 @@ export class Screens {
     return { file }
   }
 
-  resize(sessionId: string, cols: number, rows: number, width: number, height: number) {
+  focus(display: Display) {
+    this.focused = display
+    for (const [id, view] of this.views) {
+      const size = view.sizes.get(display)
+      if (size && view.sizes.size > 1 && !view.error) {
+        void this.applySize(id, view, size).catch(error => console.warn('Could not resize terminal', error))
+      }
+    }
+  }
+
+  resize(sessionId: string, cols: number, rows: number, width: number, height: number, display: Display = 'main') {
     if (![cols, rows, width, height].every(Number.isSafeInteger)) throw new Error('Invalid terminal size')
-    const view = this.get(sessionId)
+    const view = this.views.get(sessionId)
+    if (!view?.displays.has(display)) return
+    // A hidden tab no longer participates in choosing the shared PTY size.
+    if (!cols && !rows) return this.forgetSize(sessionId, view, display)
+    const size: Size = [cols, rows, width, height]
+    view.sizes.set(display, size)
+    if (display === this.focused || !view.sizes.has(this.focused)) return this.applySize(sessionId, view, size)
+  }
+
+  private forgetSize(id: string, view: View, display: Display) {
+    if (!view.sizes.delete(display) || this.focused !== display || view.error) return
+    const other = view.sizes.values().next().value
+    if (other) return this.applySize(id, view, other)
+  }
+
+  private applySize(sessionId: string, view: View, [cols, rows, width, height]: Size) {
     view.screen.resize(cols, rows, width, height)
     this.invalidate(sessionId, view)
     return this.client.request('session.resize', { sessionId, cols, rows, width, height })
   }
 
-  input(id: string, input: TerminalInput) {
+  input(id: string, input: TerminalInput, display: Display = 'main') {
     const view = this.get(id)
+    if (!view.displays.has(display)) throw new Error('Terminal is not attached')
     if (input?.kind === 'composition') {
+      if (!input.active && view.composing && view.composing !== display) return Promise.resolve()
+      view.composing = input.active ? display : undefined
       // Older servers have no automatic inbox wakes to suppress.
       return this.client.request('session.composition', { sessionId: id, active: input.active }).catch(error => {
         if (error.message !== 'Unknown terminal server method') throw error
@@ -165,15 +215,30 @@ export class Screens {
     })
   }
 
-  detach(sessionId: string) {
+  detach(sessionId: string, display: Display = 'main') {
     const view = this.views.get(sessionId)
-    if (!view) return
+    if (!view?.displays.has(display)) return
+    if (view.composing === display && view.displays.size > 1 && !view.error) {
+      void this.input(sessionId, { kind: 'composition', active: false }, display).catch(() => {})
+    }
+    view.displays.delete(display)
+    if (view.displays.size) {
+      void this.forgetSize(sessionId, view, display)?.catch(() => {})
+      return
+    }
+    this.release(sessionId, view)
+  }
+
+  private release(sessionId: string, view: View) {
     this.views.delete(sessionId)
     view.screen.dispose()
     void this.client.request('session.detach', { sessionId }).catch(() => {})
   }
 
-  clear() {
-    for (const id of this.views.keys()) this.detach(id)
+  clear(display?: Display) {
+    for (const [id, view] of this.views) {
+      if (display) this.detach(id, display)
+      else this.release(id, view)
+    }
   }
 }

@@ -1,3 +1,4 @@
+import type { QuickSettings } from '../shared/quick'
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { DesktopSettings } from '../shared/desktop-api'
 import type { Theme } from '../shared/types'
@@ -7,6 +8,17 @@ import { loadPreference, savePreference } from './workspace'
 export function Settings() {
   const dialog = useRef<HTMLDialogElement>(null)
   const [settings, setSettings] = useState<DesktopSettings>()
+  const [saving, setSaving] = useState(false)
+  const [quickError, setQuickError] = useState('')
+  async function setQuick(input: QuickSettings) {
+    setSaving(true)
+    setQuickError('')
+    try {
+      const quick = await window.munni.settings.setQuick(input)
+      setSettings(current => current && { ...current, quick })
+    } catch (error) { setQuickError('빠른 세션 설정을 저장하지 못했어요. ' + (error as Error).message) }
+    finally { setSaving(false) }
+  }
   const [changingCodex, setChangingCodex] = useState(false)
   const [codexError, setCodexError] = useState('')
   async function setCodexEnabled(enabled: boolean) {
@@ -36,6 +48,7 @@ export function Settings() {
   }, [theme])
   useLayoutEffect(() => window.munni.settings.onOpen(info => {
     setCodexError('')
+    setQuickError('')
     setSettings(info)
   }), [])
   useLayoutEffect(() => {
@@ -43,7 +56,7 @@ export function Settings() {
   }, [settings])
 
   if (!settings) return null
-  const { codex } = settings
+  const { codex, quick } = settings
   return <dialog ref={dialog} className="settings-dialog" aria-labelledby="settings-title" onClose={() => setSettings(undefined)}>
     <header>
       <h2 id="settings-title">Settings</h2>
@@ -59,6 +72,23 @@ export function Settings() {
         </button>)}
       </div>
     </div>
+    <section className="quick-setting">
+      <h3>빠른 세션</h3>
+      <label>새 세션 기본 에이전트
+        <select disabled={saving} value={quick.agent}
+          onChange={e => void setQuick({ ...quick, agent: e.target.value === 'claude' ? 'claude' : 'codex' })}>
+          <option value="codex">Codex</option><option value="claude">Claude Code</option>
+        </select>
+      </label>
+      <div role="group" aria-label="빠른 세션 창 위치">
+        {(['bottom-left', 'bottom-center', 'bottom-right'] as const).map((position, i) =>
+          <button type="button" key={position} disabled={saving} aria-pressed={quick.position === position}
+            onClick={() => void setQuick({ ...quick, position })}>
+            <span aria-hidden="true" />{['하단 왼쪽', '하단 중앙', '하단 오른쪽'][i]}
+          </button>)}
+      </div>
+      {quickError && <p role="alert">{quickError}</p>}
+    </section>
     <section className="notification-setting">
       <h3>터미널 알림</h3>
       {settings.notification && <p>{settings.notification}</p>}

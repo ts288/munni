@@ -1,5 +1,5 @@
 import { compactTabName, containsPane, taskLabel, terminalPanes } from '../shared/layout'
-import type { AgentState, PaneTree, TerminalPage, TerminalSession, TerminalTab } from '../shared/types'
+import type { AgentState, LayoutSnapshot, PaneTree, TerminalPage, TerminalSession, TerminalTab } from '../shared/types'
 import type { Work } from '../shared/work'
 
 export function showContextMenu(event: React.MouseEvent, menu: HTMLElement) {
@@ -28,6 +28,16 @@ export function savePreference(key: string, value: unknown) {
 }
 
 export type Selection = { tabId: string; panes: Record<string, string> }
+
+// A server restart replaces session IDs. Match the saved pane inside the
+// same workspace, never an unrelated pane or the currently selected shell.
+export function quickSession(snapshot: LayoutSnapshot, target: { tabId: string; paneId: string }) {
+  const tab = snapshot.tabs.find(tab => tab.id === target.tabId)
+  if (!target.paneId || !tab) return
+  const leaf = tab.pages.flatMap(page => [...terminalPanes(page)]).find(pane => pane.id === target.paneId)
+  if (leaf) return snapshot.sessions.find(session => session.id === leaf.sessionId &&
+    session.paneId === leaf.id && session.processStatus === 'running')
+}
 
 export function agentLabel(session: TerminalSession, families: Map<string, Work>) {
   if (!session.agent || !session.taskId || !/^[1-9]\d*$/.test(session.name)) return session.name

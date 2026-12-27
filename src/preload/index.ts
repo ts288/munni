@@ -13,8 +13,20 @@ ipcRenderer.on('terminal:dirty', (_event, id: string) => {
 })
 
 const api: MunniApi = {
+  quick: {
+    isWindow: process.argv.includes('--munni-quick-window'),
+    open: () => ipcRenderer.invoke('quick:open'),
+    create: tabId => ipcRenderer.invoke('quick:create', tabId),
+    show: target => ipcRenderer.invoke('quick:show', target),
+    send: input => ipcRenderer.invoke('quick:send', input),
+    onChanged: listener => subscribe('quick:changed', listener),
+    shortcut: () => ipcRenderer.invoke('quick:shortcut'),
+    reveal: paneId => ipcRenderer.invoke('quick:reveal', paneId),
+    onOpen: listener => subscribe('quick:open', listener),
+  },
   settings: {
     onOpen: listener => subscribe('settings:open', listener),
+    setQuick: settings => ipcRenderer.invoke('settings:quick', settings),
     setCodexEnabled: enabled => ipcRenderer.invoke('settings:codex', enabled),
     setTheme: theme => ipcRenderer.invoke('settings:theme', theme),
     testNotification: kind => ipcRenderer.invoke('settings:test-notification', kind),

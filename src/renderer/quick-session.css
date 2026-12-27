@@ -1,0 +1,113 @@
+:root:has(.quick-session) { background: transparent; -webkit-text-stroke-width: 0; }
+.quick-session {
+  --text: light-dark(#202020, #f4f4f4);
+  --subtle: light-dark(#656568, #b9b9bb);
+  --hover: light-dark(#0000000c, #ffffff14);
+  --line: light-dark(#00000016, #ffffff20);
+  --sheet: light-dark(#fafafae0, #222222df);
+  --bubble: light-dark(#eaeaea, #404040);
+  height: 100%; display: flex; flex-direction: column; user-select: none;
+  background: var(--sheet); color: var(--text); font: 14px/1.5 system-ui, sans-serif;
+  border: 1px solid var(--line); border-radius: 16px; overflow: hidden;
+}
+.quick-session > header {
+  display: grid; grid-template-columns: 1fr minmax(0, auto) 1fr; align-items: center;
+  flex: none; height: 48px; padding: 0 9px; -webkit-app-region: drag;
+}
+.quick-session > header strong {
+  max-width: 52vw; text-align: center; font-size: 13px; font-weight: 600;
+  text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
+}
+.quick-session > header div { justify-self: end; display: flex; gap: 2px; }
+.quick-session > header button {
+  -webkit-app-region: no-drag; color: var(--subtle); border-radius: 8px; width: 30px; height: 30px;
+}
+.quick-session > header svg { width: 18px; height: 18px; }
+.quick-session > header button:hover { color: var(--text); background: var(--hover); }
+.quick-chat { min-height: 0; flex: 1; display: flex; flex-direction: column; }
+.quick-history {
+  flex: 1; min-height: 0; padding: 10px 22px 16px; overflow: auto; overflow-wrap: anywhere;
+  font-size: 15px; line-height: 1.6; user-select: text; scrollbar-color: var(--line) transparent;
+}
+.quick-history > * + * { margin-top: 20px; }
+.quick-user {
+  width: fit-content; max-width: 84%; margin-left: auto; padding: 8px 15px;
+  background: var(--bubble); border-radius: 19px; white-space: pre-wrap;
+}
+.quick-answer { overflow-x: auto; }
+.quick-answer :is(p, ul, ol, pre, blockquote, table, hr, h1, h2, h3, h4):not(:first-child) { margin-top: .8em; }
+.quick-answer :is(h1,h2,h3,h4) { font-size: 1.05em; font-weight: 650; }
+.quick-answer h1 { font-size: 1.2em; }
+.quick-answer strong { font-weight: 650; }
+.quick-answer ol { list-style: decimal; }
+.quick-answer ul { list-style: disc; }
+.quick-answer :is(ul, ol) { padding-left: 1.45em; }
+.quick-answer li + li { margin-top: 4px; }
+.quick-answer blockquote { border-left: 3px solid var(--line); padding-left: 12px; }
+.quick-answer pre, .quick-answer :not(pre) > code { background: var(--hover); padding: .15em .32em; border-radius: 5px; }
+.quick-answer pre { padding: 12px; border-radius: 10px; overflow-x: auto; }
+.quick-answer code { font: 13px/1.6 "JetBrains Mono", monospace; }
+.quick-answer :is(th, td) { padding: 5px 9px; border: 1px solid var(--line); }
+.quick-status { display: flex; align-items: center; gap: 8px; color: var(--subtle); font-size: 13px; }
+.quick-status:is(.running, .starting)::before {
+  content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .quick-status:is(.running, .starting)::before { animation: quick-pulse .85s ease-in-out infinite alternate; }
+  @keyframes quick-pulse { to { opacity: .25; } }
+}
+.quick-status button { display: inline-flex; align-items: center; gap: 4px; color: var(--text); font-weight: 550; }
+.quick-status button:hover { text-decoration: underline; }
+.quick-composer {
+  display: flex; gap: 10px; align-items: flex-end; flex: none;
+  margin: 0 13px 13px; padding: 9px 9px 9px 17px; border-radius: 25px;
+  background: light-dark(#ffffffef, #393939ed); border: 1px solid var(--line);
+  box-shadow: 0 2px 8px #00000009;
+}
+.quick-composer:focus-within { border-color: light-dark(#0003, #fff3); }
+.quick-composer textarea {
+  flex: 1; min-width: 0; min-height: 32px; max-height: min(30vh, 150px); padding: 5px 0;
+  resize: none; outline: none; background: transparent; color: inherit; font: 15px/22px system-ui, sans-serif;
+}
+.quick-composer textarea::placeholder { color: var(--subtle); }
+.quick-composer button {
+  flex: none; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 50%;
+  color: light-dark(white, #222); background: var(--text);
+}
+.quick-composer button svg { stroke-width: 2.3; }
+.quick-composer button:disabled { opacity: .28; }
+.quick-composer button:hover:not(:disabled) { opacity: .8; }
+.quick-error { margin: 0 20px 8px; color: var(--danger); font-size: 13px; }
+.quick-error button { text-decoration: underline; }
+.quick-picker { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 16px 20px; }
+.quick-picker h1 { font-weight: 600; font-size: 16px; margin: 0 10px 12px; }
+.quick-picker > div { overflow-y: auto; }
+.quick-picker button {
+  display: flex; align-items: center; gap: 12px; width: 100%; padding: 11px 12px;
+  text-align: left; border-radius: 10px; color: var(--text);
+}
+.quick-picker button svg { color: var(--subtle); flex: none; }
+.quick-picker button span, .quick-picker button span small { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.quick-picker button span { flex: 1; }
+.quick-picker button small { color: var(--subtle); }
+.quick-picker button span small { display: block; margin-top: 2px; }
+.quick-picker button kbd { visibility: hidden; }
+.quick-picker button:hover { background: var(--hover); }
+.quick-picker button:focus { background: var(--bubble); outline: none; }
+.quick-picker button:focus kbd { visibility: visible; }
+.settings-dialog { max-height: 94vh; overflow-y: auto; }
+.quick-setting { padding: 16px 0; border-bottom: 1px solid var(--line); }
+.quick-setting h3 { font-weight: 600; }
+.quick-setting label { display: flex; justify-content: space-between; align-items: center; margin: 12px 0; font-size: 13px; }
+.quick-setting select { padding: 4px 8px; background: var(--strip); border-radius: 6px; color: var(--text); }
+.quick-setting [role="group"] { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.quick-setting button {
+  display: grid; justify-items: center; gap: 6px; border: 1px solid var(--line); font-size: 12px;
+  padding: 10px 0 7px; border-radius: 8px; color: var(--subtle);
+}
+.quick-setting button:hover { background: var(--hover); }
+.quick-setting button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--strip); }
+.quick-setting button span { width: 46px; height: 29px; padding: 3px; display: flex; align-items: end; border: 1px solid currentColor; border-radius: 4px; }
+.quick-setting button span::after { content: ""; width: 13px; height: 15px; background: currentColor; border-radius: 2px; }
+.quick-setting button:nth-child(2) span { justify-content: center; }
+.quick-setting button:last-child span { justify-content: end; }

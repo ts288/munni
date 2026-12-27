@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
-import type { LayoutSnapshot } from '../shared/types'
+import type { ConnectionState, LayoutSnapshot, TerminalSession } from '../shared/types'
 
 // Ignore a late snapshot when the user has selected another workspace in the meantime.
 export function useLayoutSync(connected: boolean, selectionVersion: RefObject<number>,
@@ -57,4 +57,47 @@ export function useLayoutSync(connected: boolean, selectionVersion: RefObject<nu
     setRetry(value => value + 1)
   }
   return { snapshotFailed, refresh }
+}
+
+export function useConnection(reset: () => void, report: (error: unknown) => void) {
+  const [connection, setConnection] = useState<ConnectionState>({ status: 'connecting' })
+  useEffect(() => {
+    const { server } = window.munni
+    let received = false
+    let disposed = false
+    function applyConnection(state: ConnectionState) {
+      setConnection(state)
+      if (state.status !== 'connected') reset()
+    }
+    const unsubscribe = server.onConnectionChanged(state => {
+      received = true
+      applyConnection(state)
+    })
+    void server.status().then(state => {
+      if (!received && !disposed) applyConnection(state)
+    }).catch(report)
+    return () => { disposed = true; unsubscribe() }
+  }, [report, reset])
+  return [connection, setConnection] as const
+}
+
+export function useTerminalSeen(activeSession: TerminalSession | undefined, visible: boolean, report: (error: unknown) => void) {
+  // Only a visible, focused terminal can acknowledge its own completion.
+  useEffect(() => {
+    if (!visible ||
+        (activeSession?.agentState !== 'done' && activeSession?.agentState !== 'error') ||
+        activeSession.agentVersion === undefined) return
+    const id = activeSession.id
+    const version = activeSession.agentVersion
+    function observe() {
+      if (!document.hidden && document.hasFocus()) void window.munni.terminal.seen(id, version).catch(report)
+    }
+    observe()
+    window.addEventListener('focus', observe)
+    document.addEventListener('visibilitychange', observe)
+    return () => {
+      window.removeEventListener('focus', observe)
+      document.removeEventListener('visibilitychange', observe)
+    }
+  }, [visible, activeSession?.id, activeSession?.agentState, activeSession?.agentVersion, report])
 }

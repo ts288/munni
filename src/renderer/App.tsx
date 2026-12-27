@@ -4,10 +4,10 @@ import {
 } from 'react-resizable-panels'
 import { containsPane, terminalPanes } from '../shared/layout'
 import type {
-  ConnectionState, LayoutSnapshot, PaneTree, SplitDirection,
+  LayoutSnapshot, PaneTree, SplitDirection,
 } from '../shared/types'
 import { Icon, IconButton } from './icons'
-import { useLayoutSync } from './useLayoutSync'
+import { useConnection, useLayoutSync, useTerminalSeen } from './useLayoutSync'
 import { useDev } from './useDev'
 import { DetailSidebar } from './Details'
 import { TreeView } from './TreeView'
@@ -41,7 +41,6 @@ function PaneLayout({ pane }: { pane: PaneTree }) {
 const statusLabels = { connected: 'Connected', connecting: 'Connecting', disconnected: 'Disconnected' }
 
 export function App() {
-  const [{ status: connection, error: connectionError }, setConnection] = useState<ConnectionState>({ status: 'connecting' })
   const [{ snapshot: { sessions, tabs, pairing, resumableTasks }, selection, loaded }, setView] = useState(() => ({
     snapshot: { sessions: [], tabs: [] } as LayoutSnapshot,
     selection: loadSelection(),
@@ -82,7 +81,6 @@ export function App() {
   const rightSlot = useRef<HTMLDivElement>(null)
   const [leftCollapsed, setLeftCollapsed] = useState(false)
   const [rightCollapsed, setRightCollapsed] = useState(true)
-  const connected = connection === 'connected'
   const sessionById = new Map(sessions.map(session => [session.id, session]))
   const selectedTerminal = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -94,25 +92,16 @@ export function App() {
   }, [])
   useEffect(() => window.munni.settings.onNotificationError(report), [report])
 
-  useEffect(() => {
-    let received = false
-    let disposed = false
-    function applyConnection(state: ConnectionState) {
-      setConnection(state)
-      if (state.status !== 'connected') {
-        setView(current => ({ ...current, loaded: false }))
-        setHasFrame(false)
-      }
-    }
-    const unsubscribe = server.onConnectionChanged(state => {
-      received = true
-      applyConnection(state)
-    })
-    void server.status().then(state => {
-      if (!received && !disposed) applyConnection(state)
-    }).catch(report)
-    return () => { disposed = true; unsubscribe() }
+  const reset = useCallback(() => {
+    setView(current => ({ ...current, loaded: false }))
+    setHasFrame(false)
   }, [])
+  const [{ status: connection, error: connectionError }, setConnection] = useConnection(reset, report)
+  const connected = connection === 'connected'
+  const [quickKey, setQuickKey] = useState<string>()
+  // A packaged renderer can be refreshed while the previous desktop process
+  // is still running. Only offer the button once its IPC endpoint is live.
+  useEffect(() => { void window.munni.quick?.shortcut().then(setQuickKey).catch(() => {}) }, [])
 
   const choose = useCallback((tabId: string, paneId?: string, keepPanel = false) => {
     workerFromTree.current = undefined
@@ -153,23 +142,7 @@ export function App() {
       void window.munni.ready().then(setProductName).catch(report)
     }
   }, [connection, snapshotFailed, loaded, activeTab, panelView, tree, hasFrame])
-  // Only a visible, focused terminal can acknowledge its own completion.
-  useEffect(() => {
-    if (!connected || !loaded || !terminalVisible || browsing || (activeSession?.agentState !== 'done' && activeSession?.agentState !== 'error') ||
-        activeSession.agentVersion === undefined) return
-    const id = activeSession.id
-    const version = activeSession.agentVersion
-    function observe() {
-      if (!document.hidden && document.hasFocus()) void terminal.seen(id, version).catch(report)
-    }
-    observe()
-    window.addEventListener('focus', observe)
-    document.addEventListener('visibilitychange', observe)
-    return () => {
-      window.removeEventListener('focus', observe)
-      document.removeEventListener('visibilitychange', observe)
-    }
-  }, [connected, loaded, terminalVisible, browsing, activeSession?.id, activeSession?.agentState, activeSession?.agentVersion, report])
+  useTerminalSeen(activeSession, connected && loaded && terminalVisible && !browsing, report)
   const linked = taskId ?? activeTab?.taskId ?? activeTab?.pages.flatMap(page => [...terminalPanes(page)])
     .map(leaf => sessionById.get(leaf.sessionId)?.taskId).find(Boolean)
   const familyTask = treeContext ? linked : taskId
@@ -440,6 +413,9 @@ export function App() {
               {activeTab && <>
                 <IconButton icon="add" className="add-terminal" label="Add terminal to workspace"
                 disabled={!connected || !loaded || creating} onClick={() => void createSession()} />
+                {quickKey !== undefined && <IconButton icon="quick"
+                  label={quickKey ? '빠른 세션 열기 · ' + quickKey : '빠른 세션 열기 · 전역 단축키 사용 불가'}
+                  onClick={() => void window.munni.quick.open().catch(report)} />}
                 <WorkspaceViewSwitch view={panelView ? 'panel' : tree ? 'tree' : 'terminal'} select={switchView} />
               </>}
               {rightCollapsed && <IconButton icon="right" label={panelView ? 'Show terminal sidebar' : 'Show right sidebar'} aria-expanded={false}

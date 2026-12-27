@@ -1,6 +1,10 @@
 import type { ButtonHTMLAttributes } from 'react'
 
 const paths = {
+  send: 'M12 20V4m-7 7 7-7 7 7',
+  compose: 'M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6M16 5l3 3m-9 6 1-4 7-7a2.1 2.1 0 0 1 3 3l-7 7z',
+  quick: 'M13.5 2 4 14h7l-.5 8L20 10h-7z',
+  expand: 'M14 4h6v6m0-6-9 9m-1-8H5v14h14v-5',
   play: 'M6 4l13 8-13 8z',
   folder: 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   refresh: 'M20 4v6h-6M4 20v-6h6M4 10a8 8 0 0 1 15-2l1 2M20 14a8 8 0 0 1-15 2l-1-2',

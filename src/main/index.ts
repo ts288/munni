@@ -1,4 +1,6 @@
-import { Screens } from './screens'
+import { QuickPlacement, QuickPreferences } from './quick-settings'
+import type { QuickSend, QuickSettings, QuickTarget } from '../shared/quick'
+import { Screens, type Display } from './screens'
 import type { PageTarget, PaneLink, PaneSplit, TerminalInput } from '../shared/types'
 import { createLinkedTask, linkTask } from '../shared/task-link'
 import { Worktrees } from './git'
@@ -12,7 +14,7 @@ import { dataDirectory } from '../runtime/paths'
 import type { WorkerExecution } from '../shared/worker-execution'
 import { WorkerChoices } from '../runtime/worker-choices'
 import type { GitTarget } from '../shared/git'
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, MenuItem, nativeTheme, net, Notification, protocol, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, MenuItem, nativeTheme, net, Notification, protocol, screen, shell } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -34,8 +36,13 @@ if (app.isPackaged && existsSync(profile)) {
   app.setPath('sessionData', profile)
 }
 let window: BrowserWindow | undefined
+let quick: BrowserWindow | undefined
+let finishQuickFocus: ((restore: boolean) => void) | undefined
+const quickPreferences = new QuickPreferences(join(app.getPath('userData'), 'quick-settings.json'))
+const quickPlacement = new QuickPlacement()
+let quickShortcut = ''
 let pendingPane: string | undefined
-let watchingLayout = false
+const watchingLayout = new Set<Display>()
 
 // Enabling the rule always requires a native prompt, even when requested by Settings.
 const codex = new CodexIntegration(app.getPath('userData'), () => {
@@ -67,20 +74,23 @@ async function confirmDevDeployment(project: string, warnings: string[]) {
 
 function focusNotificationPane() {
   // The server only broadcasts layout.focus to subscribed renderers.
-  if (!pendingPane || !window || !rendererReady || !watchingLayout) return
+  if (!pendingPane || !window || !rendererReady || !watchingLayout.has('main')) return
   const paneId = pendingPane
   pendingPane = undefined
   void client.request('pane.focus', { paneId, reopen: true }).then(focused => {
     if (!focused) publish('settings:notification-error', '알림을 보낸 터미널이 종료되어 이동할 수 없어요.')
   }).catch(error => {
     console.warn('Could not focus the notification terminal', error)
-    if (!watchingLayout) pendingPane ??= paneId
+    if (!watchingLayout.has('main')) pendingPane ??= paneId
     else publish('settings:notification-error', '알림을 보낸 터미널로 이동하지 못했어요.')
   })
 }
 
 function publish(channel: string, value?: unknown) {
   if (window && !window.isDestroyed()) window.webContents.send(channel, value)
+  if (quick && !quick.isDestroyed() && (channel === 'server:status' || channel === 'terminal:changed')) {
+    quick.webContents.send(channel, value)
+  }
 }
 
 const notifications = new TerminalNotifications(Notification, paneId => {
@@ -96,13 +106,14 @@ const notifications = new TerminalNotifications(Notification, paneId => {
 const client = new ServerClient(
   status => {
     if (status.status === 'disconnected') {
-      watchingLayout = false
+      watchingLayout.clear()
       screens.clear()
     }
     publish('server:status', status)
   },
   event => {
-    if (event.event === 'session.output') screens.output(event)
+    if (event.event === 'quick.changed') quick?.webContents.send('quick:changed', event.sessionId)
+    else if (event.event === 'session.output') screens.output(event)
     else {
       notifications.receive(event)
       if (event.event !== 'shell.state') publish('terminal:changed', event)
@@ -112,13 +123,22 @@ const client = new ServerClient(
 
 const screens = new Screens(client, id => publish('terminal:dirty', id))
 
-function handle<Args extends unknown[]>(channel: string, action: (...args: Args) => unknown) {
+// Only explicitly shared endpoints are available in the quick window.
+function shared<Args extends unknown[]>(channel: string, action: (display: Display, ...args: Args) => unknown) {
   ipcMain.handle(channel, (event, ...args) => {
     const frame = event.senderFrame
-    if (event.sender !== window?.webContents || frame?.url !== rendererUrl || frame.parent !== null) {
+    const display = event.sender === window?.webContents ? 'main' : event.sender === quick?.webContents ? 'quick' : undefined
+    if (!display || frame?.url !== rendererUrl || frame.parent !== null) {
       throw new Error('Unauthorized Munni IPC sender')
     }
-    return action(...args as Args)
+    return action(display, ...args as Args)
+  })
+}
+
+function handle<Args extends unknown[]>(channel: string, action: (...args: Args) => unknown) {
+  shared<Args>(channel, (display, ...args) => {
+    if (display !== 'main') throw new Error('Unauthorized Munni IPC sender')
+    return action(...args)
   })
 }
 
@@ -132,7 +152,9 @@ function showSettings() {
   }
   if (window.isMinimized()) window.restore()
   if (!window.isVisible()) window.show()
-  publish('settings:open', { ...serverSettings(client.status), notification: notifications.status, codex: codex.status() })
+  quick?.setAlwaysOnTop(false)
+  window.focus()
+  publish('settings:open', { ...serverSettings(client.status), quick: quickPreferences.value, notification: notifications.status, codex: codex.status() })
 }
 
 function installMenu() {
@@ -140,10 +162,10 @@ function installMenu() {
     { role: 'appMenu' },
     {
       label: 'File',
-      submenu: [{
+      submenu: [{ label: quickMenuTitle(), click: openQuick }, { type: 'separator' }, {
         label: 'Close Terminal',
         accelerator: 'Command+W',
-        click: () => publish('terminal:close-shortcut'),
+        click: () => quick?.isFocused() ? quick.close() : publish('terminal:close-shortcut'),
       }],
     },
     { role: 'editMenu' },
@@ -156,8 +178,109 @@ function installMenu() {
   const settings = new MenuItem({ label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: showSettings })
   const position = isMac ? 1 : 0
   submenu.insert(position, settings)
-  if (!isMac) submenu.insert(position + 1, new MenuItem({ type: 'separator' }))
+  if (!isMac) {
+    submenu.insert(position + 1, new MenuItem({ label: quickMenuTitle(), click: openQuick }))
+    submenu.insert(position + 2, new MenuItem({ type: 'separator' }))
+  }
   Menu.setApplicationMenu(menu)
+}
+
+function quickMenuTitle() {
+  return quickShortcut ? '빠른 세션 열기    ' + quickShortcut : '빠른 세션 열기'
+}
+
+const preferences = {
+  preload: join(__dirname, '../preload/index.js'),
+  contextIsolation: true, nodeIntegration: false, sandbox: true,
+}
+
+function bindWindow(target: BrowserWindow, display: Display) {
+  target.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  target.webContents.on('will-navigate', event => event.preventDefault())
+  target.on('focus', () => screens.focus(display))
+  const release = () => {
+    if (display === 'main') rendererReady = false
+    screens.clear(display)
+    if (watchingLayout.delete(display) && !watchingLayout.size && client.status.status === 'connected') {
+      void client.request('layout.snapshot', { watch: false }).catch(() => {})
+    }
+  }
+  target.webContents.on('did-start-loading', release)
+  target.webContents.on('render-process-gone', release)
+  target.on('closed', release)
+}
+
+function rememberQuick(panel: BrowserWindow) {
+  const bounds = panel.getNormalBounds()
+  quickPlacement.remember(bounds, screen.getDisplayMatching(bounds).id)
+}
+
+function quickBounds(area: Electron.Rectangle) {
+  return quickPlacement.bounds(area, quickPreferences.value.position, screen.getAllDisplays())
+}
+
+function placeQuick(panel: BrowserWindow, area: Electron.Rectangle) {
+  const bounds = quickBounds(area)
+  panel.setMinimumSize(Math.min(340, bounds.width), Math.min(260, bounds.height))
+  panel.setBounds(bounds)
+}
+
+function endQuickFocus(restore: boolean) {
+  finishQuickFocus?.(restore)
+  finishQuickFocus = undefined
+}
+
+function openQuick() {
+  const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea
+  if (client.status.status !== 'connected') void client.connect(true).catch(console.error)
+  // Showing a panel also unhides windows hidden as a group by Cmd+H.
+  // Keep the workbench ordered out until the user explicitly opens it.
+  if (isMac && app.isHidden() && window && !window.isMinimized()) window.hide()
+  if (quick) {
+    rememberQuick(quick)
+    if (quick.isMinimized()) quick.restore()
+    placeQuick(quick, area)
+    quick.webContents.send('quick:open')
+    quick.show()
+    quick.focus()
+    return
+  }
+  const bounds = quickBounds(area)
+  const panel = quick = new BrowserWindow({
+    title: 'Munni · 빠른 세션', ...bounds, minWidth: Math.min(340, bounds.width), minHeight: Math.min(260, bounds.height),
+    show: false, alwaysOnTop: true, frame: false, autoHideMenuBar: true,
+    // A nonactivating macOS panel can take key focus without bringing the
+    // workbench app forward when invoked over another application.
+    ...(isMac ? { type: 'panel', vibrancy: 'popover' as const, visualEffectState: 'active' as const,
+      roundedCorners: true, backgroundColor: '#00000000' } :
+      { backgroundColor: nativeTheme.shouldUseDarkColors ? '#222222' : '#fafafa' }),
+    webPreferences: { ...preferences, additionalArguments: ['--munni-quick-window'] },
+  })
+  bindWindow(panel, 'quick')
+  panel.on('focus', () => { if (!panel.isAlwaysOnTop()) panel.setAlwaysOnTop(true) })
+  if (isMac) {
+    const focus: { track(): (restore: boolean) => void } = require('./quick-focus.node')
+    finishQuickFocus = focus.track()
+    panel.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
+  }
+  // Renderer window.close() can skip the native close event. Capture the
+  // geometry while the panel still exists, including moves without a resize.
+  panel.on('move', () => rememberQuick(panel))
+  panel.on('resize', () => rememberQuick(panel))
+  // Escape, the close button and Cmd+W all finish here, including when a
+  // click activated the app before the renderer could handle it.
+  panel.once('closed', () => {
+    quick = undefined
+    endQuickFocus(!window?.isFocused())
+  })
+  panel.once('ready-to-show', () => {
+    panel.show()
+    panel.focus()
+  })
+  void panel.loadURL(rendererUrl).catch(error => {
+    console.error('Could not open quick session', error)
+    if (!panel.isDestroyed()) panel.close()
+  })
 }
 
 function createWindow() {
@@ -170,10 +293,7 @@ function createWindow() {
     backgroundColor: '#282c34', autoHideMenuBar: true,
     titleBarStyle: isMac ? 'hiddenInset' : 'default',
     trafficLightPosition: isMac ? { x: 14, y: 7 } : undefined,
-    webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
-      contextIsolation: true, nodeIntegration: false, sandbox: true,
-    },
+    webPreferences: preferences,
   })
   const currentWindow = window
   // Normally the renderer shows the window as soon as the selected terminal
@@ -200,16 +320,8 @@ function createWindow() {
       }
     })
   }
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  window.webContents.on('will-navigate', event => event.preventDefault())
-  const stopWatchingLayout = () => {
-    rendererReady = false
-    watchingLayout = false
-    screens.clear()
-    if (client.status.status === 'connected') void client.request('layout.snapshot', { watch: false }).catch(() => {})
-  }
-  window.webContents.on('did-start-loading', stopWatchingLayout)
-  window.on('closed', () => { window = undefined; stopWatchingLayout() })
+  bindWindow(window, 'main')
+  window.on('closed', () => { window = undefined })
   void window.loadURL(rendererUrl).catch(error => console.error('Could not load Munni:', error))
 }
 
@@ -251,7 +363,30 @@ function start(launchInfo?: unknown) {
       })
       if (!selection.canceled) return selection.filePaths[0]
     }))
-    handle('server:status', () => client.status)
+    handle('quick:open', openQuick)
+    shared('quick:shortcut', () => quickShortcut)
+    shared('quick:reveal', (display, paneId?: string) => {
+      if (display !== 'quick' || (paneId !== undefined && typeof paneId !== 'string')) throw new Error('Invalid quick session')
+      endQuickFocus(false)
+      pendingPane = paneId
+      activateWindow()
+      // Unlike dismissing the nonactivating panel, an explicit reveal
+      // should leave keyboard focus in the main app after the panel closes.
+      if (isMac) app.focus({ steal: true })
+      focusNotificationPane()
+    })
+    shared('server:status', () => client.status)
+    handle<[QuickSettings]>('settings:quick', input => {
+      const previous = quickPreferences.value
+      const settings = quickPreferences.save(input)
+      // An agent-only change leaves the window alone. Re-selecting the
+      // current position intentionally snaps a dragged window back to it.
+      if (settings.agent !== previous.agent && settings.position === previous.position) return settings
+      if (quick) rememberQuick(quick)
+      quickPlacement.usePreset()
+      if (quick) placeQuick(quick, screen.getDisplayMatching(quick.getBounds()).workArea)
+      return settings
+    })
     handle('settings:codex', (enabled: boolean) => codex.setEnabled(enabled))
     handle('settings:test-notification', kind => notifications.test(kind))
     handle('settings:theme', (theme: unknown) => {
@@ -269,18 +404,30 @@ function start(launchInfo?: unknown) {
       focusNotificationPane()
       return app.isPackaged ? app.getName() : undefined
     })
-    handle('server:reconnect', () => client.connect(true))
-    handle('layout:snapshot', async watch => {
+    shared('server:reconnect', () => client.connect(true))
+    shared('layout:snapshot', async (display, watch) => {
+      if (watch === true) watchingLayout.add(display)
       const snapshot = await client.request('layout.snapshot', { watch: watch === true ? true : undefined })
-      if (watch === true) {
-        watchingLayout = true
-        focusNotificationPane()
-      }
+      if (watch === true && display === 'main') focusNotificationPane()
       return snapshot
     })
     handle<[PaneLink, string]>('layout:pair', (link, code) => client.request('agent.accept', { link, code }))
     handle<[string?]>('layout:create-tab', taskId => client.request('tab.create', { taskId }))
     handle<[string]>('layout:add-page', tabId => client.request('tab.addPage', { tabId }))
+    shared<[QuickTarget]>('quick:show', (display, target) => {
+      if (display !== 'quick') throw new Error('Invalid quick window')
+      return client.request('quick.show', target)
+    })
+    shared<[QuickSend]>('quick:send', (display, input) => {
+      if (display !== 'quick') throw new Error('Invalid quick window')
+      return client.request('quick.send', input)
+    })
+    shared<[string]>('quick:create', (display, tabId) => {
+      if (display !== 'quick') throw new Error('Invalid quick window')
+      // layout.changed adds the tab in the background. Only quick:reveal
+      // should move the workbench to the quick conversation.
+      return client.request('quick.create', { tabId, agent: quickPreferences.value.agent })
+    })
     handle<[PageTarget, string]>('layout:rename-page', (target, name) => client.request('page.rename', {
       ...target, name,
     }))
@@ -349,10 +496,10 @@ function start(launchInfo?: unknown) {
       const { id, title, effectiveWorkingDirectory } = await client.request('task.get', { taskId })
       return { id, title, effectiveWorkingDirectory }
     })
-    handle<[string, number]>('terminal:seen', (id, version) => client.request('agent.seen', { sessionId: id, version }))
-    handle<[string]>('terminal:attach', id => screens.attach(id))
-    handle<[string]>('terminal:detach', id => screens.detach(id))
-    handle<[string]>('terminal:frame', id => screens.frame(id))
+    shared<[string, number]>('terminal:seen', (_, id, version) => client.request('agent.seen', { sessionId: id, version }))
+    handle<[string]>('terminal:attach', (id) => screens.attach(id))
+    handle<[string]>('terminal:detach', (id) => screens.detach(id))
+    handle<[string]>('terminal:frame', (id) => screens.frame(id))
     handle<[string, string]>('terminal:open-link', async (id, href) => {
       const link = await screens.link(id, href)
       if ('url' in link) return shell.openExternal(link.url)
@@ -365,13 +512,18 @@ function start(launchInfo?: unknown) {
     handle<[string, string]>('terminal:rename', (id, name) => client.request('session.rename', { sessionId: id, name }))
     handle<[string]>('terminal:kill', id => client.request('session.kill', { sessionId: id }))
     handle('clipboard:read', () => clipboard.readText())
-    handle('clipboard:copy', text => {
+    handle('clipboard:copy', (text) => {
       if (typeof text !== 'string') throw new Error('Expected clipboard text')
       clipboard.writeText(text)
     })
     try { codex.offerOnStartup() }
     catch (error) {
       dialog.showErrorBox('Codex 연동을 설정하지 못했어요', (error as Error).message + '\n설정에서 다시 시도할 수 있어요.')
+    }
+    const accelerator = 'CommandOrControl+Shift+Space'
+    if (globalShortcut.register(accelerator, openQuick)) {
+      quickShortcut = isMac ? '⌘⇧Space' : 'Ctrl+Shift+Space'
+      app.once('will-quit', () => globalShortcut.unregister(accelerator))
     }
     installMenu()
     if (isMac) app.on('activate', activateWindow)
