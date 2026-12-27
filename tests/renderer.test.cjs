@@ -515,11 +515,12 @@ test('attention dot clears on resolution, task details retain context and fold d
   assert.doesNotMatch(detail, /worktree-summary|Started in|\/other/)
   assert.match(detail, /현재 단계.*다음 행동/s)
   assert.match(detail, /Restore layout/)
-  assert.doesNotMatch(detail, /Old API change|#1|#2/)
+  assert.match(detail, /마지막 진행 기록.*Old API change/s)
+  assert.doesNotMatch(detail, /#1|#2/)
   assert.match(detail, /메인 에이전트와 대화/)
 })
 
-test('All shows only conversations in order, the latest user action first, and read-only plan phases', () => {
+test('Context preserves conversation order and read-only phases below the recap, while the workspace shows current actions', () => {
   const { ContextPanel } = require('../src/renderer/Activity')
   const { work, sessions } = fixture()
   work.open = []
@@ -529,21 +530,25 @@ test('All shows only conversations in order, the latest user action first, and r
     { seq: 9, taskId: 'goal', kind: 'turn', question: 'How?', summary: 'First answer', action: 'Obsolete' },
     { seq: 10, taskId: 'goal', kind: 'test', summary: 'Passed tests' },
     { seq: 11, taskId: 'goal', kind: 'turn', question: 'Why?', summary: 'Second answer', action: 'Pick a color' },
-    { seq: 12, taskId: 'goal', kind: 'decision', summary: 'Internal decision' })
+    { seq: 12, taskId: 'goal', at: 12, kind: 'decision', summary: 'Internal decision', reason: 'Because this is safer' })
   const props = { work, node: work.nodes[0], sessions, plan: { phases: [
     { id: 'p2', title: 'Reproduce', status: 'completed' },
     { id: 'p1', title: 'Fix', status: 'in_progress' },
   ] } }
   const html = render(ContextPanel, props)
-  assert.match(html, /Pick a color.*Old discussion.*How\?.*First answer.*Why\?.*Second answer/s)
-  assert.doesNotMatch(html, /#7|Added · Example|Passed tests|Obsolete|Internal decision|메인 에이전트와 대화/)
+  const { workspaceActions } = require('../src/renderer/WorkspaceActions')
+  const reminders = () => workspaceActions([work], sessions, sessions).map(r => r.event.action)
+  assert.deepEqual(reminders(), ['Pick a color'])
+  assert.match(html, /최근 결정.*Internal decision.*Because this is safer.*Old discussion.*How\?.*First answer.*Why\?.*Second answer/s)
+  assert.doesNotMatch(html, /#7|Added · Example|Passed tests|Obsolete|Pick a color|메인 에이전트와 대화/)
   assert.match(html, /1\. Reproduce.*2\. Fix/s)
   assert.equal(html.match(/type="checkbox"/g).length, 2)
   assert.equal(html.match(/disabled=""/g).length, 2)
   assert.equal(html.match(/checked=""/g).length, 1)
-  assert.doesNotMatch(render(ContextPanel, { ...props, node: work.nodes[1] }), /Second answer|Pick a color/)
+  assert.doesNotMatch(render(ContextPanel, { ...props, node: work.nodes[1] }), /Second answer|Pick a color|Reproduce/)
   work.events.push({ taskId: 'api', kind: 'turn', seq: 13, question: 'Another task?', summary: 'Worker answer' })
-  assert.match(render(ContextPanel, props), /Pick a color.*Worker answer/s)
+  assert.deepEqual(reminders(), ['Pick a color'])
+  assert.match(render(ContextPanel, props), /Worker answer/s)
 })
 
 test('sidebar selection is independent from the agent state and workspace priority', () => {
@@ -1569,4 +1574,110 @@ test('review storage failures are visible and do not discard the draft in memory
   available = true
   updateReview(plan.id, { draft })
   assert.doesNotMatch(render(Harness), /저장하지 못했어요/)
+})
+
+test('workspace actions merge live waits with recorded blockers, keep each terminal identity and skip other workspaces', () => {
+  const { workspaceActions, WorkspaceActions } = require('../src/renderer/WorkspaceActions')
+  const { work, sessions } = fixture()
+  const first = { ...sessions[0], agent: 'codex', agentState: 'waiting', agentWait: { kind: 'permission', since: 1 } }
+  const second = { ...first, id: 'other', paneId: 'other-pane', agent: 'claude', agentWait: { kind: 'question', since: 2 } }
+  const third = { ...first, id: 'free', name: 'Shell 3', taskId: undefined, agentWait: undefined }
+  const local = [first, second, third, { ...first, id: 'idle', agentState: 'idle' }, { ...first, id: 'dead', processStatus: 'exited' }]
+  const all = local.concat({ ...first, id: 'elsewhere' })
+  const actions = () => workspaceActions([work], local, all)
+  work.open[0].sessionId = first.id
+  work.open.push({ ...work.open[0], seq: 3, sessionId: 'elsewhere', summary: 'Outside request' })
+  const html = render(WorkspaceActions, { works: [work], sessions: local, all })
+  assert.match(html, /내가 할 일.*Confirm the new field.*답변 대기.*입력 대기/s)
+  assert.doesNotMatch(html, /Outside request|권한 승인 대기/)
+  assert.deepEqual(actions().map(a => a.sessionId), ['agent', 'other', 'free'])
+  assert.match(actions()[0].title, /Client · UI agent · Codex/)
+  assert.match(actions()[1].title, /Client · UI agent · Claude Code/)
+  work.open = []
+  assert.equal(actions()[0].label, '권한 승인 대기')
+  first.agentState = 'running'
+  assert.deepEqual(actions().map(a => a.sessionId), ['other', 'free'])
+  work.open = [{ seq: 4, taskId: first.taskId, kind: 'question', sessionId: 'expired', summary: 'old' }]
+  assert.equal(actions().find(a => a.event).sessionId, undefined)
+  delete work.open[0].sessionId
+  assert.equal(actions().find(a => a.event).sessionId, undefined)
+})
+
+test('successful delivery retires an old approval reminder and a new draft reopens review without reading its wording', () => {
+  const { workspaceActions } = require('../src/renderer/WorkspaceActions')
+  const { work, sessions } = fixture()
+  const node = work.nodes[0]
+  node.planStatus = 'draft'
+  node.planRevision = 4
+  const turn = { kind: 'turn', taskId: node.id, seq: 4, at: 4, action: 'Review this revision' }
+  work.events.push(turn)
+  const actions = () => workspaceActions([work], sessions, sessions)
+  assert.deepEqual(actions().map(a => a.label), ['승인 대기', '계획 검토'])
+  node.implementation = { seq: 5, planRevision: 4 }
+  assert.deepEqual(actions().map(a => a.label), ['승인 대기'])
+  node.implementation = undefined
+  node.planStatus = 'confirmed'
+  node.planBoundary = 6
+  assert.deepEqual(actions().map(a => a.label), ['승인 대기'])
+  node.planStatus = 'draft'
+  node.planRevision = 7
+  assert.deepEqual(actions().map(a => a.label), ['승인 대기', '계획 검토 · Rev. 7'])
+  work.events.push({ ...turn, seq: 8, at: 8, action: 'Check new scope' })
+  assert.equal(actions()[1].event.action, 'Check new scope')
+})
+
+test('older server delivery only applies to its exact plan revision and yields to a durable receipt', () => {
+  const { withDelivery } = require('../src/renderer/useWork')
+  const { work } = fixture()
+  const root = work.nodes[0]
+  root.ownPlan = { id: 'plan', revision: 4 }
+  const receipt = { taskId: root.id, planId: 'plan', planRevision: 4, seq: 2 }
+  assert.equal(withDelivery(work, receipt).nodes[0].implementation, receipt)
+  assert.equal(root.implementation, undefined)
+  assert.equal(withDelivery(work, { ...receipt, taskId: 'other' }), work)
+  assert.equal(withDelivery(work, { ...receipt, planId: 'other' }), work)
+  assert.equal(withDelivery(work, { ...receipt, planRevision: 3 }), work)
+  root.implementation = { ...receipt, seq: 3 }
+  assert.equal(withDelivery(work, receipt), work)
+})
+
+test('context isolates a selected phase and keeps decision rationale after unrelated request resolutions', () => {
+  const { resumeNotes } = require('../src/renderer/resume')
+  const { work } = fixture()
+  const root = work.nodes[0]
+  const decision = { seq: 4, taskId: 'api', kind: 'decision', reason: 'Keep server state' }
+  work.nodes[1].lastDecision = decision
+  work.events.push({ seq: 8, taskId: 'ui', kind: 'resolution', summary: 'Answered' },
+    { seq: 9, taskId: 'ui', kind: 'progress', summary: 'Testing' })
+  assert.equal(resumeNotes(work, root).decision, decision)
+  const part = resumeNotes(work, root, { phases: [{ taskId: 'api' }] }, true)
+  assert.equal(part.decision, decision)
+  assert.equal(part.update.taskId, 'api')
+  const unassigned = resumeNotes(work, root, { phases: [{ title: 'No owner yet' }] }, true)
+  assert.deepEqual(unassigned.recent, [])
+  assert.equal(unassigned.decision, undefined)
+})
+
+test('a return to Context distinguishes completed workers from failing and unrun integration checks', () => {
+  const { ContextPanel } = require('../src/renderer/Activity')
+  const { StageSummary } = require('../src/renderer/Details')
+  const { work, sessions } = fixture()
+  const node = work.nodes[0]
+  work.open = []
+  work.nodes[2].status = 'completed'
+  node.next = 'Old next step'
+  const tests = ['passed', 'failed', 'not_run', 'stale', 'skipped'].map((status, index) =>
+    ({ id: 'test' + index, taskId: node.id, planTaskId: node.id, level: 'integration', name: 'flow' + index, status }))
+  const plan = { id: 'plan', taskId: node.id, revision: 69, status: 'confirmed', tests,
+    phases: work.nodes.slice(1).map(n => ({ id: n.id, title: n.title, taskId: n.id, status: 'pending' })),
+    prs: [{ commits: [{ id: 'save', status: 'completed' }] }] }
+  work.checks = tests
+  const props = { node, work, sessions, plan }
+  const header = render(StageSummary, props)
+  assert.match(header, /통합 테스트.*실패 1건 확인/)
+  assert.doesNotMatch(header, /Old next step|진행 대기/)
+  const html = render(ContextPanel, props)
+  assert.match(html, /구현.*2 \/ 2.*커밋.*1 \/ 1.*통합 테스트.*1 \/ 5/s)
+  assert.match(html, /통과 1.*실패 1.*재검증 1.*미실행 1.*건너뜀 1/)
+  assert.doesNotMatch(html, /내가 할 일/)
 })

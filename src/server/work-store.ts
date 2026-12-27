@@ -2,13 +2,13 @@ import { existsSync, realpathSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJson } from '../runtime/json-file'
 import { assignedWorktree } from '../runtime/group-git'
-import type { Plan } from '../shared/plan'
+import type { Plan, PlanTarget } from '../shared/plan'
 import type { TaskView } from '../shared/types'
 import type { PlanStore } from './plan-store'
 import type { TaskStore } from './task-store'
 import type { ServerEvent } from '../shared/protocol'
 import { agentTabName } from '../shared/layout'
-import { noteKinds, testLevel, testOwner, type Activity, type Check, type Evidence,
+import { implementationReceipt, noteKinds, testLevel, testOwner, type Activity, type Check, type Evidence,
   type Note, type TestReport, type TestRun, type Work, type WorkNode } from '../shared/work'
 
 function text(value: unknown, label: string, limit = 1500) {
@@ -120,6 +120,13 @@ export class WorkStore {
     catch (error) { console.error('Could not log ' + kind, error) }
   }
 
+  // A receipt acknowledges delivery only. Confirmation and progress come
+  // from the agent, and a failed journal write must never repeat the input.
+  delivered(target: PlanTarget) {
+    try { this.append(implementationReceipt(target)) }
+    catch (error) { console.error('Could not log implementation delivery', error) }
+  }
+
   remove(taskId: string) {
     if (this.error) throw this.error
     const removed = this.entries.filter(e => e.taskId === taskId || e.run?.planTaskId === taskId)
@@ -221,12 +228,18 @@ export class WorkStore {
     const history = this.entries.filter(e => byId.has(e.taskId))
     const resolved = new Set<number>()
     const nextByTask = new Map<string, string>()
+    const updates = new Map<string, Activity>()
+    const decisions = new Map<string, Activity>()
+    const requested = new Map<string, Activity>()
     const changed = new Map<string, number>()
     const results = new Map<string, Activity>()
     let lastChange = 0
     for (const entry of history) {
       if (entry.resolves !== undefined) resolved.add(entry.resolves)
       if (entry.next) nextByTask.set(entry.taskId, entry.next)
+      if (entry.kind === 'implementation') requested.set(entry.taskId, entry)
+      if (entry.kind === 'progress' || entry.kind === 'change' || entry.kind === 'deviation') updates.set(entry.taskId, entry)
+      if (entry.kind === 'decision') decisions.set(entry.taskId, entry)
       if (entry.kind === 'change') {
         lastChange = entry.seq
         changed.set(entry.taskId, entry.seq)
@@ -241,7 +254,15 @@ export class WorkStore {
       const plan = worker ? parent : own
       const commits = plan?.prs.flatMap(pr => pr.commits).filter(c => !worker || worker.commitIds.includes(c.id)) ?? []
       const next = nextByTask.get(task.id)
+      const receipt = requested.get(task.id)
+      const edit = own?.history.at(-1)
+      // Assigning workers and recording progress also advance revision.
+      // Only a content edit starts a new review cycle.
+      const implementation = receipt && own && receipt.planId === own.id &&
+        (receipt.planRevision ?? 0) >= (edit?.revision ?? 1) ? receipt : undefined
       return {
+        lastUpdate: updates.get(task.id), lastDecision: decisions.get(task.id),
+        implementation, planBoundary: own?.confirmedAt ?? edit?.at,
         ...task, worker, next, tabName: worker ? agentTabName(task, parent) : undefined,
         hasOwnPlan: !!own, planTaskId: plan?.taskId ?? task.id, goal: plan?.goal,
         ownPlan: own ? { id: own.id, revision: own.revision } : undefined,

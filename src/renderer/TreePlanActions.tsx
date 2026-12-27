@@ -1,13 +1,14 @@
 import { useState } from 'react'
-import type { Plan } from '../shared/plan'
+import type { Plan, PlanTarget } from '../shared/plan'
 import type { TerminalSession } from '../shared/types'
 import { Icon } from './icons'
 import { deliverFeedback, type treeFeedback } from './plan-feedback'
 
 type Action = 'revise' | 'implement'
 
-export function TreePlanActions({ plan, feedback, sessions, connected, completed, open }: {
+export function TreePlanActions({ plan, feedback, sessions, connected, completed, open, delivered }: {
   plan: Plan; feedback: ReturnType<typeof treeFeedback>; sessions: TerminalSession[]
+  delivered?: (target: PlanTarget) => void
   connected: boolean; completed: boolean; open: (id: string) => void
 }) {
   const [recipient, setRecipient] = useState('')
@@ -38,9 +39,9 @@ export function TreePlanActions({ plan, feedback, sessions, connected, completed
       if (action === 'revise') {
         await deliverFeedback(feedback.batch.map(b => ({ ...b, sessionId: agent.id })), true)
       } else {
-        await window.munni.plans.implement({
-          taskId: plan.taskId, planId: plan.id, revision: plan.revision, sessionId: agent.id,
-        })
+        const target = { taskId: plan.taskId, planId: plan.id, revision: plan.revision, sessionId: agent.id }
+        await window.munni.plans.implement(target)
+        delivered?.(target)
       }
       setSent({ label: action === 'revise' ? '계획 수정 요청 전달됨' : '구현 요청 전달됨', id: agent.id })
     } catch (e) {

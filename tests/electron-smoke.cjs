@@ -196,6 +196,60 @@ async function smoke() {
   assert.equal(await read(dev + ".getAttribute('aria-pressed')"), 'true')
   assert.equal(await read("document.querySelectorAll('[data-step^=\"dev:\"]').length"), 1)
   await until("document.querySelector('.detail-sidebar')?.textContent.includes('Docker Compose')")
+  const treeButton = `document.querySelector('[title="Task tree"]')`
+  // An outstanding request from another terminal stays reachable from Dev
+  // while it is open. Visiting the terminal does not answer it.
+  // Only a controlled PTY sees implementation requests. Nothing goes to a model.
+  const pty = require('node-pty')
+  const spawn = pty.spawn
+  const writes = []
+  let advance, worker
+  pty.spawn = (shell, args, options) => {
+    const script = ['idle', 'blocked:kind=permission', 'working'].map(state =>
+      "printf '\\033]7501;app=codex:state=" + state + "\\007'; read ignored").join('; ')
+    const terminal = spawn('/bin/sh', ['-c', script], options)
+    Object.defineProperty(terminal, 'process', { get: () => 'codex' })
+    const write = terminal.write.bind(terminal)
+    advance = () => write('\r')
+    terminal.write = data => writes.push(data)
+    return terminal
+  }
+  try { worker = await request('tab.addPage', { tabId: pane.tabId, name: 'API' }) }
+  finally { pty.spawn = spawn }
+  assert.equal(worker.taskId, taskId)
+  const addNote = fields => request('work.add', { taskId, sessionId: worker.sessionId, ...fields })
+  await addNote({ kind: 'turn', question: '로그인 흐름을 검증해 줘.', summary: '계획을 등록했어요.', action: '계획을 검토해 주세요.' })
+  await addNote({ kind: 'decision', summary: '별도 환경에서 검증', reason: '기존 세션의 작업을 보존하기 위해서예요.' })
+  await addNote({ kind: 'progress', summary: '통합 테스트 준비 완료', next: '테스트 실행' })
+  const note = await addNote({ kind: 'question', summary: '테스트에 사용할 계정을 선택해 주세요.' })
+  const waiting = "document.querySelector('.detail-sidebar .needs-reply button')"
+  await until(waiting + "?.textContent.includes('테스트에 사용할 계정')")
+  await until(waiting + "?.textContent.includes('API · Codex')")
+  await read(waiting + '.click()')
+  await until("document.activeElement.closest('.terminal-pane.is-active')?.dataset.paneId === " + JSON.stringify(worker.paneId))
+  assert.equal(await read("document.activeElement.matches('.vt-input:not([readonly])')"), true)
+  await until("document.querySelector('.activity-panel')?.textContent.includes('기존 세션의 작업')")
+  assert.equal(await read("document.querySelectorAll('.needs-reply').length"), 1)
+  await read("document.querySelector('.resume-checkpoint button').click()")
+  await addNote({ kind: 'resolution', resolves: note.seq, summary: '테스트 전용 계정 사용' })
+  await until("!document.querySelector('.needs-reply') && document.querySelector('.resume-checkpoint')?.textContent.includes('지난 확인 이후 1건')")
+  await read("document.querySelector('.attention-row').click()")
+  const implement = 'document.querySelector(".tree-plan-actions button[title^=현재]:not(:disabled)")'
+  await until('!!' + implement)
+  await read(implement + '.click()')
+  await until("!!document.querySelector('.attention-empty') && document.querySelector('.stage-summary')?.textContent.includes('구현 요청 전달됨')")
+  assert.equal(writes.filter(text => text.includes('Munni 계획대로 구현 요청')).length, 1)
+  advance()
+  await until(waiting + "?.textContent.includes('권한 승인 대기')")
+  await read(waiting + '.click()')
+  await until("document.activeElement.closest('.terminal-pane.is-active')?.dataset.paneId === " + JSON.stringify(worker.paneId))
+  advance()
+  await until("!!document.querySelector('.attention-empty')")
+  await request('session.kill', { sessionId: worker.sessionId })
+  await read(treeButton + '.click()')
+  await until('!!' + dev)
+  await read(dev + '.click()')
+  await until("document.querySelector('.detail-sidebar')?.textContent.includes('Docker Compose')")
   // Exercise the actual button, IPC and native prompt without touching Git or Docker.
   const { DevManager } = require('../dist/runtime/main/dev')
   const deployments = [], warnings = []
@@ -254,6 +308,22 @@ async function smoke() {
   assert.equal(warnings.length, 3)
   assert.equal(deployments.length, 2)
   assert.equal(deployments[1].redeploy, true)
+  // Return to a completed implementation with mixed verification results.
+  const confirmed = await request('plan.confirm', { taskId, revision: (await request('plan.show', { taskId })).revision })
+  await read(`document.querySelector('[title="Terminal view"]').click()`)
+  await until("document.querySelector('.resume-checks')?.textContent.includes('미실행 2')")
+  for (const [testId, status] of [['flow', 'passed'], ['title', 'failed']]) {
+    await request('test.record', { planTaskId: taskId, revision: confirmed.revision, testId, status,
+      since: (await request('work.show', { taskId })).cursor, source: 'reported', cwd: dir })
+  }
+  await request('work.add', { taskId, sessionId, kind: 'progress', summary: '로그인 후 화면 전환은 통과했어요. 제목 검증이 실패했어요.', next: '제목이 바뀌는 시점 확인' })
+  await until("document.querySelector('.stage-summary')?.textContent.includes('실패 1건 확인') && !!document.querySelector('.attention-empty')")
+  await until("document.querySelector('.resume-note')?.textContent.includes('로그인 후 화면 전환')")
+  assert.equal(await read("document.querySelector('.resume-checkpoint').textContent.includes('지난 확인 이후')"), true)
+  await read("document.querySelector('.resume-checks button[title]').click()")
+  await until("document.querySelectorAll('.check-detail').length === 1 && document.querySelector('.check-detail')?.textContent.includes('Title')")
+  await read("document.querySelector('.test-results button[aria-pressed=true]').click()")
+  await until("document.querySelectorAll('.check-detail').length === 2")
   await read('window.munni.terminal.kill(' + JSON.stringify(after.sessions[0].id) + ')')
   await until("!!document.querySelector('.workspace-empty .primary-button:not(:disabled)')")
   await require('./helpers/quick-session.cjs')(win, read, until)

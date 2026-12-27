@@ -301,7 +301,9 @@ export function createTerminalServer(dataDirectory: string) {
             return respond(requestRevision(request.params, plans, tasks, sessions))
           case 'plan.implement':
           case 'plan.implementAssigned':
-            return respond(requestImplementation(request.params, plans, tasks, sessions))
+            requestImplementation(request.params, plans, tasks, sessions)
+            work.delivered(request.params)
+            return respond()
           case 'plan.show':
             return respond(plans.show(request.params.taskId))
           case 'plan.dispatch':

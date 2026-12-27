@@ -1,7 +1,7 @@
 import { useLayoutEffect, useState, type ReactNode } from 'react'
 import type { Plan, PlanGroup } from '../shared/plan'
 import { planSections, type PlanSection } from '../shared/plan-sections'
-import { groupPlan, phasePlan } from './plan-tree'
+import { groupPlan, phasePlan, treeProgress } from './plan-tree'
 import { assignedPlan, sessionsFor, type Check, type WorkNode, type Work } from '../shared/work'
 import type { TerminalSession } from '../shared/types'
 import { ContextPanel, Entry, EvidenceView, Stamp } from './Activity'
@@ -11,25 +11,30 @@ import { PlanPanel } from './PlanPanel'
 import { usePlanReview } from './PlanReview'
 import { loadPreference, savePreference } from './workspace'
 import { usePlan } from './useWork'
+import { progressSteps, selectedChecks } from './resume'
 import { Icon, IconButton } from './icons'
 
 const details = ['Context', 'Plan', 'Tests', 'Git'] as const
 type Detail = typeof details[number]
 const resultLabels = { passed: 'Passed', failed: 'Failed', skipped: 'Skipped', not_run: 'Not run', stale: 'Retest' }
 
-export function Tests({ work, plan, node, integration, sessions = [], open }: {
+export function Tests({ work, plan, node, integration, sessions = [], open, failedOnly = false }: {
+  failedOnly?: boolean
   work: Work; plan: Plan; node: WorkNode; integration: boolean; sessions: TerminalSession[]; open: (id: string) => void
 }) {
   const main = sessions.filter(s => s.processStatus === 'running' && s.taskId === work.rootId && s.agent)
   const review = usePlanReview(plan, main, open)
   const scenarios = new Map(plan.tests.map(test => [test.id, test]))
-  const checks = work.checks.filter(c => c.planTaskId === plan.taskId && scenarios.has(c.id) && (integration
-    ? c.level === 'integration' : (node.id === plan.taskId || c.taskId === node.id)))
+  const [failures, setFailures] = useState(failedOnly)
+  const results = selectedChecks(work, plan, node, integration)
+  const checks = failures ? results.filter(c => c.status === 'failed') : results
   const header = <>
     {review.toolbar}
+    {(failures || results.some(c => c.status === 'failed')) && <button type="button" className="text-action"
+      aria-pressed={failures} onClick={() => setFailures(!failures)}>{failures ? '전체 테스트 보기' : '실패한 테스트만 보기'}</button>}
     {review.unplacedDraft(checks.map(c => scenarios.get(c.id)!))}
   </>
-  if (!checks.length) return <>{header}<p className="sidebar-empty">No planned tests.</p></>
+  if (!checks.length) return <>{header}<p className="sidebar-empty">{failures ? '실패한 테스트가 없어요.' : 'No planned tests.'}</p></>
   const byTest = new Map(checks.map(check => [check.id, check]))
   const groups = planSections(plan, work.nodes, node.id).map(section => ({
     key: section.id, title: 'Unit · ' + section.title,
@@ -38,7 +43,7 @@ export function Tests({ work, plan, node, integration, sessions = [], open }: {
   groups.push({ key: 'integration', title: 'Integration', checks: checks.filter(c => c.level === 'integration') })
   return <section aria-label="Test results" className="test-results">
     {header}
-    <div className="plan-kicker">{checks.filter(c => c.status === 'passed').length} / {checks.length} passed</div>
+    <div className="plan-kicker">{results.filter(c => c.status === 'passed').length} / {results.length} passed</div>
     {groups.filter(group => group.checks.length).map(group => <div key={group.key} className="test-group">
       <h3>{group.title}</h3>
       {group.checks.map(check => {
@@ -69,44 +74,55 @@ export function Tests({ work, plan, node, integration, sessions = [], open }: {
   </section>
 }
 
-export function StageSummary({ work, node, plan, integration, phase }: {
+export function StageSummary({ work, node, plan, integration, phase, showFailures }: {
   work: Work; node: WorkNode; plan?: Plan | null; integration: boolean; phase?: PlanSection
+  showFailures?: () => void
 }) {
-  const steps = plan?.phases?.length ? plan.phases : plan?.prs.flatMap(pr =>
-    pr.commits.map(c => ({ title: c.message, status: c.status }))) ?? []
+  const steps = plan ? progressSteps(work, plan, node) : []
   const pending = steps.filter(p => p.status !== 'completed')
   const active = pending.find(p => p.status === 'in_progress') ?? pending.find(p => p.status === 'blocked')
-  const checks = work.checks.filter(c => c.planTaskId === plan?.taskId && plan.tests.some(t => t.id === c.id) &&
-    (integration ? c.level === 'integration' : node.id === plan.taskId || c.taskId === node.id))
-  const failed = checks.find(c => c.status === 'failed' || c.status === 'stale')
+  const checks = plan ? selectedChecks(work, plan, node, integration) : []
+  const failed = checks.filter(c => c.status === 'failed')
+  const stale = checks.filter(c => c.status === 'stale')
   const unchecked = checks.find(c => c.status === 'not_run' || c.status === 'skipped')
   const upcoming = pending.find(p => p.status === 'pending')
+  const waiting = node.waitingFor?.map(id => work.nodes.find(n => n.id === id)?.title).filter(Boolean)
+  const delivered = node.implementation && node.implementation.planId === plan?.id
+  let inspectFailures = false
   let current = '작업 논의'
   let next = '메인 에이전트와 대화'
   if (!plan && node.planRevision) {
     current = '계획 불러오는 중'
     next = 'Plan 탭 확인'
-  } else if (plan && integration) {
-    current = '통합 테스트'
-    next = unchecked ? unchecked.name + ' 실행' : plan.dev ? 'Dev 환경 배포 및 테스트' : '통합 테스트 결과 확인'
-  } else if (plan && phase?.status === 'pending') {
+  } else if (plan && !integration && phase?.status === 'pending' && phase.taskId === plan.taskId && !delivered) {
     current = '하위 에이전트 배정 대기'
     next = plan.status === 'draft' ? '구현 계획 검토' : '하위 에이전트 배정'
-  } else if (plan && !phase && !active && plan.status === 'draft') {
-    current = '계획 초안'
-    next = '구현 계획 검토'
+  } else if (plan && plan.status === 'draft') {
+    current = delivered ? '구현 요청 전달됨' : '계획 초안'
+    next = delivered ? '메인 에이전트의 계획 확정 대기' : '구현 계획 검토'
+  } else if (plan && !integration && waiting?.length) {
+    current = '선행 작업 대기'
+    next = waiting.join(', ') + ' 완료 후 시작'
   } else if (plan) {
-    if (active) current = active.title
-    else if (pending.length) current = '진행 대기'
-    else if (steps.length || node.status === 'completed') current = '작업 결과 검토'
-    else current = node.worker?.stage ?? node.title
-    next = (!phase && node.next) || (active?.status === 'blocked' ? '중단 원인 확인' : upcoming?.title) ||
-      (unchecked ? unchecked.name + ' 실행' : '작업 결과 확인')
+    const complete = steps.length ? !pending.length : node.status === 'completed'
+    if (integration || (complete && checks.length && (failed.length || stale.length || unchecked))) {
+      inspectFailures = failed.length > 0
+      current = checks.every(c => c.level === 'integration') ? '통합 테스트' : '테스트 검증'
+      next = failed.length ? '실패 ' + failed.length + '건 확인' : stale.length ? '재검증 ' + stale.length + '건' :
+        unchecked ? unchecked.name + ' 실행' : plan.dev ? 'Dev 배포 대상 검토' : '테스트 결과 확인'
+    } else if (complete) {
+      current = node.status === 'completed' ? '작업 완료' : '구현 완료'
+      next = plan.dev ? 'Dev 배포 대상 검토' : '변경 사항 검토'
+    } else {
+      current = active?.title ?? (pending.length ? '진행 대기' : node.worker?.stage ?? node.title)
+      next = active?.status === 'blocked' || node.status === 'blocked' ? '중단 원인 확인' :
+        upcoming?.title || node.lastUpdate?.next || '작업 결과 확인'
+    }
   }
-  if (failed) next = failed.name + (failed.status === 'stale' ? ' 재검증' : ' 실패 확인')
   return <dl className="stage-summary">
     <div><dt>현재 단계</dt><dd title={current}>{current}</dd></div>
-    <div><dt>다음 행동</dt><dd title={next}>{next}</dd></div>
+    <div><dt>다음 행동</dt><dd title={next}>{inspectFailures && showFailures
+      ? <button type="button" className="text-action" onClick={showFailures}>{next}</button> : next}</dd></div>
   </dl>
 }
 
@@ -128,6 +144,8 @@ function PlanNavigation({ order, index, inspect }: PlanNavigationProps) {
 }
 
 interface Props {
+  attention?: ReactNode
+  openDev?: () => void
   work?: Work
   node?: WorkNode
   integration: boolean
@@ -155,11 +173,12 @@ export function DetailSidebar({ collapse, centered, ...props }: Props) {
       <h2 className="region-heading">{props.devPanel ? 'Dev' : props.integration ? 'integration' : props.tree ? 'node' : 'task'}</h2>
       <IconButton icon="right" label="Hide right sidebar" aria-expanded={true} onClick={collapse} />
     </div>}
+    {props.attention}
     {props.devPanel || <DetailContent centered={centered} {...props} />}
   </aside>
 }
 
-function DetailContent({ work, node, integration, sessions, activeSession, connected, tree, open, preference,
+function DetailContent({ work, node, integration, sessions, activeSession, connected, tree, open, preference, openDev,
   workspaceId, visible = true, picker, treePlan, phase, group, planNavigation, centered }: Omit<Props, 'collapse'>) {
   const treeChild = tree && !integration && !!(group || phase || (node && node.id !== work?.rootId))
   const initial: Detail = integration ? 'Tests' : node?.worker || phase ? 'Plan' : 'Context'
@@ -172,7 +191,9 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
     if (loadPreference(gitKey, saved === 'Git')) return 'Git'
     return saved === 'Git' ? initial : saved
   })
-  function select(name: Detail) {
+  const [failedOnly, setFailedOnly] = useState(false)
+  function select(name: Detail, failures = false) {
+    setFailedOnly(failures)
     setDetail(name)
     if (!integration && !phase && !group) savePreference(gitKey, name === 'Git')
     if (name !== 'Git' || integration || phase) savePreference(preference, name)
@@ -188,9 +209,11 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
   }, [centered, treeChild])
   const ownPlan = node?.hasOwnPlan && node.id !== node.planTaskId
   const planId = integration || own ? node?.id : node?.planTaskId
-  const localPlan = usePlan(tree && planId === work?.rootId ? undefined : planId, connected)
-  const source = tree && planId === work?.rootId ? treePlan : localPlan
+  const sharedPlan = planId === work?.rootId
+  const localPlan = usePlan(sharedPlan ? undefined : planId, connected)
+  const source = sharedPlan ? treePlan : localPlan
   const plan = source?.plan && node && (group ? groupPlan(source.plan, group) : phase ? phasePlan(source.plan, phase) : assignedPlan(source.plan, node.id))
+  const progress = work && connected ? treeProgress(work, sessions, plan) : work
   const terminals = node ? sessionsFor(node.id, sessions) : []
   const live = terminals.filter(s => s.processStatus === 'running')
   const session = activeSession?.processStatus === 'running' && activeSession.taskId === node?.id
@@ -199,7 +222,7 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
   const git = useWorktree(node, session, visible && connected && !phase && !group && detail === 'Git')
   const summary = phase?.summary || node?.worker?.role || node?.goal || node?.description
   const controls = <>
-    {phase && detail !== 'Plan' && <p className="reason">{phase.title}</p>}
+    {phase && detail !== 'Plan' && detail !== 'Context' && <p className="reason">{phase.title}</p>}
     {tree && node && !integration && !phase && !group && <div className="node-terminals">
       {terminals.map(session => <button type="button" className="text-action" key={session.id} onClick={() => open(session.id)}>
         <Icon name="terminal" />{session.name}{session.processStatus === 'exited' && ' · exited'}
@@ -212,7 +235,8 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
     </nav>}
   </>
   return <>
-    {node && work && <StageSummary node={node} work={work} plan={plan} integration={integration} phase={phase} />}
+    {node && progress && <StageSummary node={node} work={progress} plan={plan} integration={integration} phase={phase}
+      showFailures={detail === 'Tests' ? undefined : () => select('Tests', true)} />}
     {(!picker || unlinked) && <nav aria-label={unlinked ? 'Terminal details' : 'Task detail views'} className="detail-nav">
       {details.filter(name => !unlinked || name === 'Context' || name === 'Git').map(name =>
         <button type="button" key={name} aria-pressed={detail === name} onClick={() => select(name)}>
@@ -234,12 +258,17 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
       !connected || !work || !node ? <p className="sidebar-empty">{connected
         ? 'Link a Task to this terminal to view details.' : 'Waiting for the terminal server…'}</p> :
       <div className="plan-content" key={detail}>
-        {controls}
-        {detail === 'Context' ? <ContextPanel plan={plan || undefined} node={node} work={work} sessions={sessions} open={open} /> :
+        {detail !== 'Context' && controls}
+        {detail === 'Context' ? <>
+          <ContextPanel plan={plan || undefined} node={node} work={progress ?? work} sessions={sessions} open={open}
+            workspaceId={workspaceId} integration={integration} scopeTitle={phase?.title ?? group?.title}
+            tests={failed => select('Tests', failed)} git={() => select('Git')} dev={node.id === work.rootId && !group && !phase ? openDev : undefined} />
+          {controls}
+        </> :
           source?.error ? <p role="alert">{source.error}</p> :
           source?.plan === undefined ? <p className="sidebar-empty">Loading plan…</p> :
           !plan ? <p className="sidebar-empty">{detail === 'Tests' ? 'No planned tests.' : 'No plan for this task yet.'}</p> :
-          detail === 'Tests' ? <Tests key={plan.id} node={node} work={work} plan={plan} integration={integration} sessions={sessions} open={open} /> : <>
+          detail === 'Tests' ? <Tests key={plan.id} failedOnly={failedOnly} node={node} work={work} plan={plan} integration={integration} sessions={sessions} open={open} /> : <>
             <PlanPanel key={plan.id} focused={!!phase} group={group} taskId={node.id} plan={plan} work={work} sessions={sessions} open={open} />
             {work.events.filter(e => e.taskId === node.id && e.kind === 'deviation').reverse().map(e =>
               <Entry key={e.seq} event={e} work={work} sessions={sessions} open={open} />)}

@@ -3,6 +3,8 @@ import type { Activity, Evidence, Work, WorkNode } from '../shared/work'
 import type { Plan } from '../shared/plan'
 import type { TerminalSession } from '../shared/types'
 import { Icon } from './icons'
+import { progressSteps, resumeNotes, selectedChecks } from './resume'
+import { loadPreference, savePreference } from './workspace'
 
 export interface WorkProps {
   work: Work
@@ -62,12 +64,7 @@ export function Entry({ event, work, sessions, open }: WorkProps & { event: Acti
   </article>
 }
 
-function Next({ plan, node }: { plan?: Plan; node: WorkNode }) {
-  if (!plan) return node.planRevision ? null : <p className="next">메인 에이전트와 대화</p>
-  // Older plans have no explicit phases. Preserve the existing progress sources.
-  const steps = plan.phases?.length ? plan.phases : plan.prs.flatMap(pr =>
-    pr.commits.map(c => ({ id: c.id, title: c.message, status: c.status })))
-  const phases = steps.length ? steps : [{ id: node.id, title: node.worker?.role || plan.goal, status: node.status }]
+function Steps({ phases }: { phases: ReturnType<typeof progressSteps> }) {
   return <ol className="phase-list" aria-label="Plan phases">
     {phases.map((step, index) => <li key={step.id} className={step.status}>
       <label><input type="checkbox" disabled checked={step.status === 'completed'} />
@@ -107,48 +104,125 @@ function Conversation({ event, latest }: { event: Activity; latest: boolean }) {
   </article>
 }
 
-export function ContextPanel(props: WorkProps & { node: WorkNode; plan?: Plan }) {
-  const { work, node, plan } = props
-  const [filter, setFilter] = useState<'all' | 'decisions' | 'changes'>('all')
-  const root = node.id === work.rootId
-  const relevant = (e: Activity) => root || e.taskId === node.id
-  const open = work.open.filter(relevant)
-  const turns = (work.conversations ?? work.events).filter(e => relevant(e) &&
-    (e.kind === 'turn' || e.kind === 'discussion'))
-  // A reply in one worker must not clear another worker's reminder.
-  const latest = new Map(turns.map(turn => [turn.taskId, turn]))
-  const actions = new Set([...latest.values()].flatMap(turn => turn.action ? [turn.action] : []))
-  const activities = work.events.filter(e => relevant(e) && (filter === 'decisions'
-    ? ['decision', 'resolution'].includes(e.kind)
-    : ['plan', 'change', 'deviation', 'progress', 'commit', 'task', 'test'].includes(e.kind))).reverse()
-  return <section className="activity-panel">
-    {(actions.size > 0 || open.length > 0) && <div className="open-list">
-      <div className="plan-kicker">내가 할 일</div>
-      {[...actions].map(action => <p key={action} className="next">{action}</p>)}
-      {open.map(event => !actions.has(event.summary) && <div key={event.seq}>
-        <p>{event.summary}</p>
-        {event.reason && <p className="reason">{event.reason}</p>}
-        <EvidenceView event={event} />
-      </div>)}
+function Progress({ work, node, plan, integration, tests, git, dev }: {
+  work: Work; node: WorkNode; plan: Plan; integration?: boolean
+  tests?: (failed: boolean) => void; git?: () => void; dev?: () => void
+}) {
+  const phases = progressSteps(work, plan, node)
+  const commits = plan.prs?.flatMap(pr => pr.commits) ?? []
+  const checks = selectedChecks(work, plan, node, integration)
+  const count = (status: string) => checks.filter(c => c.status === status).length
+  const failed = count('failed'), passed = count('passed')
+  const complete = phases.length ? phases.every(s => s.status === 'completed') : node.status === 'completed'
+  const showSteps = (plan.phases?.length || plan.workers?.length) && phases.length && !integration
+  const stats = [
+    ...(showSteps ? [{ label: '구현', steps: phases }] : []),
+    ...(!integration && commits.length ? [{ label: '커밋', steps: commits }] : []),
+  ]
+  if (!stats.length && !checks.length) return null
+  return <section className="resume-progress" aria-label="현재 진행 상황">
+    {stats.map(({ label, steps }) => {
+      const done = steps.filter(s => s.status === 'completed').length
+      return <div className="resume-metric" key={label}>
+        <span>{label}</span><progress aria-label={label} value={done} max={steps.length} />
+        <b>{done} / {steps.length}</b>
+      </div>
+    })}
+    {!!checks.length && <>
+      <div className="resume-metric">
+        <span>{checks.every(c => c.level === 'integration') ? '통합 테스트' : '테스트'}</span>
+        <progress aria-label="테스트 통과" value={passed} max={checks.length} /><b>{passed} / {checks.length}</b>
+      </div>
+      <div className="resume-checks">
+        <span>통과 {passed}</span>
+        {!!failed && <button type="button" onClick={() => tests?.(true)} title="실패한 테스트 보기">실패 {failed}</button>}
+        {!!count('stale') && <span>재검증 {count('stale')}</span>}
+        {!!count('not_run') && <span>미실행 {count('not_run')}</span>}
+        {!!count('skipped') && <span>건너뜀 {count('skipped')}</span>}
+        {tests && <button type="button" onClick={() => tests(false)}>결과 보기</button>}
+      </div>
+    </>}
+    {complete && !integration && <div className="resume-links">
+      {git && <button className="text-action" onClick={git}>변경 사항 검토</button>}
+      {dev && plan.dev && <button className="text-action" onClick={dev}>Dev 배포 대상 검토</button>}
     </div>}
-    <div className="plan-summary">
-      <div className="plan-meta"><span className={'status-dot ' + node.status} />{node.status.replace('_', ' ')}</div>
-      <h3>{root ? node.goal || node.title : node.worker?.role || node.title}</h3>
-      {node.description && <p>{node.description}</p>}
-      {!root && node.goal && <p className="reason">Goal · {node.goal}</p>}
-      <div className="plan-kicker">Next</div>
-      <Next plan={plan} node={node} />
+    {!!phases.length && !integration && <details className="resume-steps">
+      <summary>단계별 진행 상황</summary><Steps phases={phases} />
+    </details>}
+  </section>
+}
+
+function ResumeNote({ title, event, work, open, sessions }: WorkProps & { title: string; event: Activity }) {
+  const source = work.nodes.find(n => n.id === event.taskId)
+  const live = sessions.find(s => s.id === event.sessionId && s.taskId === event.taskId && s.processStatus === 'running')
+  return <div className="resume-note">
+    <div className="resume-caption"><strong>{title}</strong><Stamp at={event.at} /></div>
+    {source && source.id !== work.rootId && <small>{source.tabName || source.title}</small>}
+    <p>{event.summary}</p>
+    {event.reason && <p className="reason">{event.reason}</p>}
+    {event.next && <p className="next">당시 계획 · {event.next}</p>}
+    {live && <button className="text-action" onClick={() => open(live.id)}><Icon name="terminal" />터미널 열기</button>}
+    <EvidenceView event={event} />
+  </div>
+}
+
+export function ContextPanel(props: WorkProps & {
+  node: WorkNode; plan?: Plan; integration?: boolean; scopeTitle?: string; workspaceId?: string
+  tests?: (failed: boolean) => void; git?: () => void; dev?: () => void
+}) {
+  const { work, node, plan, scopeTitle, workspaceId } = props
+  const scoped = !!scopeTitle
+  const [filter, setFilter] = useState<'all' | 'decisions' | 'changes'>('all')
+  const { turns, recent, decision, update } = resumeNotes(work, node, plan, scoped)
+  const root = node.id === work.rootId
+  const checkpoint = 'contextSeen.' + workspaceId + '.' + node.id + (scoped ? '.' + plan?.phases.map(p => p.id).join('.') : '')
+  const [since, setSince] = useState(() => loadPreference<number | null>(checkpoint, null))
+  const [failedSave, setFailedSave] = useState(false)
+  const unread = since === null ? [] : recent.filter(e => e.seq > since)
+  const truncated = work.truncated && since !== null && since < work.events[0]?.seq - 1
+  const activities = recent.filter(e => filter === 'decisions'
+    ? ['decision', 'resolution'].includes(e.kind)
+    : ['implementation', 'plan', 'change', 'deviation', 'progress', 'commit', 'task', 'test'].includes(e.kind)).reverse()
+  const goal = scopeTitle || (root ? node.goal || node.title : node.worker?.role || node.title)
+  const lastRequest = turns.findLast(e => e.question && e.taskId === node.id)
+  return <section className="activity-panel">
+    <div className="resume-goal">
+      <div className="resume-caption"><strong>{scoped ? '선택한 작업' : root ? '작업 목표' : '담당 작업'}</strong>
+        {plan && <span>Rev. {plan.revision} · {plan.status === 'draft' ? '초안' : '확정'}</span>}
+      </div>
+      <h3>{goal}</h3>
+      {!root && !scoped && node.goal && node.goal !== goal && <p className="reason">{node.goal}</p>}
+      {lastRequest && lastRequest.question !== goal && <p className="resume-request">최근 요청 · {lastRequest.question}</p>}
+      {!scoped && node.description && node.description !== goal && <details><summary>작업 설명</summary><p>{node.description}</p></details>}
+      {!plan && !node.planRevision && <p className="next">메인 에이전트와 대화</p>}
+      {node.implementation && node.implementation.planId === plan?.id && node.planStatus === 'draft' &&
+        <p className="next">{node.implementation.summary}</p>}
     </div>
+    {plan && <Progress {...props} plan={plan} />}
+    {workspaceId && recent.length > 0 && <div className="resume-checkpoint">
+      <span>{since === null ? '최근 활동' : '지난 확인 이후 ' + unread.length + (truncated ? '+' : '') + '건'}</span>
+      {(since === null || unread.length > 0) && <button type="button" onClick={() => {
+        const saved = savePreference(checkpoint, work.cursor)
+        if (saved) setSince(work.cursor)
+        setFailedSave(!saved)
+      }}>여기까지 확인</button>}
+      {failedSave && <span role="alert">확인 위치를 저장하지 못했어요.</span>}
+    </div>}
+    {unread.length > 0 && <details className="resume-unread"><summary>새 활동 보기</summary>
+      {unread.slice().reverse().map(event => <Entry key={event.seq} event={event} {...props} />)}
+    </details>}
+    {update && <ResumeNote {...props} key={update.seq} event={update} title="마지막 진행 기록" />}
+    {decision && <ResumeNote {...props} key={decision.seq} event={decision} title={decision.kind === 'decision' ? '최근 결정' : '최근 해결 사항'} />}
     <nav className="context-filter" aria-label="Activity type">
       {(['all', 'decisions', 'changes'] as const).map(f => <button key={f} aria-pressed={f === filter}
-        onClick={() => setFilter(f)}>{f}</button>)}
+        onClick={() => setFilter(f)}>{{ all: '대화', decisions: '결정', changes: '변경' }[f]}</button>)}
     </nav>
     {filter === 'all' ? <>
       {!turns.length && <p className="reason">아직 기록된 대화가 없어요.</p>}
       {turns.map(event => <Conversation key={event.seq} event={event} latest={event === turns.at(-1)} />)}
     </> : <>
-      {work.truncated && <p className="reason">Showing the latest 150 workspace events.</p>}
-      {!activities.length && <p className="reason">No matching activity yet.</p>}
+      {work.truncated && <p className="reason">최근 워크스페이스 활동 150건에서 표시합니다.</p>}
+      {!activities.length && <p className="reason">해당 기록이 없어요.</p>}
       {activities.map(event => <Entry key={event.seq} event={event} {...props} />)}
     </>}
   </section>

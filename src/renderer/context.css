@@ -1,0 +1,64 @@
+/* Keep intervention requests reachable above every detail view. A busy
+   workspace must still leave room for the selected document. */
+.detail-sidebar { --context-edge: 10px; }
+.center-slot .detail-sidebar { --context-edge: clamp(8px, 2cqi, 24px); }
+.workspace-attention, .attention-empty {
+  flex: none; margin: 0 var(--context-edge) 9px; padding-bottom: 8px;
+  border-bottom: 1px solid var(--line); font-size: var(--doc-caption);
+}
+.attention-empty, .workspace-attention h3, .resume-caption, .resume-checkpoint {
+  display: flex; align-items: baseline; gap: 7px; color: var(--subtle); font-size: var(--doc-caption);
+}
+.attention-empty span, .workspace-attention h3 span, .resume-caption > :last-child, .resume-checkpoint button { margin-left: auto; }
+.attention-empty span, .workspace-attention h3 span { color: var(--muted); font-weight: 400; }
+.workspace-attention { display: flex; flex-direction: column; max-height: 28%; }
+.workspace-attention h3 { font-weight: 650; margin-bottom: 5px; }
+.workspace-attention h3 b { font-variant-numeric: tabular-nums; color: var(--text); }
+.workspace-attention ul { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.workspace-attention li { border-left: 2px solid var(--accent); }
+.workspace-attention li.needs-reply { border-color: var(--danger); }
+.workspace-attention li + li { margin-top: 6px; }
+.attention-row {
+  width: 100%; position: relative; display: flex; flex-direction: column; gap: 2px; align-items: stretch;
+  padding: 4px 7px 4px 9px; text-align: left; line-height: 1.5; overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+button.attention-row { transition: background-color 120ms ease; }
+button.attention-row:hover { background: var(--hover); }
+button.attention-row:active { background: var(--active); }
+.attention-row > svg { position: absolute; top: 7px; right: 7px; color: var(--subtle); }
+button.attention-row:hover > svg { color: var(--accent); }
+.attention-title { font-size: var(--doc-body); font-weight: 650; padding-right: 17px; }
+.attention-meta { display: flex; justify-content: space-between; gap: 4px; color: var(--accent); }
+.needs-reply .attention-meta { color: var(--danger); }
+.attention-meta time { color: var(--muted); flex: none; font-variant-numeric: tabular-nums; }
+.attention-body { color: var(--subtle); white-space: pre-wrap; }
+.workspace-attention .evidence { padding-left: 8px; user-select: text; overflow-wrap: anywhere; }
+.resume-goal, .resume-progress, .resume-note { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.resume-caption strong { color: var(--text); font-weight: 600; }
+.resume-caption time, .resume-note small { color: var(--muted); font-size: var(--doc-caption); }
+.resume-goal h3 { margin: 4px 0 0; overflow-wrap: anywhere; }
+.resume-request, .resume-note p { margin-top: 5px; word-break: keep-all; }
+.resume-request, .resume-steps, .resume-goal summary { color: var(--subtle); }
+.resume-metric { display: grid; grid-template-columns: minmax(66px, auto) minmax(16px, 1fr) auto; align-items: center; gap: 10px; }
+.resume-metric + .resume-metric { margin-top: 6px; }
+.resume-metric b { font-weight: 500; min-width: 7ch; text-align: right; font-variant-numeric: tabular-nums; }
+.resume-metric progress { width: 100%; height: 5px; overflow: hidden; border-radius: 3px; appearance: none; }
+.resume-metric progress::-webkit-progress-bar { background: var(--line); }
+.resume-metric progress::-webkit-progress-value { background: var(--green); }
+.resume-checks, .resume-links { display: flex; flex-wrap: wrap; gap: 2px 11px; color: var(--subtle); font-size: var(--doc-caption); }
+.resume-checks, .resume-links:not(:empty), .resume-note .text-action { margin-top: 6px; }
+.resume-checks button, .resume-checkpoint button { color: var(--accent); }
+.resume-checks button[title] { color: var(--danger); }
+.resume-checks button:hover, .resume-checkpoint button:hover { text-decoration: underline; }
+.resume-checkpoint { padding-top: 10px; flex-wrap: wrap; }
+.activity-panel .resume-steps { margin: 9px 0 0; }
+.resume-steps summary, .resume-unread summary { font-size: var(--doc-caption); }
+.resume-steps ol { margin-top: 6px; }
+.activity-panel .context-filter { padding: 12px 0 3px; }
+.activity-panel .context-filter button { padding: 3px 9px; }
+@container (max-width: 205px) {
+  .workspace-attention h3 span { display: none; }
+  .resume-metric { grid-template-columns: 1fr auto; }
+  .resume-metric progress { display: none; }
+}

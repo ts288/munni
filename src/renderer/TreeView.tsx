@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { PlanSection } from '../shared/plan-sections'
-import type { Plan } from '../shared/plan'
+import type { Plan, PlanTarget } from '../shared/plan'
 import type { TaskStatus, TerminalTab } from '../shared/types'
 import { containsPane } from '../shared/layout'
 import { WorkerGroup, WorkerNode } from './WorkerNode'
@@ -26,6 +26,7 @@ type TreeProps = WorkProps & {
   workspace?: TerminalTab
   planned?: PlanSection[]
   plan?: Plan | null
+  delivered?: (target: PlanTarget) => void
   devStatus?: string
   viewPlan: (id: string) => void
 }
@@ -372,7 +373,7 @@ export function TreeView(input: TreeProps) {
       <button type="button" disabled={props.reconnecting} onClick={() => props.reconnect()}>서버 재연결</button>
     </div> : plan && <TreePlanActions key={plan.id + '.' + plan.revision} plan={plan} feedback={feedback}
       completed={implementationComplete(plan, id => input.work.nodes.find(n => n.id === id)?.status)}
-      sessions={props.sessions} connected={props.connected} open={props.open} />}
+      sessions={props.sessions} connected={props.connected} open={props.open} delivered={props.delivered} />}
     overview={<>
       <p><b>{reasons.length ? 'Attention · ' + reasons.length : 'Next'}</b> {reasons[0] ??
         (awaiting ? '하위 에이전트 배정 · ' + awaiting : nextAction(work))}</p>

@@ -3332,3 +3332,37 @@ test('new Codex can defer its hook until first send, then restore without submit
   assert.notEqual((await show()).conversation, conversation)
   assert.deepEqual(resumed.writes, [])
 })
+
+test('implementation delivery refreshes Context, persists through progress and expires on content edits', async t => {
+  const { taskId, plan, shells, show, restart } = await workspace(t)
+  const { sessionId } = await request('tab.create', { taskId })
+  const req = { taskId, planId: plan.id, sessionId, revision: plan.revision }
+  const before = (await show()).cursor
+  await assert.rejects(request('plan.implementAssigned', req))
+  assert.equal((await show()).cursor, before)
+  shells[0].process = 'codex'
+  await request('layout.snapshot', {})
+  const socket = await runtime.connectSocket()
+  t.after(() => socket.destroy())
+  const changes = []
+  readMessages(socket, event => { if (event.event === 'work.changed') changes.push(event.taskId) })
+  await request('plan.implementAssigned', req)
+  const delivered = await show()
+  assert.deepEqual(changes, [taskId])
+  assert.equal(delivered.nodes[0].implementation.sessionId, sessionId)
+  assert.equal(delivered.nodes[0].planStatus, 'draft')
+  const confirmed = await request('plan.confirm', { taskId, revision: plan.revision })
+  assert.equal((await show()).nodes[0].implementation.planRevision, plan.revision)
+  await request('work.add', { taskId, kind: 'decision', summary: 'Keep isolated', reason: 'Avoid conflicts' })
+  await request('work.add', { taskId, kind: 'progress', summary: 'Run checks', next: 'Verify results' })
+  restart()
+  const recovered = (await show()).nodes[0]
+  assert.equal(recovered.implementation.planId, plan.id)
+  assert.equal(recovered.lastUpdate.next, 'Verify results')
+  assert.equal(recovered.lastDecision.reason, 'Avoid conflicts')
+  await request('plan.update', { taskId, revision: confirmed.revision, plan: { ...confirmed, goal: 'Revised scope' } })
+  const next = await show()
+  assert.equal(next.nodes[0].implementation, undefined)
+  assert.equal(next.nodes[0].planStatus, 'draft')
+  assert.equal(next.events.filter(e => e.kind === 'implementation').length, 1)
+})

@@ -1,7 +1,16 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { TerminalSession } from '../shared/types'
-import type { Work } from '../shared/work'
-import type { Plan } from '../shared/plan'
+import { implementationReceipt, type Activity, type Work } from '../shared/work'
+import type { Plan, PlanTarget } from '../shared/plan'
+
+// A desktop update can reconnect to an older server that doesn't journal
+// delivery. Keep its acknowledgement in this window for this revision only.
+export function withDelivery(work: Work, receipt?: Activity) {
+  const root = work.nodes.find(n => n.id === work.rootId)
+  if (!receipt || !root?.ownPlan || root.implementation || root.id !== receipt.taskId ||
+      root.ownPlan.id !== receipt.planId || root.ownPlan.revision !== receipt.planRevision) return work
+  return { ...work, nodes: work.nodes.map(n => n === root ? { ...n, implementation: receipt } : n) }
+}
 
 // Read a family once even when its terminals share a workspace.
 export function useWork(sessions: TerminalSession[], connected: boolean, report: (error: unknown) => void) {
@@ -46,7 +55,25 @@ export function useWork(sessions: TerminalSession[], connected: boolean, report:
     void refresh()
     return () => { disposed = true; off() }
   }, [ids, connected, report])
-  return families
+  const [sent, setSent] = useState<Map<string, Activity>>(() => new Map())
+  function delivered(target: PlanTarget) {
+    const work = families.get(target.taskId)
+    if (!work) return
+    const receipt = { ...implementationReceipt(target), seq: work.cursor, at: Date.now() }
+    setSent(old => new Map(old).set(target.taskId, receipt))
+  }
+  const visible = useMemo(() => {
+    if (!sent.size) return families
+    const result = new Map(families)
+    for (const [id, receipt] of sent) {
+      const work = families.get(id)
+      if (!work) continue
+      const view = withDelivery(work, receipt)
+      if (view !== work) for (const n of work.nodes) result.set(n.id, view)
+    }
+    return result
+  }, [families, sent])
+  return { families: visible, delivered }
 }
 
 export function usePlan(taskId?: string, connected = true, refreshOnFocus = false) {

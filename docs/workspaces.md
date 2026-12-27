@@ -44,6 +44,10 @@ The sidebar uses a gray ring for idle terminals, yellow for running agents, soli
 
 Agents that [report their state directly](architecture.md#status-detection) can remain idle through startup animations. For agents without direct reports or a submission hook, a spinner that disappears and leaves the input prompt ready for five seconds with no new answer returns to idle without a completion alert.
 
+The right panel keeps **내가 할 일** visible across the active workspace, including Dev. Select a waiting agent to focus its terminal. Live requests disappear when the agent resumes. A `context turn --action` reminder lets the answer finish normally. Use `context add --kind question` or `--kind approval` for a persistent blocker and resolve it when answered.
+
+When you return, **Context** shows the selected goal, recent request, implementation and test progress, last update and decision. Select the failure count to inspect failed tests. **여기까지 확인** saves a local checkpoint for this selection. Expand **새 활동 보기** on your next visit to review subsequent activity within the most recent 150 events. This checkpoint leaves open requests and the Tree's visit history intact.
+
 While Munni is open, each transition to waiting or done triggers a desktop notification for that agent. Click the notification to focus the corresponding terminal. On macOS, keep one installed copy of Munni and update it in place. Multiple builds share the same bundle ID, so macOS may open a different copy on a click. Updated builds forward the notification ID to the running instance. Older builds and notifications created before this update lack this routing information.
 
 See [status detection](architecture.md#status-detection) and [notification troubleshooting](troubleshooting.md#notifications).

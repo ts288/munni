@@ -1,9 +1,9 @@
-import { hasPhaseDetail, type Plan, type PlanContent, type TestPlan, type WorkerPlan } from './plan'
+import { hasPhaseDetail, type Plan, type PlanContent, type PlanTarget, type TestPlan, type WorkerPlan } from './plan'
 import type { TaskStatus, TaskView, TerminalSession } from './types'
 
 export const noteKinds = ['discussion', 'decision', 'change', 'deviation', 'progress', 'question', 'approval'] as const
 export type NoteKind = typeof noteKinds[number]
-export type ActivityKind = NoteKind | 'turn' | 'resolution' | 'plan' | 'task' | 'commit' | 'test'
+export type ActivityKind = NoteKind | 'turn' | 'resolution' | 'implementation' | 'plan' | 'task' | 'commit' | 'test'
 export interface Evidence {
   original?: string
   log?: string
@@ -46,6 +46,11 @@ export interface Activity extends Omit<Note, 'kind' | 'evidence'> {
   git?: { branch: string; head: string }
   run?: TestRun
   planRevision?: number
+  planId?: string
+}
+export function implementationReceipt({ taskId, sessionId, planId, revision }: PlanTarget) {
+  return { taskId, sessionId, kind: 'implementation' as const, planId, planRevision: revision,
+    summary: 'Rev. ' + revision + ' 구현 요청을 메인 에이전트에게 전달했어요.' }
 }
 export interface Check {
   id: string
@@ -65,6 +70,10 @@ export interface WorkNode extends TaskView {
   ownPlan?: Pick<Plan, 'id' | 'revision'>
   planRevision?: number
   planStatus?: Plan['status']
+  planBoundary?: number
+  implementation?: Activity
+  lastUpdate?: Activity
+  lastDecision?: Activity
   waitingFor: string[]
   commits?: { completed: number; total: number; blocked: number }
   next?: string

@@ -10,6 +10,7 @@ import { Icon, IconButton } from './icons'
 import { useConnection, useLayoutSync, useTerminalSeen } from './useLayoutSync'
 import { useDev } from './useDev'
 import { DetailSidebar } from './Details'
+import { WorkspaceActions } from './WorkspaceActions'
 import { TreeView } from './TreeView'
 import { treeFeedback } from './plan-feedback'
 import { agentOrder, plannedAgents } from './plan-tree'
@@ -127,7 +128,7 @@ export function App() {
     choose(tabId, paneId)
   }, [choose])
   const { snapshotFailed, refresh } = useLayoutSync(connected, selectionVersion, applyLayout, focusLayout, report)
-  const families = useWork(sessions, connected, report)
+  const { families, delivered } = useWork(sessions, connected, report)
   // Panel enlarges whatever the user was inspecting, including a Tree node
   // or integration tests that aren't the active terminal's Task.
   const panelView = !!activeTab && !!panelTabs[activeTab.id]
@@ -145,11 +146,17 @@ export function App() {
   useTerminalSeen(activeSession, connected && loaded && terminalVisible && !browsing, report)
   const linked = taskId ?? activeTab?.taskId ?? activeTab?.pages.flatMap(page => [...terminalPanes(page)])
     .map(leaf => sessionById.get(leaf.sessionId)?.taskId).find(Boolean)
-  const familyTask = treeContext ? linked : taskId
+  const [planTarget, setPlanTarget] = useState<{ tabId: string; id: string }>()
+  const workspaceSessions = activeTab?.pages.flatMap(page => [...terminalPanes(page)])
+    .flatMap(leaf => sessionById.get(leaf.sessionId) ?? []) ?? []
+  const plans = [...new Set(workspaceSessions.flatMap(session => session.taskId ? families.get(session.taskId) ?? [] : []))]
+  const target = planTarget && planTarget.tabId === activeTab?.id && plans.some(p => p.nodes.some(n => n.id === planTarget.id))
+    ? planTarget.id : linked
+  const familyTask = treeContext ? target : taskId
   const work = familyTask ? families.get(familyTask) : undefined
   // Preserve the last known phase order and node numbers during a disconnect.
-  const treePlan = usePlan(treeContext ? work?.rootId : undefined, connected, true)
-  const planned = useMemo(() => treePlan?.plan && work ? plannedAgents(treePlan.plan, work) : [], [treePlan, work])
+  const treePlan = usePlan(work?.rootId, connected, true)
+  const planned = useMemo(() => treeContext && treePlan?.plan && work ? plannedAgents(treePlan.plan, work) : [], [treeContext, treePlan, work])
   const selectionKey = (activeTab?.id ?? '') + '.' + work?.rootId
   const inspectedId = inspected[selectionKey] ?? work?.rootId
   const integration = treeContext && !!inspectedId && work?.checks.some(c => c.level === 'integration' &&
@@ -180,6 +187,15 @@ export function App() {
     if (panelView && focusRequest?.paneId && focusRequest.tabId === activeTab?.id) right.current?.expand(26)
   }, [panelView, focusRequest, activeTab?.id])
   const title = phase?.title ?? selectedTask?.title ?? activeTab?.name
+  const attention = activeTab && connected && loaded && <WorkspaceActions works={plans}
+    sessions={workspaceSessions} all={sessions} plan={treePlan?.plan}
+    open={id => { setBrowsing(false); void selectSession(id, treeContext) }}
+    review={id => {
+      switchView('tree')
+      setPlanTarget({ tabId: activeTab.id, id })
+      right.current?.expand()
+      setInspected(current => ({ ...current, [activeTab.id + '.' + id]: id }))
+    }} />
   const windowTitle = [productName, title].filter(Boolean).join(' — ') || 'Terminal'
   useEffect(() => { document.title = windowTitle }, [windowTitle])
   function inspect(id: string) {
@@ -424,7 +440,7 @@ export function App() {
             {tree && activeTab && (work ? <TreeView key={selectionKey} tabId={activeTab.id} workspace={activeTab} connected={connected && loaded}
               reconnect={reconnect} resumableTasks={resumableTasks} reconnecting={reconnecting || connection === 'connecting' || (connected && !loaded)}
               work={work} sessions={sessions} planned={planned} devStatus={dev.label} selected={integration || phase || group || devSelected ? inspectedId! : selectedTask?.id ?? work.rootId}
-              plan={treePlan?.plan} viewPlan={id => { inspect(id); switchView('panel') }}
+              plan={treePlan?.plan} delivered={delivered} viewPlan={id => { inspect(id); switchView('panel') }}
               inspect={inspect} open={id => void selectSession(id, true)} /> :
               <div className="workspace-empty task-recovery">
                 <span className="empty-mark"><Icon name="tree" size={26} /></span>
@@ -502,7 +518,12 @@ export function App() {
         </div>
       </Surface>
       <Surface slot={panelView ? centerSlot : rightSlot}>
-        <DetailSidebar key={detailKey + '.' + selectedTask?.id + '.' + !!phase} preference={detailKey} work={work} node={selectedTask}
+        <DetailSidebar attention={attention} key={detailKey + '.' + selectedTask?.id + '.' + !!phase} preference={detailKey} work={work} node={selectedTask}
+          openDev={work && activeTab ? () => {
+            switchView('tree')
+            setPlanTarget({ tabId: activeTab.id, id: work.rootId })
+            inspect('dev:' + work.rootId)
+          } : undefined}
           treePlan={treePlan} phase={phase} group={group} devPanel={dev.panel}
           planNavigation={index >= 0 && work ? { order, index, inspect: id => {
             treeFeedback(work, treePlan?.plan).acknowledge(id)
