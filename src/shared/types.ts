@@ -33,6 +33,7 @@ export interface TerminalSession {
   id: string
   paneId: string
   name: string
+  quick?: true
   agent?: 'codex' | 'claude'
   agentState?: AgentState
   agentVersion?: number

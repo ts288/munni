@@ -1,3 +1,4 @@
+import { QuickChat } from './quick-chat'
 import { createServer, type Socket } from 'node:net'
 import { launchWorker } from './worker-launch'
 import { constants, copyFileSync } from 'node:fs'
@@ -49,6 +50,9 @@ export function createTerminalServer(dataDirectory: string) {
     } catch (error) { console.error('Could not save workspace layout', error) }
   }
   function layoutEvent(event: ServerEvent) {
+    if (!stopping && (event.event === 'session.exited' || event.event === 'session.removed')) {
+      quick.remove(event.sessionId)
+    }
     // Shutdown also causes PTY exit callbacks. Keep the pre-shutdown layout.
     if (event.event === 'agent.state' || event.event === 'shell.state') {
       event.workspace = layout.workspaceName(event.paneId)
@@ -61,7 +65,16 @@ export function createTerminalServer(dataDirectory: string) {
     emit(event)
   }
   const sessions = new SessionManager(layoutEvent, (id, target) => {
-    if (!stopping) agents.restoreVerified(id, target)
+    if (stopping) return
+    // Codex may also defer its resume hook until the next submission. The
+    // writer lock and PTY have already been matched by CodexResume here.
+    if (target) agents.restoreVerified(id, target)
+    const { quick: isQuick, paneId } = sessions.info(id)
+    if (!isQuick) return
+    const saved = sessions.quickResume(id)
+    if (saved && !agents.caller(id)) agents.fromHook({ ...saved, sessionId: id, paneId, source: 'resume' })
+    const agent = agents.caller(id)
+    if (agent) quick.bind({ ...agent, paneId, sessionId: id, source: 'resume' })
   }, id => inbox.input(id))
   let agentTimer: NodeJS.Timeout | undefined
   function watchLayout(socket: Socket, watch: boolean) {
@@ -104,6 +117,7 @@ export function createTerminalServer(dataDirectory: string) {
   const conversations = new ConversationStore(dataDirectory)
   const layout = new Layout(sessions, tasks, layoutEvent, dataDirectory, conversations, plans)
   const agents = new AgentLinks(sessions, layout, tasks, conversations, () => layoutEvent({ event: 'layout.changed' }))
+  const quick = new QuickChat(sessions, layout, agents, sessionId => emit({ event: 'quick.changed', sessionId }))
   inbox = new Inbox(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), tasks, sessions, agents)
   const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations)
   const server = createServer(socket => {
@@ -157,6 +171,17 @@ export function createTerminalServer(dataDirectory: string) {
             const resumableTasks = request.params.watch ? conversations.resumableTasks() : undefined
             return respond({ ...snapshot, pairing, resumableTasks, incompleteRestore: request.params.watch && layout.incompleteRestore ? true : undefined })
           }
+          case 'quick.create': {
+            const { tabId, agent } = request.params
+            if (agent !== 'codex' && agent !== 'claude') throw new Error('Invalid quick agent')
+            return respond(layout.addPage(tabId, {}, undefined, { start: agent }))
+          }
+          case 'quick.show':
+            if (sessions.refreshAgents(request.params.sessionId)) emit({ event: 'layout.changed' })
+            return respond(quick.show(request.params))
+          case 'quick.send':
+            quick.send(request.params)
+            return respond()
           case 'agent.lookup':
             return respond(agents.lookup(request.params))
           case 'agent.pair':
@@ -169,11 +194,17 @@ export function createTerminalServer(dataDirectory: string) {
             const { sessionId, paneId, signal } = request.params
             const link = agents.lookup(request.params)
             if (link?.sessionId === sessionId && link.paneId === paneId &&
-                ['submit', 'permission', 'stop', 'interrupt'].includes(signal)) sessions.agentSignal(sessionId, signal, request.params.question === true ? 'question' : undefined)
+                ['submit', 'permission', 'stop', 'interrupt'].includes(signal)) {
+              sessions.agentSignal(sessionId, signal, request.params.question === true ? 'question' : undefined)
+              quick.signal(request.params)
+            }
             return respond()
           }
-          case 'agent.bind':
-            return respond(agents.fromHook(request.params))
+          case 'agent.bind': {
+            const result = agents.fromHook(request.params)
+            if (result?.status !== 'conflict') quick.bind(request.params)
+            return respond(result)
+          }
           case 'agent.remember': {
             const { taskId } = request.params
             tasks.get(taskId)

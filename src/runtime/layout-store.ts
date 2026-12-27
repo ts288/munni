@@ -5,13 +5,15 @@ import type { AgentIdentity, Axis, LayoutSnapshot, PageInfo, PaneTree, TerminalS
 import { conversationKey } from './conversation-store'
 import { writeJson } from './json-file'
 
-export type RestoreTarget = { taskId: string; agent: AgentIdentity & { cwd?: string } }
+export type SavedAgent = AgentIdentity & { cwd?: string; transcriptPath?: string }
+export type RestoreTarget = { taskId: string; agent: SavedAgent }
 
 // Pane IDs belong to the UI. A live session ID, PID, command, or terminal
 // buffer must never be used to recreate a process after a server restart.
 export type SavedTerminal = {
   kind: 'terminal'; id: string; name: string; cwd: string; taskId?: string
-  agent?: AgentIdentity & { cwd?: string }
+  agent?: SavedAgent
+  quick?: true
 }
 type Tree<T> = T | { kind: 'split'; id: string; direction: Axis; first: Tree<T>; second: Tree<T> }
 type Leaf = Extract<PaneTree, { kind: 'terminal' }>
@@ -37,18 +39,18 @@ function mapTree<A extends { kind: 'terminal' }, B extends { kind: 'terminal' }>
 }
 
 export function saveTab(tab: TerminalTab, sessions: Map<string, TerminalSession>,
-  capture?: (sessionId: string, taskId?: string) => RestoreTarget | undefined): SavedTab {
+  capture?: (sessionId: string, taskId?: string) => Pick<SavedTerminal, 'agent' | 'taskId'> | undefined): SavedTab {
   const pages = tab.pages.map(page => mapPage<Leaf, SavedTerminal>(page, leaf => {
     const session = sessions.get(leaf.sessionId)
     if (session?.processStatus !== 'running') return
     const target = capture?.(session.id, session.taskId)
-    return { kind: 'terminal', id: leaf.id, name: session.name, cwd: session.initialCwd, taskId: session.taskId, ...target }
+    return { kind: 'terminal', id: leaf.id, name: session.name, cwd: session.initialCwd, taskId: session.taskId, quick: session.quick, ...target }
   })).filter(page => page !== undefined)
   return { id: tab.id, name: tab.name, primaryPaneId: sessions.get(tab.primarySessionId)?.paneId, pages }
 }
 
 export function saveLayout(directory: string, snapshot: LayoutSnapshot,
-  capture?: (sessionId: string, taskId?: string) => RestoreTarget | undefined) {
+  capture?: (sessionId: string, taskId?: string) => Pick<SavedTerminal, 'agent' | 'taskId'> | undefined) {
   const sessions = new Map(snapshot.sessions.map(session => [session.id, session]))
   const tabs = snapshot.tabs.map(tab => saveTab(tab, sessions, capture)).filter(tab => tab.pages.length)
   writeJson(join(directory, 'layout.json'), { version: 1, tabs })
@@ -63,11 +65,14 @@ export function validateTab(tab: SavedTab, ids = new Set<string>()) {
     checkId(tree.id)
     if (tree.kind === 'terminal') {
       terminalName(tree.name)
-      if (!isAbsolute(tree.cwd) || (tree.taskId !== undefined && typeof tree.taskId !== 'string')) {
+      if ((tree.quick !== undefined && tree.quick !== true) || !isAbsolute(tree.cwd) || (tree.taskId !== undefined && typeof tree.taskId !== 'string')) {
         throw new Error('Invalid saved terminal')
       }
       if (tree.agent) {
         conversationKey(tree.agent)
+        if (tree.agent.transcriptPath !== undefined && (!tree.quick || !isAbsolute(tree.agent.transcriptPath))) {
+          throw new Error('Invalid quick transcript path')
+        }
         if (tree.agent.cwd !== undefined && !isAbsolute(tree.agent.cwd)) throw new Error('Invalid agent directory')
       }
     } else {

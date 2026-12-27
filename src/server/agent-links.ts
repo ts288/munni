@@ -3,11 +3,11 @@ import { isAbsolute } from 'node:path'
 import type { AgentIdentity, AgentResume, AgentStart, PairRequest, PaneLink } from '../shared/types'
 import { ConversationStore, conversationKey } from '../runtime/conversation-store'
 import type { Layout } from './layout'
-import type { RestoreTarget } from '../runtime/layout-store'
+import type { RestoreTarget, SavedAgent } from '../runtime/layout-store'
 import type { SessionManager } from './session-manager'
 import type { TaskStore } from './task-store'
 
-type LiveAgent = AgentIdentity & { sessionId: string; cwd?: string }
+type LiveAgent = SavedAgent & { sessionId: string }
 
 // A live caller is tied to a running PTY. Its saved Task belongs to the
 // conversation and survives the loss of both the PTY and the workspace.
@@ -100,14 +100,21 @@ export class AgentLinks {
 
   // A sibling may finish restoring first and trigger a layout write. Keep
   // the original launch target on disk without presenting it as a live pair.
-  capture(sessionId: string, taskId?: string): RestoreTarget | undefined {
+  capture(sessionId: string, taskId?: string) {
     const pending = this.restoring(sessionId)
     if (pending && (!taskId || taskId === pending.taskId)) return pending
     const agent = this.current(sessionId)
+    if (!taskId && this.sessions.info(sessionId).quick) {
+      const identity = agent && this.sessions.foreground(sessionId) === agent.provider ? agent : this.sessions.quickResume(sessionId)
+      if (identity && !this.store.get(conversationKey(identity))) {
+        const { provider, conversationId, cwd, transcriptPath } = identity
+        return { agent: { provider, conversationId, cwd, transcriptPath } }
+      }
+    }
     if (!taskId || !agent || this.sessions.foreground(sessionId) !== agent.provider ||
         this.store.get(conversationKey(agent))?.taskId !== taskId) return
-    const { provider, conversationId, cwd } = agent
-    return { taskId, agent: { provider, conversationId, cwd } }
+    const { provider, conversationId, cwd, transcriptPath } = agent
+    return { taskId, agent: { provider, conversationId, cwd, transcriptPath } }
   }
 
   private verify(agent: AgentIdentity, sessionId: string, paneId: string) {
@@ -121,13 +128,15 @@ export class AgentLinks {
     }
   }
 
-  private bind(agent: AgentIdentity & { cwd?: string }, sessionId: string) {
+  private bind(agent: SavedAgent, sessionId: string) {
     this.sessions.finishRestore(sessionId)
     const previous = this.current(sessionId)
     if (previous) this.bound.delete(conversationKey(previous))
     const id = conversationKey(agent)
     const cwd = typeof agent.cwd === 'string' && isAbsolute(agent.cwd) ? agent.cwd : undefined
-    this.bound.set(id, { sessionId, provider: agent.provider, conversationId: agent.conversationId, cwd })
+    const transcriptPath = this.sessions.info(sessionId).quick && typeof agent.transcriptPath === 'string' &&
+      isAbsolute(agent.transcriptPath) ? agent.transcriptPath : undefined
+    this.bound.set(id, { sessionId, provider: agent.provider, conversationId: agent.conversationId, cwd, transcriptPath })
     this.pending.delete(id)
     this.changed()
   }

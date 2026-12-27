@@ -1,5 +1,5 @@
 import { terminalName } from '../shared/layout'
-import type { RestoreTarget } from '../runtime/layout-store'
+import type { RestoreTarget, SavedAgent } from '../runtime/layout-store'
 import { spawn as spawnProcess } from 'node:child_process'
 import { accessSync, constants, realpathSync, statSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
@@ -21,7 +21,10 @@ const historyChunkLimit = 4096
 // up to five reports in one write. None of these edits the agent's draft.
 const mouseReports = /^(?:\x1b\[(?:<\d+;\d+;\d+[Mm]|\d+;\d+;\d+M|M[ -\u07ff]{3})){1,5}$/u
 
+export type QuickLaunch = { start?: AgentIdentity['provider']; resume?: SavedAgent }
 interface Session {
+  quickStart?: AgentIdentity['provider']
+  quickResume?: SavedAgent
   restoring?: RestoreTarget
   codexResume?: CodexResume
   info: TerminalSession
@@ -54,7 +57,11 @@ function loginShell() {
 
 // Only a new PTY may launch a saved conversation. The identity validator
 // excludes flags and shell syntax. No text is written into a running shell.
-function loginArgs(resume?: AgentIdentity, worker?: WorkerExecution) {
+function loginArgs(resume?: AgentIdentity, worker?: WorkerExecution, start?: AgentIdentity['provider']) {
+  if (start) {
+    const command = start === 'codex' ? 'codex --no-daemon' : 'claude'
+    return ['-l', '-i', '-c', command + '\nexec "$SHELL" -l']
+  }
   if (worker) {
     // Only the validated enum values can reach this login shell, never plan text.
     const { model, effort } = execution(worker)
@@ -110,17 +117,27 @@ export class SessionManager {
   private readonly sessions = new Map<string, Session>()
 
   constructor(private readonly emit: (event: ServerEvent) => void,
-    private readonly onVerified?: (id: string, target: RestoreTarget) => void,
+    private readonly onVerified?: (id: string, target?: RestoreTarget) => void,
     private readonly onInput?: (id: string) => void) {}
 
   restoring(id: string) {
     return this.sessions.get(id)?.restoring
   }
 
+  quickStart(id: string) {
+    return this.sessions.get(id)?.quickStart
+  }
+
+  quickResume(id: string) {
+    return this.sessions.get(id)?.quickResume
+  }
+
   finishRestore(id: string) {
     const session = this.get(id)
     session.restoring = undefined
     session.codexResume = undefined
+    session.quickStart = undefined
+    session.quickResume = undefined
   }
 
   list() {
@@ -140,6 +157,11 @@ export class SessionManager {
   private track(session: Session, agent: TerminalSession['agent']) {
     if (session.restoring && agent !== session.restoring.agent.provider) {
       session.restoring = undefined
+      session.codexResume = undefined
+    }
+    if (agent !== session.quickStart) session.quickStart = undefined
+    if (session.quickResume && agent !== session.quickResume.provider) {
+      session.quickResume = undefined
       session.codexResume = undefined
     }
     session.agent = agent
@@ -184,7 +206,7 @@ export class SessionManager {
       const agent = session.info.processStatus === 'running' ? foregroundAgent(session.pty) : undefined
       // A failed CLI launch may fall back to the login shell before the
       // first poll. Don't reserve that shell for a future unrelated CLI.
-      if (session.restoring && !agent && Date.now() - session.info.createdAt > 15_000 && !session.agent) {
+      if ((session.restoring || session.quickResume || session.quickStart) && !agent && Date.now() - session.info.createdAt > 15_000 && !session.agent) {
         this.finishRestore(session.info.id)
         this.emit({ event: 'layout.changed' })
         changed = true
@@ -207,11 +229,11 @@ export class SessionManager {
             session.activity.observe(session.sequence, current, titleCue(agent, session.screen.title()))
           }
           const { codexResume, restoring, info } = session
-          if (agent === 'codex' && codexResume && restoring) {
+          if (agent === 'codex' && codexResume && (restoring || session.quickResume)) {
             codexResume.observe(session.sequence, current, info.pid,
               () => { if (this.foreground(info.id) === 'codex') session.pty.write('r') },
               () => {
-                if (this.restoring(info.id) === restoring && this.foreground(info.id) === 'codex') {
+                if (session.codexResume === codexResume && this.foreground(info.id) === 'codex') {
                   this.onVerified?.(info.id, restoring)
                 }
               })
@@ -224,7 +246,7 @@ export class SessionManager {
 
   create(
     { sessionId: id, paneId, tabId, taskId }: { sessionId: string; paneId: string; tabId: string; taskId: string | null },
-    onCleanExit: () => void, cwd = homedir(), name = '1', restoring?: RestoreTarget, worker?: WorkerExecution,
+    onCleanExit: () => void, cwd = homedir(), name = '1', restoring?: RestoreTarget, worker?: WorkerExecution, quick?: QuickLaunch,
   ): TerminalSession {
     if (!usableDirectory(cwd)) {
       throw new Error(`Select an existing, accessible working directory: ${cwd}`)
@@ -240,6 +262,8 @@ export class SessionManager {
     const bin = resolve(__dirname, '../../../bin')
     env.PATH = [bin, shellNodeBin(), env.PATH].filter(Boolean).join(delimiter)
     env.MUNNI_CLI = resolve(bin, 'munni')
+    if (quick) env.MUNNI_QUICK_SESSION = '1'
+    else delete env.MUNNI_QUICK_SESSION
     // A server can outlive the agent or pane that started it. A new terminal
     // must not claim the launcher's conversation when resolving its caller.
     delete env.CODEX_THREAD_ID
@@ -252,7 +276,7 @@ export class SessionManager {
     const screen = new Screen(true)
     let pty: IPty
     try {
-      pty = spawn(shell, loginArgs(restoring?.agent, worker), { name: 'xterm-256color', cwd, cols, rows, env })
+      pty = spawn(shell, loginArgs(restoring?.agent ?? quick?.resume, worker, quick?.start), { name: 'xterm-256color', cwd, cols, rows, env })
     } catch (error) {
       screen.dispose()
       throw error
@@ -260,13 +284,16 @@ export class SessionManager {
     const info: TerminalSession = {
       id, paneId, name: label, initialCwd: cwd,
       taskId: taskId ?? undefined, shell,
-      pid: pty.pid, cols, rows, createdAt: Date.now(), processStatus: 'running', exitCode: null,
+      ...(quick && { quick: true }), pid: pty.pid, cols, rows, createdAt: Date.now(), processStatus: 'running', exitCode: null,
     }
     const shellActivity = new ShellActivity(state => {
       // An agent can take over the PTY before the next process poll.
       if (!foregroundAgent(pty)) this.emit({ event: 'shell.state', sessionId: id, paneId, name: info.name, state })
     })
     const session: Session = { info, pty, screen, shellActivity, agentVersion: 0, sequence: 0, chunks: [], bytes: 0 }
+    session.quickStart = quick?.start
+    session.quickResume = quick?.resume
+    if (quick?.resume?.provider === 'codex') session.codexResume = new CodexResume(quick.resume.conversationId)
     if (restoring) {
       session.restoring = restoring
       if (restoring.agent.provider === 'codex') session.codexResume = new CodexResume(restoring.agent.conversationId)
@@ -367,6 +394,20 @@ export class SessionManager {
       return data
     }).join('')
     return { sequence, history, historySizes, cols: info.cols, rows: info.rows }
+  }
+
+  quickState(id: string, provider: AgentIdentity['provider']) {
+    const session = this.get(id)
+    const { info, screen, activity } = session
+    if (!info.quick || this.foreground(id) !== provider || session.agent !== provider || !activity ||
+        session.restoring || session.quickResume || info.cols * info.rows > 50000) return 'unavailable'
+    const frame = screen.frame()
+    const cue = titleCue(provider, screen.title()) ?? screenCue(frame)
+    if (activity.state === 'waiting' || cue === 'waiting') return 'waiting'
+    if (activity.state === 'running' || cue === 'running') return 'running'
+    if (session.draftInput || session.composing?.size) return 'unavailable'
+    if (cue !== 'ready') return Date.now() - info.createdAt < 15000 ? 'starting' : 'unavailable'
+    return activity.state === 'idle' ? 'ready' : activity.state
   }
 
   sendReview(id: string, taskId: string, prompt: string, recipient: 'main' | 'worker' = 'main', implementation = false) {

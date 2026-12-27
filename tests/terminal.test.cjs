@@ -1,7 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs')
-const { tmpdir } = require('node:os')
+const { homedir, tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { duplexPair, Readable } = require('node:stream')
 const { setTimeout: delay } = require('node:timers/promises')
@@ -588,11 +588,11 @@ test('a session hook binds the correct provider and a new conversation invalidat
   assert.equal(await request('agent.lookup', claude), null)
 })
 
-function hook(pane, provider, session_id, source) {
+function hook(pane, provider, session_id, source, extra = {}) {
   process.env.MUNNI_SESSION_ID = pane.sessionId
   process.env.MUNNI_PANE_ID = pane.paneId
   return sessionStart(provider, Readable.from([Buffer.from(JSON.stringify({
-    hook_event_name: 'SessionStart', session_id, source, transcript_path: '/sensitive/private/file',
+    hook_event_name: 'SessionStart', session_id, source, transcript_path: '/sensitive/private/file', ...extra,
   }))]))
 }
 
@@ -1210,6 +1210,45 @@ test('an archived conversation is skipped after an explicit detach and never inf
   await open()
   assert.equal(shells.length, 5)
   assert.ok(shells.slice(3).every(s => s.args.join(' ') === '-l'))
+})
+
+test('Codex memory consolidation cannot replace a live worker or make Tree reconnect launch a duplicate', async t => {
+  const { dir, shells } = fixture(t)
+  const root = await request('task.create', { title: 'Ship', projectId: dir })
+  const task = await request('task.create', { title: 'Client', parentTaskId: root.id })
+  const pane = await request('tab.create', { taskId: task.id })
+  shells[0].process = 'codex'
+  await hook(pane, 'codex', 'working', 'startup', { cwd: dir })
+  const lookup = conversationId => request('agent.lookup', { provider: 'codex', conversationId })
+  const original = process.env.CODEX_HOME
+  t.after(() => {
+    if (original === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = original
+  })
+  delete process.env.CODEX_HOME
+  await hook(pane, 'codex', 'background', 'startup', { cwd: join(homedir(), '.codex', 'memories'), transcript_path: null })
+  assert.equal(await lookup('background'), null)
+  process.env.CODEX_HOME = join(dir, 'custom-home')
+  const cwd = join(process.env.CODEX_HOME, 'memories')
+  await hook(pane, 'codex', 'background', undefined, { cwd, transcript_path: undefined })
+  await hook(pane, 'codex', 'background', 'compact', { cwd, transcript_path: null })
+  assert.equal(await lookup('background'), null)
+  assert.equal((await lookup('working')).taskId, task.id)
+  const snapshot = await request('layout.snapshot', { watch: true })
+  assert.equal(snapshot.sessions[0].taskId, task.id)
+  assert.equal(snapshot.sessions[0].agent, 'codex')
+  assert.equal(snapshot.sessions[0].agentCwd, dir)
+  assert.deepEqual(snapshot.resumableTasks, [task.id])
+  const existing = await request('layout.reconnectTask', { tabId: pane.tabId, taskId: task.id })
+  assert.equal(existing.sessionId, pane.sessionId)
+  assert.equal(shells.length, 1)
+  await hook(pane, 'codex', 'interactive', 'startup', { cwd })
+  assert.equal((await lookup('interactive')).sessionId, pane.sessionId)
+  assert.equal(await lookup('working'), null)
+  await hook(pane, 'codex', 'working', 'resume', { cwd, transcript_path: null })
+  assert.equal((await lookup('working')).taskId, task.id)
+  await hook(pane, 'codex', 'fresh', 'clear', { cwd, transcript_path: null })
+  assert.equal((await lookup('fresh')).taskId, null)
 })
 
 test('Tree reconnect resumes one saved conversation in its own tab and reuses pending and live agents', async t => {
@@ -3149,4 +3188,147 @@ test('large pastes apply backpressure, keep surrogate pairs intact and precede t
   await Promise.all([input('Paste', text), input('Text', '!')])
   assert.equal(chunks[0].length, 65535)
   assert.equal(chunks.join(''), text + '!')
+})
+
+test('quick chat requires a verified idle composer and uses hooks without persisting prompts', async t => {
+  const { dir, shells, restart } = fixture(t)
+  const tab = await request('tab.create', { cwd: dir })
+  const { tabId } = tab
+  await assert.rejects(request('quick.create', { tabId, agent: 'codex; sh' }))
+  await assert.rejects(request('quick.show', tab))
+  const pane = await request('quick.create', { tabId, agent: 'codex' })
+  const shell = shells.at(-1)
+  assert.equal(shells[0].options.env.MUNNI_QUICK_SESSION, undefined)
+  assert.equal(shell.options.env.MUNNI_QUICK_SESSION, '1')
+  assert.match(shell.args.at(-1), /^codex --no-daemon\n/)
+  assert.equal(shell.options.cwd, dir)
+  const show = () => request('quick.show', pane)
+  assert.equal((await show()).state, 'starting')
+  shell.process = 'codex'
+  shell.output('secret log\r\n› ')
+  await assert.rejects(request('quick.send', { ...pane, text: 'bad', conversation: 'no' }))
+  const previous = process.env.MUNNI_QUICK_SESSION
+  t.after(() => {
+    if (previous === undefined) delete process.env.MUNNI_QUICK_SESSION
+    else process.env.MUNNI_QUICK_SESSION = previous
+  })
+  process.env.MUNNI_QUICK_SESSION = '1'
+  process.env.MUNNI_SESSION_ID = pane.sessionId
+  process.env.MUNNI_PANE_ID = pane.paneId
+  const call = (hook_event_name, patch) => sessionStart('codex', Readable.from([JSON.stringify({
+    session_id: 'quick-one', hook_event_name, turn_id: 'turn1', ...patch,
+  })]))
+  await call('SessionStart')
+  const { conversation, state } = await show()
+  assert.equal(state, 'ready')
+  const prompt = '한글 질문\n두 번째 줄'
+  const input = { ...pane, text: prompt, conversation }
+  for (const change of [{ tabId: 'other' }, { paneId: 'other' }, { text: '\x1b[201~\r' }, { text: '  ' }]) {
+    await assert.rejects(request('quick.send', { ...input, ...change }))
+  }
+  assert.equal(shell.writes.length, 0)
+  await request('quick.send', input)
+  assert.deepEqual(shell.writes, ['\x1b[200~' + prompt + '\x1b[201~\r'])
+  await assert.rejects(request('quick.send', input))
+  await call('UserPromptSubmit', { prompt })
+  await call('UserPromptSubmit', { prompt })
+  assert.equal((await show()).state, 'running')
+  await call('PermissionRequest')
+  assert.equal((await show()).state, 'waiting')
+  await assert.rejects(request('quick.send', input))
+  await call('Stop', { last_assistant_message: '완료했어요.' })
+  await call('Stop', { last_assistant_message: '완료했어요.' })
+  assert.deepEqual((await show()).messages, [{ role: 'user', text: prompt }, { role: 'assistant', text: '완료했어요.' }])
+  assert.doesNotMatch(readFileSync(join(dir, 'layout.json'), 'utf8'), /한글 질문|완료했어요/)
+  await request('session.write', { sessionId: pane.sessionId, data: 'draft' })
+  await assert.rejects(request('quick.send', input))
+  await request('session.write', { sessionId: pane.sessionId, data: '\x15' })
+  await call('SessionStart', { session_id: 'quick-two', source: 'resume' })
+  assert.deepEqual((await show()).messages, [])
+  await assert.rejects(request('quick.send', input))
+  restart()
+  const restored = (await request('layout.snapshot', {})).sessions.find(s => s.paneId === pane.paneId)
+  assert.equal(restored.quick, true)
+  assert.match(shells.at(-1).args.at(-1), /codex --no-daemon resume 'quick-two'/)
+})
+
+test('quick Claude session restores only a matching local transcript and refuses a shell after exit', async t => {
+  const { shells, dir } = fixture(t)
+  const { tabId } = await request('tab.create', { cwd: dir })
+  const pane = await request('quick.create', { tabId, agent: 'claude' })
+  const shell = shells.at(-1)
+  assert.match(shell.args.at(-1), /^claude\n/)
+  shell.process = 'claude'
+  shell.output('❯ ')
+  const original = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = dir
+  t.after(() => {
+    if (original === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = original
+  })
+  mkdirSync(join(dir, 'projects'))
+  const transcriptPath = join(dir, 'projects', 'saved.jsonl')
+  const user = JSON.stringify({ type: 'user', message: { role: 'user', content: 'hello' } })
+  writeFileSync(transcriptPath, user)
+  const { readTranscript } = require('../dist/runtime/server/quick-transcript')
+  const agent = { ...pane, provider: 'claude', conversationId: 'saved', source: 'resume', transcriptPath }
+  writeFileSync(join(dir, 'saved.jsonl'), user)
+  assert.deepEqual(await readTranscript(agent, join(dir, 'saved.jsonl')), [])
+  assert.deepEqual(await readTranscript({ ...agent, conversationId: 'other' }, transcriptPath), [])
+  await request('agent.bind', agent)
+  const show = () => request('quick.show', pane)
+  for (let i = 0; i < 50 && !(await show()).messages.length; i++) await delay(10)
+  const { messages, conversation } = await show()
+  assert.deepEqual(messages, [{ role: 'user', text: 'hello' }])
+  shell.process = 'zsh'
+  await assert.rejects(request('quick.send', { ...pane, conversation, text: 'no' }))
+  assert.deepEqual(shell.writes, [])
+})
+
+test('new Codex can defer its hook until first send, then restore without submitting another message', async t => {
+  const { dir, shells, restart } = fixture(t)
+  const tab = await request('tab.create', { cwd: dir })
+  const pane = await request('quick.create', { tabId: tab.tabId, agent: 'codex' })
+  const shell = shells.at(-1)
+  shell.process = 'codex'
+  shell.output('›⠁Ask Codex to do anything')
+  const { conversation, state } = await request('quick.show', pane)
+  assert.equal(state, 'ready')
+  const input = { ...pane, text: 'one', conversation }
+  await request('quick.send', input)
+  await assert.rejects(request('quick.send', input))
+  const original = process.env.CODEX_HOME
+  process.env.CODEX_HOME = dir
+  t.after(() => {
+    if (original === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = original
+  })
+  mkdirSync(join(dir, 'sessions'))
+  const transcriptPath = join(dir, 'sessions', 'rollout-test-chat.jsonl')
+  const agent = { ...pane, provider: 'codex', conversationId: 'chat', source: 'startup', transcriptPath }
+  await request('agent.bind', agent)
+  await request('agent.signal', { ...agent, signal: 'submit', quickText: 'one' })
+  await request('agent.signal', { ...agent, signal: 'stop', quickText: 'two' })
+  const expected = [{ role: 'user', text: 'one' }, { role: 'assistant', text: 'two' }]
+  assert.deepEqual((await request('quick.show', pane)).messages, expected)
+  writeFileSync(transcriptPath, [
+    { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: 'one' }] } },
+    { type: 'item_completed', item: { type: 'AgentMessage', phase: 'commentary', content: [{ type: 'Text', text: 'secret' }] } },
+    { type: 'item_completed', item: { type: 'AgentMessage', phase: 'final_answer', content: [{ type: 'Text', text: 'two' }] } },
+    { type: 'task_complete', last_agent_message: 'two' },
+  ].map(payload => JSON.stringify({ type: 'event_msg', payload })).join('\n'))
+  restart()
+  const resumed = shells.at(-1)
+  resumed.process = 'codex'
+  resumed.output('› ')
+  const writer = require('../dist/runtime/runtime/codex-writer')
+  const verify = t.mock.method(writer, 'codexOwnsThread', async (pid, id) => pid === resumed.pid && id === 'chat')
+  const snapshot = await request('layout.snapshot', {})
+  const target = { ...pane, sessionId: snapshot.sessions.find(s => s.quick).id }
+  assert.equal(verify.mock.callCount(), 1)
+  const show = () => request('quick.show', target)
+  for (let i = 0; i < 50 && !(await show()).messages.length; i++) await delay(10)
+  assert.deepEqual((await show()).messages, expected)
+  assert.notEqual((await show()).conversation, conversation)
+  assert.deepEqual(resumed.writes, [])
 })

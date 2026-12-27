@@ -1,13 +1,17 @@
+import { homedir } from 'node:os'
+import { resolve } from 'node:path'
+import { internalPrompt } from '../shared/quick'
 import type { AgentStart, AgentSignal } from '../shared/types'
 import { readInput, request } from './common'
 
-// Hook input can include a transcript path. Pass only the conversation key
-// and launch directory to the server. No prompt, transcript or shell commands.
+// Only dedicated quick terminals forward chat text.
 export async function sessionStart(provider: AgentStart['provider'], input: NodeJS.ReadableStream) {
   const { MUNNI_SESSION_ID: sessionId, MUNNI_PANE_ID: paneId } = process.env
   if (!sessionId || !paneId) return
   const event = JSON.parse(await readInput(input))
   if (!event?.session_id || event.agent_id) return
+  const quick = process.env.MUNNI_QUICK_SESSION === '1'
+  const transcriptPath = quick && typeof event.transcript_path === 'string' ? event.transcript_path : undefined
   if (event.hook_event_name !== 'SessionStart') {
     let signal: AgentSignal
     switch (event.hook_event_name) {
@@ -23,14 +27,26 @@ export async function sessionStart(provider: AgentStart['provider'], input: Node
       default: return
     }
     // A missing integration must never interfere with a tool or approval.
+    const turnId = typeof event.turn_id === 'string' && /^[\w.-]{1,160}$/.test(event.turn_id) ? event.turn_id : undefined
+    const caller = { provider, sessionId, paneId, conversationId: event.session_id, turnId }
+    const internal = typeof event.prompt === 'string' && internalPrompt(event.prompt)
+    const message = signal === 'submit' && !internal ? event.prompt : signal === 'stop' ? event.last_assistant_message : undefined
+    const quickText = quick && typeof message === 'string' ? message.slice(0, 100_000) : undefined
     const question = signal === 'permission' && event.tool_name === 'AskUserQuestion' ? true : undefined
-    await request('agent.signal', { provider, sessionId, paneId, conversationId: event.session_id, signal, question }).catch(() => {})
+    await request('agent.signal', { ...caller, signal, question, quickText, transcriptPath }).catch(() => undefined)
     return
   }
-  if (!['startup', 'resume', 'clear', 'compact', 'fork'].includes(event.source ?? 'startup')) return
+  const source = event.source ?? 'startup'
+  if (!['startup', 'resume', 'clear', 'compact', 'fork'].includes(source)) return
+  const cwd = typeof event.cwd === 'string' ? event.cwd : undefined
+  // Codex memory consolidation inherits the pane IDs and emits SessionStart
+  // for a temporary thread. Binding it would detach the interactive worker.
+  if (provider === 'codex' && (source === 'startup' || source === 'compact') && cwd && !event.transcript_path) {
+    const home = process.env.CODEX_HOME || resolve(homedir(), '.codex')
+    if (resolve(cwd) === resolve(home, 'memories')) return
+  }
   const result = await request('agent.bind', {
-    provider, sessionId, paneId, conversationId: event.session_id, source: event.source ?? 'startup',
-    cwd: typeof event.cwd === 'string' ? event.cwd : undefined,
+    provider, sessionId, paneId, transcriptPath, conversationId: event.session_id, source, cwd,
   })
   if (result?.status === 'conflict') {
     return { systemMessage: 'Munni kept the Task already linked to this terminal. Resume this conversation in a free terminal to restore its Task.' }

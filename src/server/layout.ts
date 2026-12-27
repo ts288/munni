@@ -3,7 +3,7 @@ import { agentTabName, terminalName, containsPane, replacePane, taskLabel, termi
 import type { PlanStore } from './plan-store'
 import { splitDirections, type CurrentPane, type LayoutFocus, type PageTarget, type PaneInfo, type PaneLink, type PaneSplit, type PaneTree,
   type TabCreate, type TerminalOptions, type TerminalSession, type TerminalTab } from '../shared/types'
-import { nextNumberedName, SessionManager, usableDirectory } from './session-manager'
+import { nextNumberedName, SessionManager, usableDirectory, type QuickLaunch } from './session-manager'
 import { conversationKey, type ConversationStore } from '../runtime/conversation-store'
 import { restoreLayout, type RestoreTarget } from '../runtime/layout-store'
 import type { TaskStore } from './task-store'
@@ -48,11 +48,20 @@ export class Layout {
           }
         } catch (error) { console.error('Could not verify saved agent for pane', pane.id, error) }
       }
+      if (pane.quick && !pane.taskId && pane.agent) {
+        const key = conversationKey(pane.agent)
+        const dir = pane.agent.cwd ?? pane.cwd
+        if (!launched.has(key) && !conversations.get(key) && usableDirectory(dir)) {
+          resume = pane.agent
+          cwd = dir
+        }
+      }
       // Reserve this pane while the provider starts. Publish the Task only
       // after a hook, confirmed pairing or verified local writer.
       this.sessions.create({
         sessionId, paneId: pane.id, tabId, taskId: null,
-      }, () => this.killSession(sessionId), cwd, pane.name, resume && pane.taskId ? { agent: resume, taskId: pane.taskId } : undefined)
+      }, () => this.killSession(sessionId), cwd, pane.name, resume && pane.taskId ? { agent: resume, taskId: pane.taskId } : undefined,
+        undefined, pane.quick ? { resume: pane.taskId ? undefined : resume } : undefined)
       if (resume) launched.add(conversationKey(resume))
       return sessionId
     }, () => { this.incompleteRestore = true })
@@ -189,7 +198,7 @@ export class Layout {
   }
 
   private spawn(tab: Workspace, leaf: Leaf, taskId: string | null, cwd?: string, name?: string, openInGui = false,
-    worker?: WorkerExecution, restoring?: RestoreTarget) {
+    worker?: WorkerExecution, restoring?: RestoreTarget, quick?: QuickLaunch) {
     const previous = this.tabs.get(tab.id)
     // PTY names are independent from page numbers and can be changed separately.
     const label = name === undefined ? nextNumberedName(previous ? this.panes(previous) : []) : name
@@ -197,7 +206,7 @@ export class Layout {
     try {
       this.sessions.create({
         sessionId: leaf.sessionId, paneId: leaf.id, tabId: tab.id, taskId,
-      }, () => this.killSession(leaf.sessionId), cwd, label, restoring, worker)
+      }, () => this.killSession(leaf.sessionId), cwd, label, restoring, worker, quick)
     } catch (error) {
       if (previous) this.tabs.set(tab.id, previous)
       else this.tabs.delete(tab.id)
@@ -220,7 +229,8 @@ export class Layout {
     return this.sessions.info(sessionId)
   }
 
-  addPage(tabId: string, options: TerminalOptions, worker?: { taskId: string; execution: WorkerExecution } | RestoreTarget) {
+  addPage(tabId: string, options: TerminalOptions, worker?: { taskId: string; execution: WorkerExecution } | RestoreTarget,
+    quick?: QuickLaunch) {
     const tab = this.getTab(tabId)
     const leaf = { kind: 'terminal', id: randomUUID(), sessionId: randomUUID() } as const
     const taskId = worker?.taskId ?? this.workspaceTask(tab)
@@ -232,7 +242,7 @@ export class Layout {
     // before publishing the Task link. Never paste a command into an existing PTY.
     const resume = worker && 'agent' in worker ? worker : undefined
     this.spawn(updated, leaf, resume ? null : taskId, cwd, name, false,
-      worker && 'execution' in worker ? worker.execution : undefined, resume)
+      worker && 'execution' in worker ? worker.execution : undefined, resume, quick)
     return this.describe(updated, leaf)
   }
 

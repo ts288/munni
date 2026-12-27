@@ -183,6 +183,13 @@ export class Workspaces {
           }
         } catch { warnings.push('Conversation links unavailable. Skipped resume for ' + pane.name) }
       }
+      if (!id && pane.quick && pane.agent && !match) {
+        const key = conversationKey(pane.agent)
+        if (!claimed.has(key) && !this.conversations.get(key)) {
+          claimed.add(key)
+          resume = pane.agent
+        }
+      }
       if (match) {
         // Keep even an idle shell. If its agent ended meanwhile, resume in
         // another fresh PTY so input can never land in a running program.
@@ -215,7 +222,8 @@ export class Workspaces {
       const paneId = sessions.some(s => s.paneId === pane.id) ? randomUUID() : pane.id
       try {
         this.sessions.create({ sessionId, paneId, tabId: saved.id, taskId: id ?? null },
-          () => this.layout.killSession(sessionId), cwd, pane.name, resume && id ? { agent: resume, taskId: id } : undefined)
+          () => this.layout.killSession(sessionId), cwd, pane.name, resume && id ? { agent: resume, taskId: id } : undefined,
+          undefined, pane.quick ? { resume: id ? undefined : resume } : undefined)
       } catch (error) {
         warnings.push(pane.name + ' could not start. ' + (error as Error).message)
         return
