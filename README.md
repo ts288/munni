@@ -72,7 +72,7 @@ npm start
   <tr>
     <td width="50%" valign="top">
       <h3>Find the agent that needs you</h3>
-      <p>Red means a question or approval is waiting. Yellow means work is running. Green marks an unread answer. Click a notification to open the right pane.</p>
+      <p>A red dot means a question or approval is waiting. A red ring marks a failed turn. Yellow means work is running. Green marks an unread answer. Click a notification to open the right pane.</p>
       <img src="docs/images/agents.png" alt="Codex and Claude Code sessions with different activity indicators">
     </td>
     <td width="50%" valign="top">

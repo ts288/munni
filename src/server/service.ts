@@ -169,7 +169,7 @@ export function createTerminalServer(dataDirectory: string) {
             const { sessionId, paneId, signal } = request.params
             const link = agents.lookup(request.params)
             if (link?.sessionId === sessionId && link.paneId === paneId &&
-                ['submit', 'permission', 'stop', 'interrupt'].includes(signal)) sessions.agentSignal(sessionId, signal)
+                ['submit', 'permission', 'stop', 'interrupt'].includes(signal)) sessions.agentSignal(sessionId, signal, request.params.question === true ? 'question' : undefined)
             return respond()
           }
           case 'agent.bind':

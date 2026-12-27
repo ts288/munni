@@ -1,4 +1,9 @@
-import type { AgentIdentity, AgentSignal, AgentState, TerminalFrame } from '../shared/types'
+import type { AgentIdentity, AgentSignal, AgentState, TerminalFrame, WaitKind } from '../shared/types'
+import type { ProgramStatus } from '../runtime/screen'
+
+const programStates: Record<ProgramStatus, AgentState> = {
+  idle: 'idle', working: 'running', blocked: 'waiting', done: 'done', error: 'error', clear: 'idle',
+}
 
 // The title is private to the terminal server. Ignore arbitrary task names.
 export function titleCue(agent: AgentIdentity['provider'], title: string) {
@@ -15,7 +20,8 @@ function activityLine(line: string) {
   return / \((?:\d+[hm] )*\d+s(?: • [^)]+ to interrupt)?\)(?: · .*)?$/u.test(line)
 }
 
-const isComposer = (line: string) => /^[›❯](?!\s*\d+\.\s)(?:\s|$)/u.test(line)
+// Codex can animate braille dots in the space just after the prompt.
+const isComposer = (line: string) => /^[›❯](?![\s\u2800-\u28ff]*\d+\.\s)(?:[\s\u2800-\u28ff]|$)/u.test(line)
 
 // The input and its footer are visible during a turn, including while the
 // terminal redraws on focus or resize. Compare only output above the controls.
@@ -70,6 +76,8 @@ export function screenCue(frame: TerminalFrame) {
 // progress and unacknowledged completion separate.
 export class AgentActivity {
   state: AgentState = 'idle'
+  wait?: { kind: WaitKind; since: number }
+  private reported?: { state: AgentState; seen: boolean; kind?: WaitKind }
   private prompted = false
   private finished?: 'screen' | 'hook'
   private runningOutput?: string
@@ -81,16 +89,42 @@ export class AgentActivity {
   private submitted = false
   private lastCompletion?: string
 
-  constructor(private readonly changed: (state: AgentState) => void) {}
+  constructor(private readonly changed: (state: AgentState) => void, private readonly waitChanged?: () => void) {}
 
-  private set(state: AgentState) {
-    if (state === this.state) return
+  private set(state: AgentState, kind?: WaitKind) {
+    if (state === this.state) {
+      if (this.wait && kind && this.wait.kind !== kind) {
+        this.wait = { kind, since: Date.now() }
+        this.waitChanged?.()
+      }
+      return
+    }
+    this.wait = state === 'waiting' ? { kind: kind ?? 'input', since: Date.now() } : undefined
     this.state = state
     this.candidate = undefined
     this.changed(state)
   }
 
-  signal(signal: AgentSignal | 'request' | 'resolved' | 'seen') {
+  get reporting() {
+    return this.reported !== undefined
+  }
+
+  // An OSC 7501 report owns this foreground agent's state until it exits.
+  // Keep the last report separate from the visible badge so repeated 'done'
+  // reports cannot recreate an already acknowledged notification.
+  report(status: ProgramStatus, kind?: WaitKind) {
+    if (status === 'clear' && !this.reporting) return
+    const state = programStates[status]
+    if (state === 'waiting') kind ??= 'input'
+    if (state === this.reported?.state && kind === this.reported.kind) return
+    this.reported = { state, seen: false, kind }
+    this.candidate = this.runningOutput = undefined
+    if (!this.prompted) this.set(state, kind)
+  }
+
+  signal(signal: AgentSignal | 'request' | 'resolved' | 'seen', kind?: WaitKind) {
+    // Munni Task requests and local acknowledgement are independent of CLI hooks.
+    if (this.reporting && signal !== 'request' && signal !== 'resolved' && signal !== 'seen') return
     switch (signal) {
       case 'submit':
         this.submitted = true
@@ -105,12 +139,13 @@ export class AgentActivity {
         break
       case 'permission':
         this.finished = undefined
-        this.set('waiting')
+        this.set('waiting', kind ?? 'permission')
         break
       case 'resolved':
         if (this.prompted) {
           this.prompted = false
-          this.set(this.hookTurn ? 'running' : 'idle')
+          if (this.reported) this.set(this.reported.seen ? 'idle' : this.reported.state, this.reported.kind)
+          else this.set(this.hookTurn ? 'running' : 'idle')
         }
         break
       case 'stop':
@@ -120,12 +155,16 @@ export class AgentActivity {
         this.reset()
         break
       case 'seen':
-        if (this.state === 'done') this.set('idle')
+        if (this.state === 'done' || this.state === 'error') {
+          if (this.reported) this.reported.seen = true
+          this.set('idle')
+        }
         break
     }
   }
 
   input(data: string) {
+    if (this.reporting) return
     if (data === '\x03') this.signal('interrupt')
     const enter = data.endsWith('\r') || data.endsWith('\n')
     if (enter) {
@@ -172,6 +211,7 @@ export class AgentActivity {
   }
 
   observe(sequence: number, frame: () => TerminalFrame, titleState?: ReturnType<typeof titleCue>) {
+    if (this.reporting) return
     if (sequence === this.lastSequence) {
       // A partial redraw must not produce a completion notification.
       this.checkCompletion()

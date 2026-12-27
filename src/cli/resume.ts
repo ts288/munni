@@ -23,7 +23,8 @@ export async function sessionStart(provider: AgentStart['provider'], input: Node
       default: return
     }
     // A missing integration must never interfere with a tool or approval.
-    await request('agent.signal', { provider, sessionId, paneId, conversationId: event.session_id, signal }).catch(() => {})
+    const question = signal === 'permission' && event.tool_name === 'AskUserQuestion' ? true : undefined
+    await request('agent.signal', { provider, sessionId, paneId, conversationId: event.session_id, signal, question }).catch(() => {})
     return
   }
   if (!['startup', 'resume', 'clear', 'compact', 'fork'].includes(event.source ?? 'startup')) return

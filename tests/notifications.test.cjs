@@ -37,6 +37,23 @@ test('Munni sends actionable OS notices for live agent transitions and never inc
   assert.equal(terminalNotice({ event: 'session.exited' }), undefined)
 })
 
+test('direct reports suppress fallback notices and keep acknowledged failures read after a Task question', () => {
+  const { app, shown } = fixture()
+  const activity = new AgentActivity(state => app.receive({ ...codex, state }))
+  activity.report('idle')
+  activity.observe(1, () => assert.fail('a reporting agent should not need its screen'), 'running')
+  activity.report('working')
+  activity.signal('permission')
+  activity.signal('stop')
+  activity.report('error')
+  activity.signal('seen')
+  activity.report('error')
+  activity.signal('request')
+  activity.signal('resolved')
+  assert.equal(activity.state, 'idle')
+  assert.deepEqual(shown.map(n => n.title), ['에이전트 작업 실패', '입력 또는 권한 승인 필요'])
+})
+
 test('macOS launch and second-instance forwarding preserve only the clicked pane, once per notice', () => {
   const source = fixture()
   const target = fixture()

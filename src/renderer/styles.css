@@ -152,6 +152,7 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
 .session-select .agent-idle { background: transparent; border: 1px solid var(--muted); }
 .session-select .agent-running { background: light-dark(var(--yellow), #e5c07b); }
 .session-select .agent-waiting { background: light-dark(var(--danger), #e06c75); }
+.session-select .agent-error { background: transparent; border: 2px solid light-dark(var(--danger), #e06c75); }
 .session-select .agent-done { background: light-dark(var(--green), #98c379); }
 .status-dot.exited, .status-dot.disconnected, .status-dot.blocked { background: var(--danger); }
 .status-dot.connecting, .status-dot.in_progress { background: var(--yellow); }

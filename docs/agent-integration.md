@@ -2,7 +2,7 @@
 
 [Munni](../README.md) · [All guides](../README.md#documentation)
 
-Run an installed agent in a Munni terminal. The sidebar can detect foreground agents without hooks. Each optional integration has a different purpose.
+Run an installed agent in a Munni terminal. Codex and Claude Code versions that report [OSC 7501 status](architecture.md#status-detection) update the sidebar directly without hooks. Each optional integration has a different purpose.
 
 | Integration | What it changes |
 | --- | --- |

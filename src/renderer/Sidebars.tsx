@@ -105,7 +105,10 @@ function SidebarItem(props: ItemProps & {
   </li>
 }
 
-const labels = { idle: 'Idle', running: 'Running', waiting: 'Needs attention · Input or permission required', done: 'Completed · Unread' }
+const labels = {
+  idle: 'Idle', running: 'Running', waiting: 'Needs attention · Input or permission required',
+  done: 'Completed · Unread', error: 'Failed · Unread',
+}
 
 function StatusDot({ state }: { state: AgentState }) {
   return <span className={'status-dot agent-' + state} role="img" title={labels[state]} aria-label={labels[state]} />
@@ -172,8 +175,8 @@ export function SessionsSidebar({
               const directory = cwd?.split('/').pop()
               const states = tab.pages.flatMap(page =>
                 [...terminalPanes(page)].map(leaf => stateOf(sessionById.get(leaf.sessionId))))
-              const state = states.includes('waiting') ? 'waiting' : states.includes('done') ? 'done'
-                : states.includes('running') ? 'running' : 'idle'
+              const state = states.includes('waiting') ? 'waiting' : states.includes('error') ? 'error'
+                : states.includes('done') ? 'done' : states.includes('running') ? 'running' : 'idle'
               return <SidebarItem key={tab.id} kind="workspace" item={tab} selected={tab.id === activeTab?.id}
                 connected={connected} select={choose} rename={renameTab} remove={closeTab}
                 indicator={<StatusDot state={state} />}>

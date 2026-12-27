@@ -21,11 +21,11 @@ export function notificationLaunch(info: unknown) {
 export function terminalNotice(event: ServerEvent): Notice | undefined {
   if (event.event !== 'agent.state' && event.event !== 'shell.state') return
   const { state, paneId, workspace, name } = event
-  if (state !== 'waiting' && state !== 'done') return
+  if (state !== 'waiting' && state !== 'done' && state !== 'error') return
   const agent = event.event === 'agent.state' ? event.agent === 'codex' ? 'Codex' : 'Claude Code' : undefined
   return {
     paneId,
-    title: state === 'waiting' ? waitingTitle : agent ? '답변 완료' : '터미널 작업 완료',
+    title: state === 'waiting' ? waitingTitle : state === 'error' ? '에이전트 작업 실패' : agent ? '답변 완료' : '터미널 작업 완료',
     body: [workspace, agent, name].filter(Boolean).join(' · '),
   }
 }

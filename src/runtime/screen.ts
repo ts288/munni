@@ -1,7 +1,9 @@
-import type { TerminalFrame, TerminalMouse } from '../shared/types'
+import type { TerminalFrame, TerminalMouse, WaitKind } from '../shared/types'
+
+export type ProgramStatus = 'idle' | 'working' | 'blocked' | 'done' | 'error' | 'clear'
 
 export interface Screen {
-  write(text: string): string
+  write(text: string, onStatus?: (state: ProgramStatus, app: string, kind?: WaitKind) => void): string
   title(): string
   snapshot(): string | undefined
   resize(cols: number, rows: number, cellWidth: number, cellHeight: number): string

@@ -1,17 +1,17 @@
 import { terminalName } from '../shared/layout'
 import type { RestoreTarget } from '../runtime/layout-store'
 import { spawn as spawnProcess } from 'node:child_process'
-import { accessSync, constants, statSync } from 'node:fs'
+import { accessSync, constants, realpathSync, statSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, resolve } from 'node:path'
 import { spawn, type IPty } from 'node-pty'
-import type { AgentIdentity, Attachment, ReplaySize, TerminalSession } from '../shared/types'
+import type { AgentIdentity, Attachment, ReplaySize, TerminalSession, WaitKind } from '../shared/types'
 import { conversationKey } from '../runtime/conversation-store'
 import type { ServerEvent } from '../shared/protocol'
 import { CodexResume } from './codex-resume'
 import { AgentActivity, screenCue, titleCue } from './agent-activity'
 import { ShellActivity } from './shell-activity'
-import { Screen } from '../runtime/screen'
+import { Screen, type ProgramStatus } from '../runtime/screen'
 import { removeNpmPrefix } from '../runtime/paths'
 import { execution, type WorkerExecution } from '../shared/worker-execution'
 
@@ -85,6 +85,12 @@ function foregroundAgent(pty: IPty): TerminalSession['agent'] {
   try {
     const name = basename(pty.process || '')
     if (name === 'codex' || name === 'claude') return name
+    // macOS can report the native Claude Code binary's version instead of
+    // its symlink name. Match the installed executable, never a version alone.
+    if (process.platform === 'darwin' && /^\d+\.\d+\.\d+$/.test(name)) {
+      const binary = realpathSync(resolve(homedir(), '.local/bin/claude'))
+      if (binary === resolve(homedir(), '.local/share/claude/versions', name)) return 'claude'
+    }
   } catch {
     // The PTY can disappear between the process check and onExit.
   }
@@ -123,7 +129,7 @@ export class SessionManager {
 
   layoutSessions() {
     return Array.from(this.sessions.values(), ({ info, agent, activity, agentVersion }) =>
-      agent ? { ...info, agent, agentState: activity?.state, agentVersion } : info)
+      agent ? { ...info, agent, agentState: activity?.state, agentWait: activity?.wait, agentVersion } : info)
   }
 
   foreground(id: string) {
@@ -145,10 +151,10 @@ export class SessionManager {
       session.agentVersion++
       const { id, paneId, name } = session.info
       this.emit({ event: 'agent.state', sessionId: id, paneId, agent, name, state })
-    }) : undefined
+    }, () => this.emit({ event: 'layout.changed' })) : undefined
   }
 
-  agentSignal(id: string, signal: Parameters<AgentActivity['signal']>[0]) {
+  agentSignal(id: string, signal: Parameters<AgentActivity['signal']>[0], kind?: WaitKind) {
     const session = this.sessions.get(id)
     if (!session) return
     const agent = this.foreground(id)
@@ -157,13 +163,13 @@ export class SessionManager {
     // A permission hook can precede the actual dialog or arrive after an
     // automatic decision. Don't notify while the live CLI still shows work.
     // A visible prompt on the following frame will raise the alert normally.
-    if (signal === 'permission') {
+    if (signal === 'permission' && !session.activity?.reporting) {
       const cue = titleCue(agent, session.screen.title()) ??
         (session.info.cols * session.info.rows <= 50000 ? screenCue(session.screen.frame()) : undefined)
       if (cue === 'running') return
     }
-    if (signal === 'interrupt') session.implementationSentAt = undefined
-    session.activity?.signal(signal)
+    if (signal === 'interrupt' && !session.activity?.reporting) session.implementationSentAt = undefined
+    session.activity?.signal(signal, kind)
   }
 
   seen(id: string, version: number) {
@@ -197,7 +203,9 @@ export class SessionManager {
             session.shellActivity.observe(session.sequence, current)
             continue
           }
-          session.activity.observe(session.sequence, current, titleCue(agent, session.screen.title()))
+          if (!session.activity.reporting) {
+            session.activity.observe(session.sequence, current, titleCue(agent, session.screen.title()))
+          }
           const { codexResume, restoring, info } = session
           if (agent === 'codex' && codexResume && restoring) {
             codexResume.observe(session.sequence, current, info.pid,
@@ -264,11 +272,24 @@ export class SessionManager {
       if (restoring.agent.provider === 'codex') session.codexResume = new CodexResume(restoring.agent.conversationId)
     }
     this.sessions.set(id, session)
+    const onStatus = (status: ProgramStatus, app: string, kind?: WaitKind) => {
+      // The first report can arrive before the first foreground poll. Never
+      // let arbitrary terminal output establish an agent's identity.
+      const agent = foregroundAgent(pty)
+      const provider = app === 'claude-code' ? 'claude' : app
+      if (!agent || (provider && provider !== agent)) return
+      if (agent !== session.agent) {
+        if (status === 'clear') return
+        this.track(session, agent)
+        this.emit({ event: 'layout.changed' })
+      }
+      session.activity?.report(status, kind)
+    }
     pty.onData(data => {
       if (!data || info.processStatus !== 'running' || !this.sessions.has(id)) return
       // Queries can arrive before the GUI opens the pane, or with no GUI at all.
       try {
-        const reply = screen.write(data)
+        const reply = screen.write(data, onStatus)
         if (reply) pty.write(reply)
       } catch (error) {
         console.error('Terminal query failed', id, error)
@@ -355,17 +376,18 @@ export class SessionManager {
       throw new Error(`Select a live ${recipient} Codex or Claude terminal for this workspace.`)
     }
     const state = session.activity?.state
-    if (state !== 'idle' && state !== 'done') throw new Error(`Wait for the ${recipient} agent to finish or answer its prompt first.`)
-    // Cover the interval before the first hook or screen update. A CLI
+    if (state !== 'idle' && state !== 'done' && state !== 'error') throw new Error(`Wait for the ${recipient} agent to finish or answer its prompt first.`)
+    // Cover the interval before the first report, hook or screen update. A CLI
     // without hooks must still be able to retry after a lost request.
-    if (implementation && session.implementationSentAt && Date.now() - session.implementationSentAt < 3000) {
-      throw new Error('Implementation request already sent. Wait for the main agent to respond.')
+    const guard = implementation || (recipient === 'worker' && session.activity?.reporting)
+    if (guard && session.implementationSentAt !== undefined && Date.now() - session.implementationSentAt < 3000) {
+      throw new Error(`Implementation request already sent. Wait for the ${recipient} agent to respond.`)
     }
     if (session.draftInput || session.composing?.size) throw new Error(`Finish the current input in the ${recipient} terminal first.`)
     this.write(id, '\x1b[200~' + prompt + '\x1b[201~\r')
-    // Reject a second dispatch even before the CLI redraws or emits its first hook.
-    if (recipient === 'worker') session.activity?.signal('submit')
-    if (implementation) session.implementationSentAt = Date.now()
+    // Only legacy agents use a synthetic submit to track worker dispatch.
+    if (recipient === 'worker' && !session.activity?.reporting) session.activity?.signal('submit')
+    if (guard) session.implementationSentAt = Date.now()
   }
 
   // IME pre-edit text lives in the renderer until it is committed. Track
@@ -389,6 +411,8 @@ export class SessionManager {
     if (!agent || !activity || session.restoring || session.draftInput || session.composing?.size ||
         info.cols * info.rows > 50000) return
     if (activity.settling) return 'settling'
+    // Even a reported idle state doesn't prove that it is safe to paste text.
+    // Require the visible composer before sending an automatic wake.
     if ((activity.state !== 'idle' && activity.state !== 'done') ||
         titleCue(agent, screen.title()) || screenCue(screen.frame()) !== 'ready') return
     this.sendReview(info.id, taskId, '<munni>하위 Task 보고가 도착했어요. munni inbox read --unread --json 으로 조회하고 처리한 ID만 munni inbox ack 로 확인해 주세요.</munni>')

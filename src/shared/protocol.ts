@@ -68,7 +68,7 @@ export interface Methods {
   'agent.lookup': [AgentIdentity, CurrentPane | null]
   'agent.pair': [AgentIdentity & { cwd: string }, PairRequest]
   'agent.accept': [{ link: PaneLink; code: string }, undefined]
-  'agent.signal': [AgentStart & { signal: AgentSignal }, undefined]
+  'agent.signal': [AgentStart & { signal: AgentSignal; question?: boolean }, undefined]
   'agent.seen': [{ sessionId: string; version: number }, undefined]
   'agent.bind': [AgentStart, AgentResume | undefined]
   'agent.remember': [AgentIdentity & { taskId: string }, undefined]

@@ -25,7 +25,8 @@ export type TaskChoice = TaskSummary & Pick<Task, 'projectId' | 'parentTaskId' |
 export type WorkspaceResult = { tabId: string; restored: boolean; warnings: string[] }
 export type PaneLink = Pick<PaneInfo, 'sessionId' | 'paneId' | 'tabId'> & { agent?: AgentIdentity }
 
-export type AgentState = 'idle' | 'running' | 'waiting' | 'done'
+export type AgentState = 'idle' | 'running' | 'waiting' | 'done' | 'error'
+export type WaitKind = 'input' | 'permission' | 'question' | 'auth'
 export type AgentSignal = 'submit' | 'permission' | 'stop' | 'interrupt'
 
 export interface TerminalSession {
@@ -35,6 +36,7 @@ export interface TerminalSession {
   agent?: 'codex' | 'claude'
   agentState?: AgentState
   agentVersion?: number
+  agentWait?: { kind: WaitKind; since: number }
   agentCwd?: string
   initialCwd: string
   taskId?: string

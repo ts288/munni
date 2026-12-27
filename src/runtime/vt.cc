@@ -6,6 +6,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 // Server screens answer live PTY queries. View screens render and encode input.
 class Screen : public Napi::ObjectWrap<Screen> {
@@ -19,6 +20,8 @@ class Screen : public Napi::ObjectWrap<Screen> {
   GhosttyMouseEvent mouseEvent{};
   bool renderLinks = false;
   std::string replies;
+  struct Status { const char* state; std::string app; const char* kind; };
+  std::vector<Status> reports;
   // Match terminal-metrics.ts before the first renderer resize.
   GhosttySizeReportSize geometry{24, 80, 8, 20};
 
@@ -29,6 +32,36 @@ class Screen : public Napi::ObjectWrap<Screen> {
 
   static void reply(GhosttyTerminal, void* context, const uint8_t* data, size_t len) {
     static_cast<Screen*>(context)->replies.append(reinterpret_cast<const char*>(data), len);
+  }
+
+  // The session indicator belongs to the foreground program. A nested record
+  // (e.g. one Claude worker finishing) must not overwrite its parent's state.
+  static void programStatus(GhosttyTerminal, void* context, const GhosttyTerminalProgramStatus* report) {
+    if (report->id.len) return;
+    const char* state;
+    switch (report->state) {
+      case GHOSTTY_PROGRAM_STATUS_STATE_IDLE: state = "idle"; break;
+      case GHOSTTY_PROGRAM_STATUS_STATE_WORKING: state = "working"; break;
+      case GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED: state = "blocked"; break;
+      case GHOSTTY_PROGRAM_STATUS_STATE_DONE: state = "done"; break;
+      case GHOSTTY_PROGRAM_STATUS_STATE_ERROR: state = "error"; break;
+      case GHOSTTY_PROGRAM_STATUS_STATE_CLEAR: state = "clear"; break;
+      default: return;
+    }
+    // Only pass the protocol's coarse reason, never msg, title or prompt text.
+    const char* kind = nullptr;
+    if (report->state == GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED) {
+      switch (report->kind) {
+        case GHOSTTY_PROGRAM_STATUS_KIND_PERMISSION: kind = "permission"; break;
+        case GHOSTTY_PROGRAM_STATUS_KIND_QUESTION: kind = "question"; break;
+        case GHOSTTY_PROGRAM_STATUS_KIND_AUTH: kind = "auth"; break;
+        default: break;
+      }
+    }
+    const auto app = report->app;
+    static_cast<Screen*>(context)->reports.push_back({
+      state, app.len ? std::string(reinterpret_cast<const char*>(app.ptr), app.len) : "", kind
+    });
   }
 
   static bool attributes(GhosttyTerminal, void*, GhosttyDeviceAttributes* out) {
@@ -59,6 +92,7 @@ class Screen : public Napi::ObjectWrap<Screen> {
     renderLinks = !headless;
     check(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_USERDATA, this));
     check(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void*)reply));
+    if (headless) check(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, (const void*)programStatus));
     check(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES, (const void*)attributes));
     check(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, (const void*)dark));
     check(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_SIZE, (const void*)dimensions));
@@ -112,6 +146,20 @@ class Screen : public Napi::ObjectWrap<Screen> {
     const auto data = args[0].As<Napi::String>().Utf8Value();
     replies.clear();
     ghostty_terminal_vt_write(vt, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    // Dispatch only after the VT parser returns. Replayed view history never
+    // produces status events or sends capability replies to the PTY.
+    if (!reports.empty()) {
+      const auto batch = std::exchange(reports, {});
+      if (args[1].IsFunction()) {
+        auto receive = args[1].As<Napi::Function>();
+        for (const auto& report : batch) {
+          auto state = Napi::String::New(args.Env(), report.state);
+          auto app = Napi::String::New(args.Env(), report.app);
+          if (report.kind) receive.Call({state, app, Napi::String::New(args.Env(), report.kind)});
+          else receive.Call({state, app});
+        }
+      }
+    }
     return Napi::String::New(args.Env(), replies);
   }
 

@@ -155,7 +155,7 @@ export function App() {
   }, [connection, snapshotFailed, loaded, activeTab, panelView, tree, hasFrame])
   // Only a visible, focused terminal can acknowledge its own completion.
   useEffect(() => {
-    if (!connected || !loaded || !terminalVisible || browsing || activeSession?.agentState !== 'done' ||
+    if (!connected || !loaded || !terminalVisible || browsing || (activeSession?.agentState !== 'done' && activeSession?.agentState !== 'error') ||
         activeSession.agentVersion === undefined) return
     const id = activeSession.id
     const version = activeSession.agentVersion
