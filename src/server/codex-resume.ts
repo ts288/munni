@@ -67,17 +67,35 @@ export class CodexResume {
 export class CodexSwitch {
   private prefix: string | undefined = ''
   private hasArgument = false
+  private pasting = false
+  private partialMarker = ''
   private readonly commands = ['/resume', '/fork', '/new', '/clear']
 
   input(data: string, frame: () => TerminalFrame) {
-    const text = data.replace(/\x1b\[20[01]~/g, '')
-    for (const key of text) {
-      if (key === '\x03' || key === '\x15') {
+    const text = this.partialMarker + data
+    this.partialMarker = ''
+    for (let i = 0; i < text.length; i++) {
+      const key = text[i]
+      if (key === '\x1b') {
+        // A paste can span several writes. Only Enter outside the delimiters
+        // submits a command, even if the pasted text contains a whole line.
+        const marker = this.pasting ? '\x1b[201~' : '\x1b[200~'
+        if (text.startsWith(marker, i)) {
+          this.pasting = !this.pasting
+          i += marker.length - 1
+          continue
+        }
+        if (text.length - i < marker.length && marker.startsWith(text.slice(i))) {
+          this.partialMarker = text.slice(i)
+          break
+        }
+      }
+      if (!this.pasting && (key === '\x03' || key === '\x15')) {
         this.prefix = ''
         this.hasArgument = false
-      } else if (key === '\x7f' || key === '\b') {
+      } else if (!this.pasting && (key === '\x7f' || key === '\b')) {
         if (!this.hasArgument) this.prefix = this.prefix?.slice(0, -1)
-      } else if (key === '\r' || key === '\n') {
+      } else if (!this.pasting && (key === '\r' || key === '\n')) {
         const typed = this.commands.includes(this.prefix ?? '')
         this.prefix = ''
         this.hasArgument = false

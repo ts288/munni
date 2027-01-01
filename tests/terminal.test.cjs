@@ -4594,8 +4594,13 @@ test('u-boundary: two plans isolate worker input, approval waits, late hooks and
   await desktop.request('session.write', { sessionId: a.worker.sessionId, data: '/resume\r' })
   await assert.rejects(cliRequest('session.read', control(a.main, a.worker)))
   await assert.rejects(cliRequest('session.write', { ...control(a.main, a.worker), data: 'stale\r' }))
-  assert.deepEqual(a.worker.shell.writes, ['/resume\r'])
   assert.equal(await state(b.worker), 'waiting')
+  assert.deepEqual(a.worker.shell.writes, ['/resume\r'])
+  assert.equal(await state(a.worker), undefined)
+  await desktop.request('session.write', { sessionId: b.worker.sessionId, data: '/resume\r' })
+  const bSession = (await desktop.request('layout.snapshot', {})).sessions.find(s => s.id === b.worker.sessionId)
+  assert.equal(bSession.agentWait, undefined)
+  assert.equal(await state(b.worker), undefined)
 })
 
 test('u-boundary: shutdown saves the latest foreground links once before PTY exits', async t => {

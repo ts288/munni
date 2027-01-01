@@ -82,7 +82,7 @@ Use the panel icons in the **workspaces** and **task** headers to collapse each 
 
 - **Switch** returns to an open workspace without launching another agent.
 - **Restore** reopens the workspace with its terminal tabs, splits, tree and task details. Running terminals reconnect in place. For an ended main or worker session, Munni starts the linked Codex or Claude conversation in a fresh terminal. If a live shell has moved on to a different program, it stays intact and the conversation gets a separate terminal.
-- A Task without a recorded conversation opens with its existing plan, test records and context. For older Tasks with multiple possible conversations, use `/resume` to select one.
+- A Task without a recorded conversation opens with its existing plan, test records and context. For older Tasks with multiple possible conversations, run `codex resume` or `claude --resume` from a free shell to select one. See [Codex inside Munni](agent-integration.md#codex-inside-munni) for how to switch conversations while keeping chat connected.
 
 Closing a workspace keeps its live processes and records its layout under `~/.local/share/munni/closed-workspaces/` (or the configured runtime directory). Each saved pane can include the Task, working directory and verified provider and conversation ID. No command history or terminal output is replayed. Quitting only the desktop app leaves the server and its sessions running. Reopening the app reconnects to the last visible workspaces.
 

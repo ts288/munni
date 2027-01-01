@@ -252,9 +252,12 @@ export class SessionManager {
   }
 
   suspendCodex(id: string) {
-    const managed = this.sessions.get(id)?.managed
-    if (!managed?.active || managed.suspended) return
-    managed.suspended = true
+    const session = this.sessions.get(id)
+    if (!session?.managed?.active || session.managed.suspended) return
+    session.managed.suspended = true
+    // This lease can no longer receive events for its previous conversation.
+    session.activity = undefined
+    session.agentVersion++
     this.onAgentExit?.(id)
     this.emit({ event: 'layout.changed' })
   }
