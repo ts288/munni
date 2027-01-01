@@ -9,10 +9,27 @@ function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'munni-hooks-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const command = (...args) => spawnSync(process.execPath, [join(__dirname, '../scripts/agent-hooks.cjs'), ...args], {
-    env: { ...process.env, CODEX_HOME: dir, CLAUDE_CONFIG_DIR: dir }, encoding: 'utf8',
+    env: { ...process.env, HOME: dir, CODEX_HOME: dir, CLAUDE_CONFIG_DIR: dir }, encoding: 'utf8',
   })
   return { command, codex: join(dir, 'hooks.json'), claude: join(dir, 'settings.json') }
 }
+
+test('hooks recognize a fixed app CLI only when explicitly linked', { skip: process.platform !== 'darwin' }, t => {
+  const { command, codex } = setup(t)
+  const home = join(codex, '..')
+  const cli = join(home, '.local/bin/munni')
+  mkdirSync(join(home, '.local/bin'), { recursive: true })
+  const hook = { type: 'command', command:
+    'if [ -n "$MUNNI_SESSION_ID" ] && [ -n "$MUNNI_PANE_ID" ]; then exec \'' + cli + '\' pane hook codex; fi' }
+  writeFileSync(codex, JSON.stringify({ hooks: { Stop: [{ hooks: [hook] }] } }))
+  symlinkSync('/unrelated/bin/munni', cli)
+  assert.match(command('check', 'codex').stdout, /0\/4/)
+  rmSync(cli)
+  symlinkSync('/Applications/Munni.app/Contents/Resources/app/bin/munni', cli)
+  assert.match(command('check', 'codex').stdout, /1\/4/)
+  assert.equal(command('remove', 'codex').status, 0)
+  assert.deepEqual(JSON.parse(readFileSync(codex)), {})
+})
 
 test('skill setup replaces only the legacy link from this checkout with guarded Codex hooks', t => {
   const home = mkdtempSync(join(tmpdir(), 'munni-skill-'))

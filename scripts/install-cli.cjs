@@ -1,6 +1,6 @@
 const { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync } = require('node:fs')
-const { homedir } = require('node:os')
-const { delimiter, join } = require('node:path')
+const { delimiter, dirname, join } = require('node:path')
+const { source, target } = require('./cli-paths.cjs')
 const { allCommandsFile, allCommandsRule, codexHome, installRule } = require('../dist/runtime/main/codex-integration')
 
 const args = process.argv.slice(2)
@@ -14,9 +14,7 @@ if (args.length && !panes && !agents && !all) {
   process.exit(2)
 }
 
-const bin = join(homedir(), '.local', 'bin')
-const target = join(bin, 'munni')
-const source = realpathSync(join(__dirname, '../bin/munni'))
+const bin = dirname(target)
 const rulesDir = join(codexHome, 'rules')
 
 function installRules(filename, rules) {
@@ -36,9 +34,9 @@ function agentRules(target) {
 
 try {
   accessSync(source, constants.X_OK)
-  accessSync(join(__dirname, '../dist/runtime/cli/index.js'), constants.R_OK)
+  accessSync(join(dirname(source), '../dist/runtime/cli/index.js'), constants.R_OK)
   if (existsSync(target)) {
-    if (realpathSync(target) !== source) throw new Error('Another executable already exists at ' + target)
+    if (realpathSync(target) !== realpathSync(source)) throw new Error('Another executable already exists at ' + target)
   } else {
     mkdirSync(bin, { recursive: true })
     symlinkSync(source, target)

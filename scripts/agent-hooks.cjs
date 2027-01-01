@@ -1,13 +1,13 @@
 const { accessSync, constants, lstatSync, readFileSync } = require('node:fs')
 const { homedir } = require('node:os')
-const { join } = require('node:path')
+const { dirname, join } = require('node:path')
+const { source, hookBin: bin } = require('./cli-paths.cjs')
 const { writeJson } = require('../dist/runtime/runtime/json-file')
 
 const configs = {
   codex: join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'hooks.json'),
   claude: join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json'),
 }
-const bin = join(__dirname, '../bin/munni')
 const [action, provider] = process.argv.slice(2)
 const object = value => value && typeof value === 'object' && !Array.isArray(value)
 
@@ -91,7 +91,7 @@ try {
   }
   if (action === 'install') {
     accessSync(bin, constants.X_OK)
-    accessSync(join(__dirname, '../dist/runtime/cli/index.js'), constants.R_OK)
+    accessSync(join(dirname(source), '../dist/runtime/cli/index.js'), constants.R_OK)
   }
   // Validate both configuration files before changing either of them.
   const updates = (provider ? [provider] : Object.keys(configs)).map(prepare)

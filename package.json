@@ -24,6 +24,7 @@
     "start": "electron-forge start",
     "prepackage": "npm run build",
     "package": "electron-forge package",
+    "update:local": "node scripts/update-local.cjs",
     "skill:install": "node scripts/install-skill.cjs",
     "server:stop": "node dist/runtime/server/index.js --stop",
     "postinstall": "node scripts/prepare-pty.cjs"
@@ -40,6 +41,7 @@
   },
   "devDependencies": {
     "@electron-forge/cli": "7.11.2",
+    "@electron-forge/core": "7.11.2",
     "@electron-forge/shared-types": "7.11.2",
     "@types/node": "22.20.0",
     "@types/react": "19.2.18",

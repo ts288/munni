@@ -57,3 +57,16 @@ Run `npm test` to build the runtime and run the regression suite. The test comma
 Run `npm run package` to build the app for the current platform and architecture. On Apple silicon, open `out/Munni-darwin-arm64/Munni.app`. [Forge packaging settings](../forge.config.ts) use the package's `productName` and the icon in `assets/icon-ingeori`. macOS packages use local ad hoc signing. Public distribution requires a Developer ID signature and notarization.
 
 See [troubleshooting](troubleshooting.md) if an earlier server build is still running.
+
+### Update a local macOS installation
+
+Save your work and quit Munni. **Stopping the terminal server ends every session.** From a separate terminal in the checkout you want to build, run the following commands. Skip the first one if the server is already stopped.
+
+```sh
+npm run server:stop
+npm run update:local
+```
+
+The updater builds the current working tree, verifies the signed bundle in a temporary directory, replaces `/Applications/Munni.app` and opens it. Munni starts the server. The updater leaves `out/`, CLI links and agent settings alone. If the app or server is running, the updater stops before replacing the app.
+
+If `~/.local/bin/munni` points to `/Applications/Munni.app/Contents/Resources/app/bin/munni`, it follows each update. The CLI installer respects that link and the hook installer uses it for Codex and Claude Code.
