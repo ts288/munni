@@ -284,8 +284,10 @@ export function RequestDetails({ view, commit, back, collapse, sessions, termina
         <h3>지시 이력 · {item.turns.length}</h3>
         <ol className="request-history">{[...item.turns].reverse().map((t, i) => <li key={t.id} data-turn={t.id} className={view.turnId === t.id ? 'target-turn' : undefined}>
           <div className="request-meta">{i === 0 && <b>최근</b>}<time>{date.format(t.at)}</time><span>{t.provider} · {kinds[t.kind]}</span></div>
-          <strong>{t.subject}</strong>
-          {t.summary && <p>{t.summary}</p>}
+          <strong>요청 · {t.subject}</strong>
+          {t.reason && <p>변경 이유 · {t.reason}</p>}
+          {t.summary && <p>결과 · {t.summary}</p>}
+          {t.verification && <p>검증 · {t.verification}</p>}
           <Status status={t.status} />
           <Observations turn={t} />
           <div className="turn-commits">

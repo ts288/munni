@@ -121,6 +121,17 @@ test('t-agent: both verified workflows explain immediate, per-commit registratio
   }
 })
 
+test('verified Codex and Claude sessions receive the HTML acceptance check even without a Tree', () => {
+  const { skillCatalog } = require('../dist/runtime/cli/skills')
+  const { claudeTrackingContext } = require('../dist/runtime/cli/requests')
+  for (const text of [skillCatalog(), claudeTrackingContext('ticket')]) {
+    const acceptance = text.slice(text.indexOf('HTML mockup'))
+    assert.match(acceptance, /running .*?data/i)
+    assert.match(acceptance, /interactions/i)
+    assert.match(acceptance, /review/i)
+  }
+})
+
 test('a running local package keeps its matching hook CLI while the checkout is rebuilt', t => {
   const { copyFileSync, realpathSync } = require('node:fs')
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'munni-cli-')))

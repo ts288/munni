@@ -3,7 +3,7 @@ import { currentLink } from './caller'
 import { boolean, parse, parseRevision, request, string, UsageError } from './common'
 
 const startOptions = '--revision N --kind change|investigation|operation --title "short action" (--item ID | --group ID | --new-group "topic")'
-const updateUsage = 'munni request update ID --status in_progress|review|completed|blocked|interrupted --summary TEXT [--test passed|failed] [--deploy deployed|failed]'
+const updateUsage = 'munni request update ID --status in_progress|review|completed|blocked|interrupted --summary TEXT [--reason TEXT] [--verification TEXT] [--test passed|failed] [--deploy deployed|failed]'
 const usage = [
   'munni request list [TICKET] --json',
   'munni request start [TICKET] ' + startOptions + ' --json',
@@ -18,6 +18,7 @@ export function claudeTrackingContext(ticket: string) {
     `Run munni request start ${ticket} ${startOptions} --json with the current revision, one kind and one destination. Refresh a stale list.`,
     'Continue the exact deliverable only if canContinue is true. Otherwise reuse the closest topic or create one if none fits.',
     'Keep the request start result id. Immediately after each successful commit in its worktree, verify the new full SHA and run munni commit register --request ID --sha FULL_SHA --json before the next commit or branch switch. Skip failures, checkout, unchanged or ambiguous results. Retry transient errors once with the same pair while active. Report unresolved registration separately and preserve the commit.',
+    'When implementing an agreed HTML mockup, compare the running UI with the reference at matching sizes, data and states. Check layout, real content and interactions. Fix and recheck differences. Report evidence and keep in review until all required comparisons pass.',
     'Before replying, report observed results with the returned ID using ' + updateUsage,
     'Exclude prompts, secrets and logs. Tracking grants no permission to act. If unavailable, continue without requesting tracking permissions.',
   ].join('\n')
@@ -27,7 +28,7 @@ export async function requestCommand(command: string, args: string[]) {
   if (!command || command === '--help' || args.includes('--help')) return console.log(usage)
   const options: Parameters<typeof parse>[1] = command === 'list' ? { json: boolean } :
     command === 'start' ? { json: boolean, revision: string, kind: string, title: string, group: string, 'new-group': string, item: string } :
-      { status: string, summary: string, test: string, deploy: string }
+      { status: string, summary: string, reason: string, verification: string, test: string, deploy: string }
   const { positionals, values } = parse(args, options)
   const [id] = positionals
   if (positionals.length > 1 || (command === 'update' && !id) || id === '') throw new UsageError(usage)

@@ -355,6 +355,8 @@ export class RequestStore {
         (result.deploy !== undefined && !['deployed', 'failed'].includes(result.deploy))) throw new Error('Invalid request result')
     if (taskId) turn.taskId = taskId
     turn.summary = summary
+    if (result.reason) turn.reason = brief(result.reason, 280)
+    if (result.verification) turn.verification = brief(result.verification, 280)
     if (!turn.manualStatus) turn.status = result.status
     if (result.test) turn.test = result.test
     if (result.deploy) turn.deploy = result.deploy
@@ -373,12 +375,17 @@ export class RequestStore {
   // Only use existing structured results from the same Task and live turn. Never copy evidence or logs.
   observe(activity: Activity) {
     const entry = activity.sessionId && this.active.get(activity.sessionId)
-    if (!entry || (activity.kind !== 'test' && activity.kind !== 'turn')) return
+    if (!entry || !['test', 'turn', 'change', 'decision'].includes(activity.kind)) return
     const board = structuredClone(this.show(entry.tabId))
     const turn = findTurn(board, entry.id)?.turn
     if (!turn || turn.taskId !== activity.taskId || !board.enabled) return
     if (activity.kind === 'turn' && !turn.summary) turn.summary = brief(activity.summary, 280)
-    else if (activity.run && activity.run.status !== 'skipped') turn.test = activity.run.status
+    else if (activity.run && activity.run.status !== 'skipped') {
+      turn.test = activity.run.status
+      turn.verification = brief(activity.summary, 280)
+    } else if (activity.reason && (activity.kind === 'change' || activity.kind === 'decision')) {
+      turn.reason = brief(activity.reason, 280)
+    }
     else return
     this.save(board)
   }

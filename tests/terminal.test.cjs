@@ -4046,11 +4046,14 @@ test('Codex skill can track a verified active direct turn without a submit hook,
   await assert.rejects(list())
   assert.equal(await start('startup'), undefined)
   assert.ok((await start('compact')).hookSpecificOutput.additionalContext.includes('munni request list --json'))
-  await request('requests.update', { link: pane, id, status: 'completed', summary: '수정함' })
+  await request('requests.update', { link: pane, id, status: 'completed', summary: '수정함',
+    reason: '설정 누락', verification: '재시작 후 확인' })
   await request('agent.signal', { ...pane, provider: 'codex', conversationId: 'first', signal: 'stop', turnId: turn.id })
   await assert.rejects(list())
   const board = await request('requests.show', { tabId: pane.tabId })
   assert.equal(board.items[0].turns[0].status, 'completed')
+  assert.equal(board.items[0].turns[0].reason, '설정 누락')
+  assert.equal(board.items[0].turns[0].verification, '재시작 후 확인')
 })
 
 test('first chat times out without losing the editor or writing the prompt twice', async t => {

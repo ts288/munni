@@ -31,6 +31,10 @@ Run `munni request start --revision N --kind change --title "short action" --gro
 
 Keep the id returned by request start. Apply munni-commit-tracking immediately after each successful commit. In that worktree, verify the new full SHA and run `munni commit register --request ID --sha FULL_SHA --json` before switching branches or committing again. Skip failed, unchanged or ambiguous results. Preserve Git commits on errors and report unresolved registration separately.
 
+## Accept a UI built from an HTML mockup
+
+When an HTML mockup is the requested design, matching it is a completion criterion. Carry its path, view state, accepted changes and exclusions into implementation. Open the reference and compare the running result at the same size with equivalent data. Exercise the interactions, navigation back and input preservation. Check content, layout, legibility and real generated output. Fix differences and repeat. Report evidence and any remaining or unverified differences. Keep the request in review if a required check is missing or fails, even if automated tests pass. Follow the HTML acceptance section of munni-terminal for planned work.
+
 ## Report the result
 
-Before replying, run `munni request update ID --status completed --summary "brief result"` with the ID returned by start. Use `review`, `blocked` or `interrupted` instead when applicable. Add `--test passed|failed` or `--deploy deployed|failed` only for observed results.
+Before replying, run `munni request update ID --status completed --summary "brief result"` with the ID returned by start. Use `review`, `blocked` or `interrupted` instead when applicable. Include `--reason "why the change was needed"` and `--verification "what was actually checked and what remains"` when known. Add `--test passed|failed` or `--deploy deployed|failed` only for observed results.

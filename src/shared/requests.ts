@@ -35,6 +35,8 @@ export interface RequestStart extends RequestCaller {
   itemId?: string
 }
 export interface RequestResult {
+  reason?: string
+  verification?: string
   status: RequestState
   summary: string
   test?: 'passed' | 'failed'
@@ -62,6 +64,8 @@ export interface RequestTurn {
   status: RequestState
   manualStatus?: boolean
   summary?: string
+  reason?: string
+  verification?: string
   test?: RequestResult['test']
   deploy?: RequestResult['deploy']
   git?: RequestGit

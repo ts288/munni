@@ -357,6 +357,15 @@ munni context resolve <child-id> <seq> --summary "User declined the migration" -
 
 Use `progress` for a checkpoint, `change` for implementation changes, `question` or `approval` for a real human decision. For someone returning to the work, include the last verified result and the next step in `--next` when one remains. Put the rationale for each `decision` in `--reason`. Resolve only the matching item after a response. Record code changes **before** verification. A later change marks earlier checks for that worker and integration results for retest. Keep Task status and commit progress current separately. An approval entry records a request. It cannot grant permissions.
 
+## HTML acceptance
+
+When implementing a UI with an agreed HTML mockup, include fidelity to that reference in the completion criteria. Keep the exact file, fragment, chosen states and user-approved changes or exclusions with the work. Preserve these when handing off. For a new plan include the comparison as a manual scenario in tests[] with expected results for each relevant state. Respect existing approved test scope and report missing coverage without rewriting a confirmed plan.
+
+1. Open the reference. Identify what the user should see and be able to do in each state. Separate demo controls from product behavior.
+2. Run the implementation on the final checkout. Verify the running build. Compare captures at matching dimensions and equivalent data, including realistic long content and empty states. Check wording, hierarchy, line wrapping, branch relationships, emphasis, spacing and selected versus current state.
+3. Replay the interactions in both views, including changing selection, going back, switching input surfaces, reload and draft preservation where applicable. For generated content exercise the actual writing workflow from a conversation. A manually constructed tree checks rendering only.
+4. Fix deviations and repeat affected comparisons. Report expected and observed behavior, evidence, accepted exceptions and unverified items. Keep implementation in review until the required comparisons pass. Passing automated tests alone or opening the mockup once does not establish fidelity.
+
 ## Record tests and evidence
 
 For a planned task, both main and worker agents must read the saved plan and current test list immediately before each run, retry or manual check. Use the owning `planTaskId`, including for delegated work. Choose only a current ID assigned to this task and follow its current conditions, steps and pass criteria. Do not use a remembered list, an old handoff or a Markdown copy as the run list. An empty list means there are no planned tests to run.
