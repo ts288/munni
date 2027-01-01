@@ -28,6 +28,7 @@ export type PaneLink = Pick<PaneInfo, 'sessionId' | 'paneId' | 'tabId'> & { agen
 
 export interface SessionControl {
   sessionId: string
+  shellKey?: string
   fromSessionId?: string
   source?: Pick<PaneLink, 'sessionId' | 'paneId' | 'agent'> & { taskId: string | null; groupId?: string }
 }

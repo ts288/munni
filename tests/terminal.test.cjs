@@ -1727,6 +1727,37 @@ test('CLI and RPC reject missing or stale revisions and retain test plans', asyn
   assert.equal(last().prs[0].commits[0].status, 'in_progress')
 })
 
+test('external CLI can control only a shell it created, until an agent or Task takes over', async t => {
+  const { dir, shells, last } = fixture(t)
+  const create = async () => {
+    await sessionCommand('create', ['--cwd', dir, '--json'])
+    const shell = last()
+    assert.equal(shell.shellKey, undefined)
+    return shell.id
+  }
+  const sessionId = await create()
+  await assert.rejects(cliRequest('session.write', { sessionId, data: 'raw' }), /calling terminal/)
+  await assert.rejects(cliRequest('session.read', { sessionId, shellKey: 'invalid' }), /calling terminal/)
+  await sessionCommand('rename', [sessionId, 'example'])
+  await sessionCommand('send', [sessionId, '--enter', 'hello'])
+  assert.deepEqual(shells[0].writes, ['hello\r'])
+  await sessionCommand('read', [sessionId])
+  await sessionCommand('kill', [sessionId])
+  const gui = await request('tab.create', { cwd: dir })
+  await assert.rejects(sessionCommand('kill', [gui.sessionId]), /calling terminal/)
+  const withTask = await create()
+  const { id: taskId } = await request('task.create', { title: 'protected', projectId: dir })
+  await request('task.attach', { taskId, sessionId: withTask })
+  await assert.rejects(sessionCommand('send', [withTask, 'no']), /calling terminal/)
+  await request('task.detach', { taskId, sessionId: withTask })
+  await assert.rejects(sessionCommand('read', [withTask]), /calling terminal/)
+  const active = await create()
+  shells.at(-1).process = 'codex'
+  await assert.rejects(sessionCommand('key', [active, 'enter']), /calling terminal/)
+  shells.at(-1).process = 'zsh'
+  await assert.rejects(sessionCommand('kill', [active]), /calling terminal/)
+})
+
 test('concurrent send --enter commands submit one complete message each', async t => {
   const { shells, dir } = fixture(t)
   const { sessionId } = await request('tab.create', { cwd: dir })

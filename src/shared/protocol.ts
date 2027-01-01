@@ -72,7 +72,7 @@ export interface Methods {
   'plan.phaseStatus': [{ taskId: string; phaseId: string; status: TaskStatus; revision: number }, Plan]
   'plan.commitStatus': [{ taskId: string; commitId: string; status: TaskStatus; revision: number }, Plan]
   'session.list': [undefined, TerminalSession[]]
-  'session.create': [TerminalOptions & { taskId?: string; openInGui?: boolean }, TerminalSession]
+  'session.create': [TerminalOptions & { taskId?: string; openInGui?: boolean; shellKey?: string }, TerminalSession]
   'session.rename': [SessionControl & { name: string }, undefined]
   'session.read': [SessionControl, string]
   'session.attach': [{ sessionId: string }, Attachment]

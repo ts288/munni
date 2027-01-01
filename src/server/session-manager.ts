@@ -25,6 +25,7 @@ const mouseReports = /^(?:\x1b\[(?:<\d+;\d+;\d+[Mm]|\d+;\d+;\d+M|M[ -\u07ff]{3})
 
 export type QuickLaunch = { start?: AgentIdentity['provider']; resume?: SavedAgent }
 interface Session {
+  externalShell?: boolean
   worker?: boolean
   launcher?: string
   launch?: { purpose: CodexInvocation['purpose']; worker?: WorkerExecution; resume?: string }
@@ -223,6 +224,7 @@ export class SessionManager {
     }
     session.launch = undefined
     const lease = { active: false, suspended: false, switching: new CodexSwitch() }
+    session.externalShell = false
     session.managed = lease
     return {
       activate: () => {
@@ -241,6 +243,18 @@ export class SessionManager {
         this.emit({ event: 'layout.changed' })
       },
     }
+  }
+
+  registerExternalShell(id: string) {
+    const session = this.get(id)
+    if (!session.info.taskId && !session.managed && !session.agent) session.externalShell = true
+  }
+
+  externalShell(id: string) {
+    const session = this.get(id)
+    if (session.externalShell && (session.info.taskId || session.managed || this.foreground(id)))
+      session.externalShell = false
+    return session.externalShell === true
   }
 
   managedCodex(id: string) {
@@ -274,6 +288,7 @@ export class SessionManager {
     }
     const previous = session.agent
     if (agent && !session.managed) session.launch = undefined
+    if (agent) session.externalShell = false
     session.agent = agent
     session.firstInput = agent === 'codex' && !session.restoring && !session.quickResume && !session.worker &&
       (!session.info.quick || session.quickStart === 'codex')
@@ -497,6 +512,7 @@ export class SessionManager {
     }
     // Assigning a Task doesn't submit the first prompt of a fresh CLI.
     if (session.restoring || session.quickResume) this.finishRestore(id)
+    if (taskId) session.externalShell = false
     info.taskId = taskId
   }
 

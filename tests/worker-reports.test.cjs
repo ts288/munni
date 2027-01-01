@@ -140,7 +140,9 @@ test('u-report: CLI read, input, keys and kill carry the verified source, plain 
   caller.agentIdentity.mock.mockImplementation(() => undefined)
   await assert.rejects(sessionCommand('read', ['sb']), /identify/)
   assert.equal(calls.length, 4)
-  process.env = {}
+  const runtime = mkdtempSync(join(tmpdir(), 'munni-plain-'))
+  t.after(() => rmSync(runtime, { recursive: true, force: true }))
+  process.env = { MUNNI_RUNTIME_DIR: runtime }
   await sessionCommand('send', ['sb', 'user input'])
   assert.deepEqual(calls[4].params, { sessionId: 'sb', data: 'user input' })
 })

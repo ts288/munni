@@ -20,6 +20,8 @@ The installer links `~/.local/bin/munni` to this checkout's `bin/munni` and leav
 
 ## Sessions
 
+An external CLI can control ordinary shells it created on the current server. Linking a Task or starting an agent ends that access. Use the assigned Munni terminal for agent work.
+
 The following example creates a new shell, sends a command, reads its output and ends that shell.
 
 ```sh

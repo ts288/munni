@@ -60,6 +60,7 @@ export async function injectContext(runtime: CodexRuntime, member: CodexSession,
 export function createTerminalServer(dataDirectory: string) {
   const info = { protocolVersion, buildVersion, pid: process.pid, startedAt: Date.now() }
   const desktopKey = randomUUID()
+  const shellKey = randomUUID()
   const desktops = new Set<Socket>()
   const clients = new Map<Socket, Set<string>>()
   const layoutViewers = new Set<Socket>()
@@ -515,7 +516,9 @@ export function createTerminalServer(dataDirectory: string) {
         if (request.method === 'session.read' || request.method === 'session.write' ||
             request.method === 'session.rename' || request.method === 'session.kill') {
           const { sessionId, source, fromSessionId } = request.params
-          if (!desktop || source !== undefined || fromSessionId !== undefined) {
+          const standalone = !source && !fromSessionId && request.params.shellKey === shellKey &&
+            sessions.externalShell(sessionId)
+          if ((!desktop && !standalone) || source !== undefined || fromSessionId !== undefined) {
             if (!source || !fromSessionId || fromSessionId !== source.sessionId)
               throw new Error('Verify the calling terminal before controlling a session.')
             worker = agents.checkControl(source, sessionId, matchesGroup)?.worker
@@ -534,8 +537,12 @@ export function createTerminalServer(dataDirectory: string) {
               const agent = sessions.foreground(session.id)
               return agent ? { ...session, agentCwd: agents.directory(session.id, agent) } : session
             }))
-          case 'session.create':
-            return respond(layout.createSession(request.params))
+          case 'session.create': {
+            const { shellKey: key, ...options } = request.params
+            const session = layout.createSession(options)
+            if (key === shellKey && !options.taskId) sessions.registerExternalShell(session.id)
+            return respond(session)
+          }
           case 'layout.snapshot': {
             if (!layoutViewers.size) sessions.refreshAgents()
             if (request.params.watch !== undefined) watchLayout(socket, request.params.watch === true)
@@ -1009,17 +1016,18 @@ export function createTerminalServer(dataDirectory: string) {
   })
 
   server.once('listening', () => {
-    // A separate capability for Electron, never sent to renderers or copied
-    // into shell environments. Same-account file access is outside this boundary.
+    // Desktop and standalone shell capabilities are separate and never
+    // exposed to the renderer, terminal environment or session list.
     const address = server.address()
     if (typeof address === 'string') {
-      const path = address + '.desktop'
-      writeJson(path, desktopKey)
-      server.once('close', () => {
-        try {
-          if (JSON.parse(readFileSync(path, 'utf8')) === desktopKey) unlinkSync(path)
-        } catch { /* runtime directory already removed */ }
-      })
+      for (const [path, key] of [[address + '.desktop', desktopKey], [address + '.shell', shellKey]]) {
+        writeJson(path, key)
+        server.once('close', () => {
+          try {
+            if (JSON.parse(readFileSync(path, 'utf8')) === key) unlinkSync(path)
+          } catch { /* runtime directory already removed */ }
+        })
+      }
     }
     quick.start()
   })

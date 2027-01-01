@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { runtimePaths } from '../runtime/paths'
 import { stripVTControlCharacters } from 'node:util'
 import { agentIdentity, currentPane } from './caller'
 import { boolean, maxInput, parse, pathOption, readInput, request, string, UsageError } from './common'
@@ -28,6 +30,19 @@ function recentOutput(history: string, lines: number, raw: boolean) {
   return bytes.toString('utf8', start)
 }
 
+// A standalone CLI has no pane identity. Its separate credential works only
+// for unassigned shells started through this CLI on the current server.
+function externalShell() {
+  const env = process.env
+  if (env.MUNNI_SESSION_ID || env.MUNNI_PANE_ID || env.MUNNI_CODEX_GROUP ||
+      env.CODEX_THREAD_ID || env.CLAUDE_CODE_SESSION_ID) return {}
+  try {
+    const shellKey = JSON.parse(readFileSync(runtimePaths().socket + '.shell', 'utf8'))
+    if (typeof shellKey === 'string') return { shellKey }
+  } catch { /* Older servers do not publish a shell credential. */ }
+  return {}
+}
+
 // Resolve the same live conversation for reads, input and termination.
 // Keep fromSessionId for older servers' child-to-parent input guard.
 async function source() {
@@ -36,7 +51,7 @@ async function source() {
     CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID } = process.env
   if (!agent && (groupId || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID))
     throw new UsageError('Cannot identify the calling agent.')
-  if (!agent && !MUNNI_SESSION_ID && !MUNNI_PANE_ID) return {}
+  if (!agent && !MUNNI_SESSION_ID && !MUNNI_PANE_ID) return externalShell()
   const { sessionId, paneId, taskId } = await currentPane()
   return { fromSessionId: sessionId, source: { sessionId, paneId, taskId, agent, groupId } }
 }
@@ -83,7 +98,7 @@ export async function sessionCommand(command: string | undefined, rest: string[]
       const taskId = values.task as string | undefined
       const session = await request('session.create', {
         cwd: pathOption(values.cwd) ?? (taskId === undefined ? process.cwd() : undefined), taskId,
-        name: values.name as string | undefined, openInGui: true,
+        name: values.name as string | undefined, openInGui: true, ...(!taskId && externalShell()),
       })
       console.log(values.json ? JSON.stringify(session) : session.id)
       break
