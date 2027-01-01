@@ -10,7 +10,7 @@ const { TreeView } = require('../src/renderer/TreeView')
 const { DetailSidebar } = require('../src/renderer/Details')
 const { WorkspaceViewSwitch } = require('../src/renderer/WorkspaceViews')
 const { SessionsSidebar, TerminalTabButton } = require('../src/renderer/Sidebars')
-const { TerminalTabStrip, dropIndex } = require('../src/renderer/TerminalTabStrip')
+const { TerminalTabStrip, dropIndex, shortcutPage } = require('../src/renderer/TerminalTabStrip')
 const { TaskPicker, PairPrompt } = require('../src/renderer/TaskPicker')
 const { closePrompt, loadSelection, rememberSelection, rememberPageFocus, pagePane, terminalTabName } = require('../src/renderer/workspace')
 const render = (component, props) => renderToStaticMarkup(createElement(component, props))
@@ -350,6 +350,32 @@ test('saved order is local to one workspace and follows whole tabs through split
   assert.equal(rememberSelection([closed], saved, [tab]).panes.w, 'a')
 })
 
+test('Command 1–9 follows the current workspace strip, including reordered and split tabs', t => {
+  const { orderedPages } = require('../src/renderer/workspace')
+  const prefs = new Map([['munni.pageOrder.w', '["c","gone","b","a"]'], ['munni.pagePane.c', '"right"']])
+  global.localStorage = { getItem: key => prefs.get(key) ?? null }
+  t.after(() => { delete global.localStorage })
+  const leaf = id => ({ kind: 'terminal', id, sessionId: 's-' + id })
+  const pages = Array.from('abcdefghij', id => ({ ...leaf(id), page: { id, name: id } }))
+  pages[2] = { kind: 'split', id: 'split', first: leaf('left'), second: leaf('right'), page: { id: 'c', name: 'Logs' } }
+  const workspace = { id: 'w', pages }
+  const shortcut = (key, mods = {}, tab = workspace) => shortcutPage(orderedPages(tab), { key, metaKey: true, ...mods })
+  assert.equal(pagePane(shortcut('1')), 'right')
+  assert.equal(shortcut('2'), pages[1])
+  assert.equal(shortcut('3'), pages[0])
+  assert.equal(shortcut('9'), pages[8])
+  assert.equal(shortcut('9', {}, { ...workspace, pages: pages.slice(0, 8) }), undefined)
+  assert.equal(shortcut('1', {}, { id: 'other', pages }), pages[0])
+  for (const key of ['0', '10', 'a']) assert.equal(shortcut(key), undefined)
+  for (const mods of [{ metaKey: false }, { shiftKey: true }, { ctrlKey: true }, { altKey: true }, { repeat: true },
+    { isComposing: true }, { keyCode: 229 }, { defaultPrevented: true }]) assert.equal(shortcut('2', mods), undefined)
+  const html = render(TerminalTabStrip, { workspace, children: (page, select, shortcut) =>
+    createElement(TerminalTabButton, { key: page.page.id, item: page.page, select, shortcut }) })
+  assert.equal(html.match(/aria-keyshortcuts=/g).length, 9)
+  assert.match(html, /aria-keyshortcuts="Meta\+1"[^>]*><span[^>]*>Logs</)
+  assert.match(html, /aria-keyshortcuts="Meta\+9"[^>]*><span[^>]*>i</)
+})
+
 test('switching pages remembers the last focused split even if its tree root changes', t => {
   const storage = new Map()
   global.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) }
@@ -500,6 +526,38 @@ test('agents appear only for live Codex and Claude sessions, independent of term
   assert.match(html, /Claude Code · Interface/)
   assert.doesNotMatch(html, />codex<|Finished|Create session/)
   assert.doesNotMatch(render(SessionsSidebar, { ...props, connection: 'disconnected' }), /aria-label="Agents"/)
+})
+
+test('Agents groups follow workspace IDs and share workspace dots, with detached agents still reachable', t => {
+  const { sessions: [base], work } = fixture()
+  const session = (id, agentState, agent = 'codex') => ({ ...base, id, name: id, paneId: id, agent, agentState })
+  const sessions = [session('API', 'running'), session('DetachedWorker', 'done'), session('UI', 'error', 'claude'),
+    session('Editor', 'idle'), session('Shell', 'idle', null), { ...session('Old', 'waiting'), processStatus: 'exited' }]
+  const leaf = id => ({ kind: 'terminal', id, sessionId: id })
+  const tabs = [
+    { id: 'w1', name: 'Same', pages: [leaf('Editor'), leaf('Old')] },
+    { id: 'w2', name: 'Same', pages: [{ kind: 'split', first: leaf('API'), second: leaf('UI') }, leaf('Shell')] },
+    { id: 'empty', name: 'Empty', pages: [] },
+  ]
+  const families = new Map()
+  const sidebar = () => render(SessionsSidebar, { sessions, tabs, active: 'UI', families, connection: 'connected' })
+  const agents = () => sidebar().split('aria-label="Agents"')[1]
+  assert.match(agents(), /aria-label="Group agents by workspace" aria-pressed="false"/)
+  assert.doesNotMatch(agents(), /agent-group-toggle/)
+  global.localStorage = { getItem: key => key === 'munni.groupAgentsByWorkspace' ? 'true' : null }
+  t.after(() => { delete global.localStorage })
+  const html = agents()
+  assert.match(html, /aria-pressed="true"/)
+  assert.equal(html.match(/class="agent-group"/g).length, 3)
+  assert.deepEqual([...html.matchAll(/class="session-name"[^>]*>([^<]+)/g)].map(m => m[1]),
+    ['Same', 'Editor', 'Same', 'API', 'UI', 'Detached', 'DetachedWorker'])
+  assert.match(html, /class="selected"><button[^>]*aria-current="true"[^>]*title="Claude Code · UI/)
+  assert.doesNotMatch(html, />Old<|>Shell<|>Empty</)
+  const states = () => [...sidebar().matchAll(/status-dot agent-(\w+)/g)].map(m => m[1])
+  assert.deepEqual(states(), ['idle', 'error', 'idle', 'idle', 'idle', 'error', 'running', 'error', 'done', 'done'])
+  // Even a request on a helper shell must affect both workspace indicators.
+  families.set(base.taskId, { ...work, open: [{ taskId: base.taskId, sessionId: 'Shell' }] })
+  assert.deepEqual(states(), ['idle', 'waiting', 'idle', 'idle', 'idle', 'waiting', 'running', 'error', 'done', 'done'])
 })
 
 test('attention dot clears on resolution, task details retain context and fold directory differences', () => {

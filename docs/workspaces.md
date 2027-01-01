@@ -6,6 +6,8 @@ A **workspace** groups the terminals for one piece of work. Select **+** beside 
 
 Drag a tab left or right to reorder it within the workspace. Split panes move together and the focused terminal stays selected. Press **Esc** during a drag to cancel. Munni remembers the tab order locally for each workspace.
 
+On macOS, press **⌘1** through **⌘9** to select the first through ninth tabs from the left in the current workspace. The shortcuts follow the displayed order even when a tab has a custom name or number. A split tab returns to its last focused pane.
+
 Each new worker launched through **계획대로 구현** gets its own tab in the parent workspace. Munni labels worker tabs by plan order, for example **02 · 노트 분석 추적**. Moving a tab keeps its number. Automatic labels fit in 15 characters including spaces and the middle dot. Plans can supply a short `phases[].tabTitle` (up to 10 characters for two-digit numbers). For older plans, Munni shortens the Task title as needed. Reconnecting uses the same naming rule. Hover over a tab to read the session name or right-click and choose **Rename** for a custom label.
 
 New general workspaces in the desktop app start in your home directory. Adding a terminal uses the workspace’s original terminal as the default for its Task and directory. Closing that view makes the first remaining terminal the default. Splits use the target pane's initial directory. Terminals linked to a Task use its effective working directory. Existing shells keep their own working directories.
@@ -39,6 +41,8 @@ Use **Settings…** (⌘, on macOS or Ctrl+, on Linux) to choose **Light** or **
 Select an agent in **Tree** or **Agents** to focus its terminal. Clicking a notification selects the originating workspace, tab and pane when the session is still running.
 
 **Agents** appears when a terminal runs `codex` or `claude` in the foreground. Select an entry to open that terminal, even if its workspace was closed. When the agent exits, the shell stays in its terminal tab and the entry disappears. The server checks the foreground process name every half second while the desktop app watches the layout. A wrapper that keeps its own process in the foreground can prevent detection.
+
+Use **Group agents by workspace** at the top right of **Agents** to toggle grouping. Munni remembers your choice. Select a group heading to collapse or expand it. Its dot matches the one in **Workspaces** even while collapsed. Agents without an open workspace appear under **Detached**.
 
 The sidebar uses a gray ring for idle terminals, yellow for running agents, solid red for input or permission requests, a red ring for unread failures and green for unread answers. A workspace prioritizes requests, failures, unread answers, then running agents. Selecting a running agent leaves its yellow dot in place. Unread indicators clear as soon as the terminal is selected and visible in the focused app. Selecting the tree leaves the result unread.
 

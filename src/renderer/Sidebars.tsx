@@ -4,7 +4,7 @@ import { terminalPanes } from '../shared/layout'
 import type { AgentState, Axis, Connection, TerminalSession, TerminalTab } from '../shared/types'
 import { IconButton } from './icons'
 import type { Work } from '../shared/work'
-import { agentLabel, sessionState, showContextMenu, terminalTabName } from './workspace'
+import { agentLabel, loadPreference, savePreference, sessionState, showContextMenu, terminalTabName } from './workspace'
 
 export function ResizeHandle({ axis = 'horizontal', label }: { axis?: Axis; label: string }) {
   return <PanelResizeHandle className={`resize-handle resize-${axis}`} aria-label={label} />
@@ -66,12 +66,13 @@ function useItemActions(kind: 'workspace' | 'session' | 'tab', { item, connected
   return { editor, onContextMenu, actions }
 }
 
-export function TerminalTabButton(props: ItemProps & { ref?: Ref<HTMLDivElement>; names?: string[] }) {
-  const { item, selected, select, ref, names } = props
+export function TerminalTabButton(props: ItemProps & { ref?: Ref<HTMLDivElement>; names?: string[]; shortcut?: number }) {
+  const { item, selected, select, ref, names, shortcut } = props
   const { editor, onContextMenu, actions } = useItemActions('tab', props)
   return <div ref={ref} className={`terminal-tab ${selected ? 'selected' : ''}`} onContextMenu={onContextMenu}>
     <button type="button" className="terminal-tab-select" aria-current={selected || undefined}
-      disabled={!!editor} onClick={() => select(item.id)} title={names?.join('\n')}>
+      disabled={!!editor} onClick={() => select(item.id)} aria-keyshortcuts={shortcut ? 'Meta+' + shortcut : undefined}
+      title={shortcut ? [names?.join('\n') ?? item.name, '⌘' + shortcut].join('  ·  ') : names?.join('\n')}>
       <span title={names ? undefined : item.name}>{item.name}</span>
       {names && names.length > 1 && <small aria-label={names.length + ' sessions'}>· {names.length}</small>}
     </button>
@@ -114,6 +115,29 @@ function StatusDot({ state }: { state: AgentState }) {
   return <span className={'status-dot agent-' + state} role="img" title={labels[state]} aria-label={labels[state]} />
 }
 
+function groupState(states: AgentState[]): AgentState {
+  return states.includes('waiting') ? 'waiting' : states.includes('error') ? 'error'
+    : states.includes('done') ? 'done' : states.includes('running') ? 'running' : 'idle'
+}
+
+function AgentGroup({ name, state, count, children }: {
+  name: string
+  state: AgentState
+  count: number
+  children: ReactNode
+}) {
+  const [expanded, setExpanded] = useState(true)
+  return <div className="agent-group">
+    <button type="button" className="session-select agent-group-toggle" aria-expanded={expanded}
+      title={name} onClick={() => setExpanded(!expanded)}>
+      <StatusDot state={state} />
+      <span className="session-name">{name}</span>
+      <span className="agent-count">{count}</span>
+    </button>
+    {expanded && <ul aria-label={name}>{children}</ul>}
+  </div>
+}
+
 export function SessionsSidebar({
   sessions, tabs, active, families, connection, creating, select, endSession, activeTab, newWorkspace, choose, closeTab,
   renameTab, renameSession, browse, collapse,
@@ -135,6 +159,7 @@ export function SessionsSidebar({
   select: (id: string) => void
   endSession: (id: string) => void
 }) {
+  const [grouped, setGrouped] = useState(() => loadPreference<boolean>('groupAgentsByWorkspace', false) === true)
   const connected = connection === 'connected'
   const agents = connected ? sessions.filter(session => session.processStatus === 'running' &&
     (session.agent === 'codex' || session.agent === 'claude')) : []
@@ -142,16 +167,35 @@ export function SessionsSidebar({
   function stateOf(session?: TerminalSession): AgentState {
     return connected ? sessionState(session, session?.taskId ? families.get(session.taskId) : undefined) : 'idle'
   }
-  const tabNames = new Map<string, string>()
-  for (const tab of tabs) {
+  const locations = new Map<string, { workspace: string; page?: string }>()
+  const workspaces = tabs.map(tab => {
+    const members: TerminalSession[] = []
+    const states: AgentState[] = []
     tab.pages.forEach((page, index) => {
       const label = terminalTabName(page, index, sessionById, families)
-      for (const pane of terminalPanes(page)) {
-        const session = sessionById.get(pane.sessionId)
-        const same = session && agentLabel(session, families) === label
-        tabNames.set(pane.sessionId, same ? tab.name : tab.name + ' · ' + label)
+      for (const { sessionId } of terminalPanes(page)) {
+        const session = sessionById.get(sessionId)
+        states.push(stateOf(session))
+        if (!session?.agent || session.processStatus !== 'running') continue
+        members.push(session)
+        locations.set(sessionId, { workspace: tab.name, page: agentLabel(session, families) === label ? undefined : label })
       }
     })
+    return { tab, members, state: groupState(states) }
+  })
+  const detached = grouped ? agents.filter(session => !locations.has(session.id)) : []
+
+  function agentRow(session: TerminalSession) {
+    const agent = session.agent === 'codex' ? 'Codex' : 'Claude Code'
+    const name = agentLabel(session, families)
+    const location = locations.get(session.id)
+    const context = [location?.workspace ?? 'Detached', location?.page].filter(Boolean).join(' · ')
+    return <SidebarItem key={session.id} kind="session" item={{ id: session.id, name }} selected={active === session.id}
+      connected={connected} select={select} rename={renameSession} remove={endSession}
+      title={`${agent} · ${name} · ${context}\nInitial directory: ${session.initialCwd}`}
+      indicator={<StatusDot state={stateOf(session)} />}>
+      <span className="session-state">{[agent, grouped ? location?.page : context].filter(Boolean).join(' · ')}</span>
+    </SidebarItem>
   }
   return <aside className="sidebar sessions-sidebar" aria-label="Workspaces and agents">
     <PanelGroup direction="vertical" autoSaveId="munni.sidebar">
@@ -170,13 +214,9 @@ export function SessionsSidebar({
           </div>
           {connected && !tabs.length && <p className="sidebar-empty">No workspaces</p>}
           <ul className="session-list">
-            {tabs.map(tab => {
+            {workspaces.map(({ tab, state }) => {
               const cwd = sessionById.get(tab.primarySessionId)?.initialCwd
               const directory = cwd?.split('/').pop()
-              const states = tab.pages.flatMap(page =>
-                [...terminalPanes(page)].map(leaf => stateOf(sessionById.get(leaf.sessionId))))
-              const state = states.includes('waiting') ? 'waiting' : states.includes('error') ? 'error'
-                : states.includes('done') ? 'done' : states.includes('running') ? 'running' : 'idle'
               return <SidebarItem key={tab.id} kind="workspace" item={tab} selected={tab.id === activeTab?.id}
                 connected={connected} select={choose} rename={renameTab} remove={closeTab}
                 indicator={<StatusDot state={state} />}>
@@ -189,20 +229,23 @@ export function SessionsSidebar({
       {agents.length > 0 && <ResizeHandle axis="vertical" label="Resize workspaces and agents" />}
       {agents.length > 0 && <Panel id="session-list" order={2} defaultSize={57} minSize={18}>
         <section className="sessions-section" aria-label="Agents">
-          <div className="section-bar"><h2 className="region-heading">agents</h2></div>
-          <ul className="session-list">
-            {agents.map(session => {
-              const agent = session.agent === 'codex' ? 'Codex' : 'Claude Code'
-              const context = tabNames.get(session.id) ?? 'Detached'
-              const name = agentLabel(session, families)
-              return <SidebarItem key={session.id} kind="session" item={{ id: session.id, name }} selected={active === session.id}
-                connected={connected} select={select} rename={renameSession} remove={endSession}
-                title={`${agent} · ${name} · ${context}\nInitial directory: ${session.initialCwd}`}
-                indicator={<StatusDot state={stateOf(session)} />}>
-                <span className="session-state">{agent} · {context}</span>
-              </SidebarItem>
-            })}
-          </ul>
+          <div className="section-bar">
+            <h2 className="region-heading">agents</h2>
+            <IconButton icon="group" label="Group agents by workspace" aria-pressed={grouped}
+              onClick={() => {
+                setGrouped(!grouped)
+                savePreference('groupAgentsByWorkspace', !grouped)
+              }} />
+          </div>
+          {grouped ? <div className="session-list agent-groups">
+            {workspaces.map(({ tab, state, members }) => members.length > 0 &&
+              <AgentGroup key={tab.id} name={tab.name} state={state} count={members.length}>
+                {members.map(agentRow)}
+              </AgentGroup>)}
+            {detached.length > 0 && <AgentGroup name="Detached" state={groupState(detached.map(stateOf))} count={detached.length}>
+              {detached.map(agentRow)}
+            </AgentGroup>}
+          </div> : <ul className="session-list">{agents.map(agentRow)}</ul>}
         </section>
       </Panel>}
     </PanelGroup>

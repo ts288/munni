@@ -18,6 +18,7 @@ const paths = {
   left: 'M4 5h16v14H4zM9 5v14',
   right: 'M4 5h16v14H4zM15 5v14',
   list: 'M8 6h12M8 12h12M8 18h12M4 6h.1M4 12h.1M4 18h.1',
+  group: 'M3 4h18v5H3zM6 9v10h4m-4-5h4m4 0h7m-7 5h7',
   trash: 'M5 7h14M10 4h4m-7 3 1 13h8l1-13m-7 3v6m4-6v6',
   branch: 'M6 3v15m0-7h6a5 5 0 0 0 5-5M6 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM17 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4z',
   check: 'm5 12 4 4 10-9',

@@ -398,8 +398,9 @@ export function App() {
             <div className="terminal-toolbar">
               {leftCollapsed && <IconButton icon="left" label="Show left sidebar" aria-expanded={false}
                 onClick={() => left.current?.expand()} />}
-              {activeTab && <TerminalTabStrip key={activeTab.id} workspace={activeTab}>
-                {page => {
+              {activeTab && <TerminalTabStrip key={activeTab.id} workspace={activeTab}
+                select={page => choose(activeTab.id, pagePane(page, activePaneId))}>
+                {(page, select, shortcut) => {
                   const panes = [...terminalPanes(page)]
                   const selected = !tree && !!activePaneId && containsPane(page, activePaneId)
                   const names = panes.map(({ sessionId }) => {
@@ -411,7 +412,7 @@ export function App() {
                   const needsUpdate = () => report('탭 이름 변경과 분할 탭 전체 종료는 터미널 서버 업데이트 후 사용할 수 있어요.')
                   return <TerminalTabButton key={item.id} ref={selected ? selectedTerminal : undefined}
                     item={item} names={names} selected={selected} connected={connected}
-                    select={() => choose(activeTab.id, pagePane(page, activePaneId))}
+                    select={select} shortcut={shortcut}
                     rename={(_, name) => {
                       if (!page.page) return needsUpdate()
                       void layout.renamePage(target, name).then(() => {

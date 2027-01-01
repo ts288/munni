@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import type { TerminalPage, TerminalTab } from '../shared/types'
 import { loadPreference, orderedPages, pageId, savePreference } from './workspace'
 
@@ -11,9 +11,16 @@ export function dropIndex(centers: number[], from: number, x: number) {
   return to
 }
 
-export function TerminalTabStrip({ workspace, children }: {
+export function shortcutPage(pages: TerminalPage[], event: KeyboardEvent) {
+  if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.defaultPrevented ||
+      event.isComposing || event.keyCode === 229 || event.repeat || !/^[1-9]$/.test(event.key)) return
+  return pages[Number(event.key) - 1]
+}
+
+export function TerminalTabStrip({ workspace, select, children }: {
   workspace: TerminalTab
-  children: (page: TerminalPage) => ReactNode
+  select: (page: TerminalPage) => void
+  children: (page: TerminalPage, select: () => void, shortcut?: number) => ReactNode
 }) {
   const preference = 'pageOrder.' + workspace.id
   const [order, setOrder] = useState(() => loadPreference<string[]>(preference, []))
@@ -22,6 +29,19 @@ export function TerminalTabStrip({ workspace, children }: {
   const cancel = useRef<() => void>(undefined)
   const dragged = useRef(false)
   const strip = useRef<HTMLDivElement>(null)
+  // Use the rendered order even if saving the drag order to local storage failed.
+  const switchTab = useEffectEvent((event: KeyboardEvent) => {
+    const page = shortcutPage(pages, event)
+    if (!page || cancel.current || document.querySelector('dialog[open], :popover-open, .session-rename')) return
+    event.preventDefault()
+    event.stopPropagation()
+    select(page)
+  })
+  useEffect(() => {
+    window.addEventListener('keydown', switchTab, true)
+    return () => window.removeEventListener('keydown', switchTab, true)
+  }, [])
+
   const sequence = ids.join(',')
   useLayoutEffect(() => () => cancel.current?.(), [sequence])
   useLayoutEffect(() => {
@@ -124,6 +144,6 @@ export function TerminalTabStrip({ workspace, children }: {
     onWheel={event => {
       if (!event.deltaX && !event.ctrlKey) event.currentTarget.scrollLeft += event.deltaY
     }}>
-    {pages.map(children)}
+    {pages.map((page, index) => children(page, () => select(page), index < 9 ? index + 1 : undefined))}
   </div>
 }

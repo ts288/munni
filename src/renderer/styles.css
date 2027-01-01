@@ -164,6 +164,22 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
   opacity: 1; pointer-events: auto;
 }
 
+.sessions-section .icon-button[aria-pressed=true] { color: var(--accent); background: var(--active); }
+.agent-group + .agent-group { margin-top: 4px; }
+.agent-group-toggle {
+  width: 100%; align-items: center; padding-block: 5px; color: var(--text); font-weight: 600;
+}
+.agent-group-toggle:hover { background: var(--hover); }
+.agent-group-toggle .status-dot { margin-top: 0; }
+.agent-group-toggle .session-name { flex: 1; }
+.agent-count { color: var(--muted); font-size: 12px; font-weight: 500; }
+.agent-group-toggle::after {
+  content: ''; width: 6px; height: 6px; flex: none; margin-right: 3px;
+  border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg);
+}
+.agent-group-toggle[aria-expanded=true]::after { transform: translateY(-2px) rotate(45deg); }
+.agent-group li .session-select { padding-left: 27px; }
+
 .resize-handle { position: relative; flex: none; background: light-dark(var(--line), var(--active)); z-index: 1; }
 .resize-horizontal { width: 1px; }
 .resize-vertical { height: 1px; }
