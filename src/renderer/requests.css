@@ -1,0 +1,160 @@
+.request-switch, .request-filters, .request-actions, .request-heading, .request-status, .request-meta,
+.request-evidence, .request-edit form { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.request-switch { flex: none; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.request-switch button, .request-filters button {
+  display: inline-flex; align-items: center; gap: 6px; padding: 8px 10px; color: var(--subtle); font-size: 12px;
+}
+.request-switch button[aria-pressed=true] { color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
+.request-switch button:hover, .request-filters button:hover, .request-card:hover { background: var(--hover); }
+.requests, .request-inspector {
+  flex: 1; min-height: 0; overflow: auto; padding: 20px clamp(12px, 4%, 38px) 36px;
+  font-size: 13px; line-height: 1.65; overflow-wrap: anywhere;
+}
+.requests > *, .request-inspector > * { max-width: 860px; margin-inline: auto; }
+.request-heading { justify-content: space-between; margin-bottom: 16px; }
+.requests h2, .request-inspector h2 { font-size: 17px; font-weight: 650; }
+.request-group h3, .request-inspector h3 { font-size: 12px; font-weight: 650; color: var(--subtle); margin: 19px 0 7px; }
+.request-consent { background: var(--panel); border: 1px solid var(--line); padding: 16px; margin-bottom: 18px; }
+.request-consent p, .request-empty p, .request-note, .request-inspector p { color: var(--subtle); margin-block: 5px 10px; }
+.request-consent button { margin-top: 3px; padding-block: 5px; }
+.request-empty { display: grid; gap: 6px; justify-items: center; text-align: center; padding: 40px 10px 0; }
+.request-empty p { margin: 0; font-size: 12px; }
+.request-empty svg { color: var(--accent); margin-bottom: 4px; }
+.request-filters { gap: 4px; }
+.request-filters button { border: 1px solid transparent; padding: 3px 8px; }
+.request-filters button[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
+.requests, .request-inspector { font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", system-ui, sans-serif; }
+.requests { container-type: inline-size; padding: 14px clamp(10px, 2.4%, 26px); }
+.request-heading { margin-bottom: 10px; }
+.request-plans { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+.request-plan { display: inline-flex; align-items: center; gap: 5px; color: var(--accent); text-align: left; overflow-wrap: anywhere; }
+.issue-search { display: block; width: 100%; padding: 6px 10px; background: var(--surface); border: 1px solid var(--line); margin-bottom: 8px; }
+.issue-search:focus { outline: 1px solid var(--accent); }
+.request-card {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 38px; padding: 5px 10px;
+  border-bottom: 1px solid var(--line); text-align: left; font-size: 13px;
+}
+.request-card[aria-pressed=true] { background: color-mix(in srgb, var(--accent) 12%, transparent); box-shadow: inset 2px 0 var(--accent); }
+.request-card strong { flex: 1; font-weight: 500; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.request-card .request-state { width: 68px; }
+.request-card time, .row-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+.request-card time { width: 106px; }
+.request-meta, .request-note, .request-history details { font-size: 12px; color: var(--subtle); }
+.request-meta { gap: 4px 12px; }
+@container (max-width: 540px) { .request-card time { display: none; } }
+@container (max-width: 390px) { .row-count { display: none; } .request-card { gap: 4px; padding-inline: 6px; } }
+.request-state { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.request-state::before { content: ''; display: block; border: 1.5px solid currentColor; width: 8px; height: 8px; border-radius: 50%; }
+.request-state[data-state=in_progress] { color: var(--yellow); }
+.request-state[data-state=in_progress]::before, .request-state[data-state=completed]::before { background: currentColor; }
+.request-state[data-state=review] { color: var(--accent); }
+.request-state[data-state=completed] { color: var(--green); }
+.request-state[data-state=blocked], .request-state[data-state=interrupted],
+.request-waiting, .request-evidence [data-failed=true] { color: var(--danger); }
+.request-evidence { gap: 4px; font-size: 11px; color: var(--subtle); }
+.request-evidence:not(:empty) { margin-top: 5px; }
+.request-evidence span { border: 1px solid var(--line); padding: 0 5px; }
+.request-inspector summary { cursor: pointer; font-size: 12px; color: var(--subtle); padding: 4px 0; }
+
+.request-inspector { padding: 0 13px 24px; user-select: text; }
+.request-inspector h2 { font-size: 15px; margin-block: 5px; }
+.request-inspector select, .request-edit input { background: var(--surface); border: 1px solid var(--line); padding: 4px; min-width: 0; }
+.request-edit form { margin-top: 6px; }
+.request-edit input, .request-edit select { flex: 1; width: 0; }
+.request-status { justify-content: space-between; margin-block: 10px 6px; font-size: 12px; }
+.request-edit { padding-block: 6px; border-block: 1px solid var(--line); }
+.request-inspector > h3 { margin-inline: auto; }
+.request-history { padding-left: 5px; }
+.request-history li { position: relative; border-left: 1px solid var(--line); padding: 0 0 18px 14px; }
+.request-history li::before { content: ''; position: absolute; left: -4px; top: 6px; width: 7px; height: 7px; background: var(--accent); }
+.request-history strong, .request-history code { display: block; margin-block: 4px; }
+.request-history code { font-size: 11px; }
+.request-history .request-meta { column-gap: 8px; row-gap: 0; }
+.request-history .text-action { display: flex; margin-top: 4px; }
+.request-inspector .request-actions { row-gap: 2px; }
+
+.request-topic { margin-top: 19px; }
+.topic-heading, .topic-toggle, .topic-form { display: flex; align-items: center; gap: 8px; }
+.topic-heading { margin-bottom: 8px; }
+.topic-toggle { flex: 1; text-align: left; min-width: 0; padding: 4px 0; }
+.topic-toggle:hover strong { color: var(--accent); }
+.topic-toggle strong { font-size: 14px; }
+.topic-toggle svg, .topic-toggle span { flex: none; }
+.topic-toggle[aria-expanded=false] svg { transform: rotate(-90deg); }
+.topic-toggle span, .topic-items > p { color: var(--muted); font-size: 12px; }
+.topic-heading { padding: 4px 10px; background: var(--panel); border-bottom: 1px solid var(--line); margin-bottom: 0; }
+.topic-toggle { flex-wrap: wrap; gap: 4px 10px; }
+.topic-toggle strong { overflow-wrap: anywhere; }
+.topic-items > p, .request-note { padding: 10px; }
+.topic-form { margin-block: 8px 12px; flex-wrap: wrap; }
+.topic-form input { min-width: 100px; flex: 1; padding: 5px 8px; font-size: 13px; color: var(--text);
+  background: var(--surface); border: 1px solid var(--line); }
+.topic-form .remove-topic { color: var(--danger); }
+.request-move select { max-width: calc(100% - 3em); text-overflow: ellipsis; }
+.request-back { padding: 10px 14px; text-align: left; }
+.request-inspector:focus { outline: none; }
+.request-history .request-meta b { color: var(--accent); }
+.request-history li:first-child strong { font-size: 14px; }
+.request-history li:first-child p { color: var(--text); }
+.request-history details p { color: var(--subtle); }
+.request-history li, .request-inspector h2 { overflow-wrap: anywhere; }
+.turn-commits { font-size: 12px; color: var(--muted); margin-block: 6px; }
+.turn-commits code { display: inline; color: var(--accent); }
+.request-card .row-count { min-width: 42px; }
+
+.board-tabs, .repo-list button, .repo-counts, .git-meta, .commit-title, .repo-tabs label {
+  display: flex; align-items: center; gap: 10px;
+}
+.board-tabs { padding: 8px 18px; gap: 4px; border-bottom: 1px solid var(--line); font: 13px -apple-system, system-ui, sans-serif; }
+.board-tabs button { padding: 4px 10px; border-radius: 6px; color: var(--muted); }
+.board-tabs button[aria-pressed=true] { background: var(--hover); color: var(--text); }
+.board-tabs b { font-weight: 500; color: var(--accent); margin-left: 4px; }
+.repositories .request-heading, .git-meta, .repo-counts, .git-empty, .git-tree p, .commit-focus time { color: var(--muted); font-size: 12px; }
+.repo-list { border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.repo-list button { width: 100%; padding: 9px 12px; text-align: left; flex-wrap: wrap; }
+.repo-list button + button { border-top: 1px solid var(--line); }
+.repo-list button:hover, .repo-commit-row:hover { background: var(--hover); }
+.repo-list button[aria-pressed=true], .repo-commit-row[data-selected=true], .request-history .target-turn {
+  background: color-mix(in srgb, var(--accent) 11%, transparent); box-shadow: inset 2px 0 var(--accent);
+}
+.repo-counts { margin-left: auto; flex-wrap: wrap; gap: 2px 12px; font-variant-numeric: tabular-nums; }
+.repo-counts b, .repositories [role=alert] { color: var(--yellow); }
+.repo-tabs { margin-block: 16px 12px; }
+.repo-tabs label { margin-left: auto; gap: 5px; cursor: pointer; font-size: 12px; }
+.git-group h3, .git-tree h3 { font-weight: 600; margin-block: 14px 4px; }
+.git-file { display: grid; grid-template-columns: 122px 1fr; align-items: start; gap: 6px; border-top: 1px solid var(--line); padding: 7px 0; }
+.git-file > span:first-child { display: grid; color: var(--muted); font-size: 12px; }
+.git-file b { font-weight: 500; color: var(--green); }
+.git-file > span:last-child { white-space: pre-wrap; }
+.repo-commit-row, .repo-inspector .git-tree { border-top: 1px solid var(--line); padding: 9px 10px; }
+.commit-title { width: 100%; text-align: left; justify-content: space-between; }
+.commit-title strong { font-weight: 550; overflow-wrap: anywhere; }
+.commit-title code, .git-origin, .turn-commits button { color: var(--accent); font-size: 12px; text-align: left; }
+.git-origin:hover, .turn-commits button:hover, .commit-title:hover strong { text-decoration: underline; }
+.git-meta { flex-wrap: wrap; margin-top: 3px; gap: 3px 12px; }
+.git-meta summary { cursor: pointer; }
+.git-meta details > span, .commit-focus details > span { display: block; }
+.git-origin { overflow-wrap: anywhere; }
+.git-target, .commit-focus { display: grid; gap: 4px; font-size: 12px; padding-block: 4px; }
+.git-target small { font-size: 11px; color: var(--muted); }
+.commit-focus code { font-size: 11px; user-select: all; overflow-wrap: anywhere; }
+.commit-focus strong { font-size: 14px; }
+.repo-inspector .git-tree { padding-inline: 0; }
+.repo-inspector .git-tree p { font-size: 11px; }
+@container (max-width: 460px) {
+  .repo-counts { width: 100%; }
+  .git-file { grid-template-columns: 1fr; }
+  .repo-tabs label { margin-left: 6px; }
+}
+.turn-commits button { display: block; width: 100%; padding-block: 4px; overflow-wrap: anywhere; }
+.request-history .target-turn { padding: 10px 12px; scroll-margin: 12px; }
+.request-evidence small { font-size: 11px; }
+.repo-commit-row { display: grid; gap: 3px; }
+.repo-commit-row .git-meta { margin-top: 0; }
+.repo-commit-row .git-origin { margin-left: auto; max-width: 100%; }
+.commit-title code { flex-shrink: 0; }
+.request-filters button { border-radius: 5px; }
+.request-filters button[aria-pressed=true] { background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: transparent; }
+.request-state[data-state=interrupted]::before { border-radius: 1px; transform: rotate(45deg); }
+.request-state[data-state=blocked]::before { border-radius: 1px; }
+.request-state[data-state=completed]::before { content: '✓'; color: var(--panel); background: var(--green); font-size: 8px; line-height: 10px; border: 0; height: 10px; width: 10px; text-align: center; font-weight: bold; }

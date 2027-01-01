@@ -51,10 +51,16 @@ const api: MunniApi = {
     onNotificationError: listener => subscribe('settings:notification-error', listener),
   },
   git: {
+    inclusion: (tabId, repoId, sha) => ipcRenderer.invoke('git:inclusion', tabId, repoId, sha),
+    workspace: (tabId, remoteRepoId) => ipcRenderer.invoke('git:workspace', tabId, remoteRepoId),
     read: (target, limit) => ipcRenderer.invoke('git:read', target, limit),
     connect: (target, reset) => ipcRenderer.invoke('git:connect', target, reset),
   },
   ready: () => ipcRenderer.invoke('workbench:ready'),
+  requests: {
+    show: tabId => ipcRenderer.invoke('requests:show', tabId),
+    change: change => ipcRenderer.invoke('requests:change', change),
+  },
   work: {
     show: (taskId,before) => ipcRenderer.invoke('work:show', taskId,before),
     evidence: (taskId, seq) => ipcRenderer.invoke('work:evidence', taskId, seq),
@@ -75,7 +81,7 @@ const api: MunniApi = {
     list: () => ipcRenderer.invoke('task:list'),
     openWorkspace: taskId => ipcRenderer.invoke('task:openWorkspace', taskId),
     link: (pane, taskId) => ipcRenderer.invoke('task:link', pane, taskId),
-    create: (pane, title, projectId) => ipcRenderer.invoke('task:create', pane, title, projectId),
+    create: (pane, title, projectId, requestId) => ipcRenderer.invoke('task:create', pane, title, projectId, requestId),
   },
   terminal: {
     onCloseShortcut: listener => subscribe('terminal:close-shortcut', listener),

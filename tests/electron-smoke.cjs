@@ -216,7 +216,31 @@ async function smoke() {
   let primary
   pty.spawn = (...args) => primary = spawn(...args)
   const ready = "!!document.querySelector('.vt-input:not([readonly])')"
-  await until(ready)
+  try {
+    await read("document.querySelector('.workspace-empty .primary-button').click()")
+    await until(ready)
+  } finally { pty.spawn = spawn }
+  await read("document.querySelector('.vt-input').focus()")
+  if (process.platform === 'darwin') key(',', ['meta'])
+  else settings.click()
+  await until(selected('theme'))
+  assert.equal(await read("document.querySelector('.theme-setting [aria-pressed=true]').textContent"), 'Light')
+  await read("document.querySelector('.theme-setting button:last-child').click()")
+  await until("document.documentElement.dataset.theme === 'dark'")
+  await read(tab('quick') + '.click()')
+  await until(selected('quick'))
+  settings.click()
+  assert.equal(await read(`new Promise(resolve => requestAnimationFrame(() => resolve(
+    document.querySelectorAll('.settings-dialog[open]').length === 1 && ${selected('quick')}
+  )))`), true, 'opening settings again preserves the current section')
+  key('Escape')
+  await until("!document.querySelector('.settings-dialog') && document.activeElement.matches('.vt-input')")
+  if (process.platform === 'darwin') {
+    key(',', ['meta'])
+    await until(selected('theme'))
+    key('W', ['meta'])
+    await until("!document.querySelector('.settings-dialog') && document.activeElement.matches('.vt-input')")
+  }
   const before = await read('window.munni.layout.snapshot()')
   assert.equal(before.sessions.length, 1)
   const loaded = once(page, 'did-finish-load')
@@ -263,27 +287,89 @@ async function smoke() {
   const { request } = require('../dist/runtime/cli/common')
   const { id: sessionId, paneId } = after.sessions[0]
   const pane = { sessionId, paneId, tabId: after.tabs[0].id }
+  // The history does not need a Task. Simulate a verified agent only in this private test server.
+  const treeButton = `document.querySelector('[title="Task tree"]')`
+  await read(treeButton + '.click()')
+  const enable = "document.querySelector('.request-consent button')"
+  const disable = "document.querySelector('.requests .request-heading .request-actions button:last-child')"
+  await until(disable + "?.textContent.trim() === '자동 기록 끄기'")
+  assert.equal(await read("!!" + enable), false)
+  await read(disable + '.click()')
+  await until("!!" + enable)
+  await read(enable + '.click()')
+  await until("!!document.querySelector('.request-empty')")
+  // The hook and the background process poll must see the same foreground.
+  Object.defineProperty(primary, 'process', { configurable: true, get: () => 'claude' })
+  try {
+    const agent = { sessionId, paneId, provider: 'claude', conversationId: 'preview' }
+    await request('agent.bind', { ...agent, source: 'startup', cwd: dir })
+    const { ticket } = await request('agent.signal', { ...agent, signal: 'submit' })
+    const catalog = await request('requests.list', { link: pane, ticket })
+    assert.equal(catalog.items.length, 0)
+    const turn = await request('requests.start', { link: pane, ticket, revision: catalog.revision,
+      kind: 'change', title: '한글 입력 수정', newGroup: '앱 화면 개선' })
+    const card = "document.querySelector('.request-card')"
+    await until(card + "?.textContent.includes('한글 입력 수정')")
+    await read(card + '.click()')
+    const groupName = "document.querySelector('.topic-toggle strong')"
+    await until(groupName + "?.textContent === '앱 화면 개선'")
+    const submitGroup = async title => {
+      await until("!!document.querySelector('.topic-form input')")
+      await read(`(() => {
+        const input = document.querySelector('.topic-form input')
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(title)})
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      })()`)
+      await read("document.querySelector('.topic-form').requestSubmit()")
+    }
+    await read("document.querySelector('.topic-heading .text-action').click()")
+    await submitGroup('작업 화면')
+    await until(groupName + "?.textContent === '작업 화면'")
+    await read(`(() => {
+      const select = document.querySelector('.request-move select')
+      select.value = 'new'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })()`)
+    await submitGroup('터미널 입력')
+    await until(groupName + "?.textContent === '터미널 입력'")
+    await request('requests.update', { link: pane, id: turn.id, summary: '입력 확인', status: 'completed', test: 'passed' })
+    await request('agent.signal', { ...agent, signal: 'stop' })
+    await until(card + "?.textContent.includes('완료')")
+    assert.equal(await read("!!document.querySelector('.requests-done')"), false)
+    await read(card + '.click()')
+    await until("document.querySelector('.request-inspector')?.textContent.includes('테스트 통과')")
+    assert.equal((await request('pane.current', { sessionId })).taskId, null)
+    const next = await request('agent.signal', { ...agent, signal: 'submit' })
+    const current = await request('requests.list', { link: pane, ticket: next.ticket })
+    assert.deepEqual(current.groups.map(g => g.title), ['작업 화면', '터미널 입력'])
+    assert.equal(current.items[0].groupId, current.groups[1].id)
+    await request('agent.signal', { ...agent, signal: 'stop' })
+  } finally { delete primary.process }
+  await read("document.querySelector('.request-switch button:last-child').click()")
+  await until("!!document.querySelector('.task-recovery .task-picker')")
+  await read(`document.querySelector('[title="Terminal view"]').click()`)
   await read(`window.munni.tasks.create(${JSON.stringify(pane)}, 'Preview', ${JSON.stringify(dir)})`)
   const taskId = await read('(async () => (await window.munni.layout.snapshot()).sessions[0].taskId)()')
   assert.ok(taskId)
   await read('document.querySelector(\'[title="Task tree"]\').click()')
   const dev = `document.querySelector('[data-step="dev:${taskId}"]')`
   await until(dev + "?.textContent.includes('계획 필요')")
+  await read("document.querySelector('.request-switch button').click()")
+  await until("document.querySelector('.request-plan')?.textContent.includes('Preview')")
+  await read("document.querySelector('.request-plan').click()")
+  await until(dev + "?.textContent.includes('계획 필요')")
   await read(dev + '.click()')
   await until("document.querySelector('.detail-sidebar')?.textContent.includes('먼저 메인 에이전트')")
-  const preview = await request('plan.update', { taskId, plan: { goal: 'Preview', approach: 'Check', prs: [], tests: [
+  const preview = await request('plan.update', { taskId, plan: { goal: '로그인 흐름 검증', approach: 'Check', prs: [], tests: [
     { id: 'flow', level: 'integration', name: 'Flow', type: 'Integration', purpose: 'Check', given: 'A', when: 'B', then: 'C' },
   ] } })
   await until(dev + "?.textContent.includes('설정 필요') && " + dev + "?.dataset.row === '1'")
   assert.equal(await read(dev + ".getAttribute('aria-pressed')"), 'true')
   assert.equal(await read("document.querySelectorAll('[data-step^=\"dev:\"]').length"), 1)
   await until("document.querySelector('.detail-sidebar')?.textContent.includes('Docker Compose')")
-  const treeButton = `document.querySelector('[title="Task tree"]')`
   // An outstanding request from another terminal stays reachable from Dev
-  // while it is open. Visiting the terminal does not answer it.
+  // and the workspace overview. Visiting the terminal does not answer it.
   // Only a controlled PTY sees implementation requests. Nothing goes to a model.
-  const pty = require('node-pty')
-  const spawn = pty.spawn
   const writes = []
   let advance, worker
   pty.spawn = (shell, args, options) => {
@@ -307,6 +393,8 @@ async function smoke() {
   const waiting = "document.querySelector('.detail-sidebar .needs-reply button')"
   await until(waiting + "?.textContent.includes('테스트에 사용할 계정')")
   await until(waiting + "?.textContent.includes('API · Codex')")
+  await read("document.querySelector('.request-switch button').click()")
+  await until("!!document.querySelector('.request-plan') && " + waiting + "?.textContent.includes('답변 대기')")
   await read(waiting + '.click()')
   await until("document.activeElement.closest('.terminal-pane.is-active')?.dataset.paneId === " + JSON.stringify(worker.paneId))
   assert.equal(await read("document.activeElement.matches('.vt-input:not([readonly])')"), true)
@@ -329,6 +417,8 @@ async function smoke() {
   await until("!!document.querySelector('.attention-empty')")
   await request('session.kill', { sessionId: worker.sessionId })
   await read(treeButton + '.click()')
+  await until("!!document.querySelector('.request-switch')")
+  if (await read("!!document.querySelector('.request-plan')")) await read("document.querySelector('.request-plan').click()")
   await until('!!' + dev)
   await read(dev + '.click()')
   await until("document.querySelector('.detail-sidebar')?.textContent.includes('Docker Compose')")

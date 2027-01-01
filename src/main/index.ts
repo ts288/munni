@@ -1,6 +1,7 @@
 import { QuickPlacement, QuickPreferences } from './quick-settings'
 import { Chat } from './chat'
 import type { ChatView, ChatEdit, QuickSettings, QuickTarget } from '../shared/quick'
+import type { BoardChange } from '../shared/requests'
 import { Screens, type Display } from './screens'
 import type { PageTarget, PaneLink, PaneSplit, TerminalInput } from '../shared/types'
 import { createLinkedTask, linkTask } from '../shared/task-link'
@@ -15,6 +16,7 @@ import { removePlanTest } from './plan-tests'
 import { dataDirectory } from '../runtime/paths'
 import type { WorkerExecution } from '../shared/worker-execution'
 import { WorkerChoices } from '../runtime/worker-choices'
+import { WorkspaceGit } from './workspace-git'
 import type { GitTarget } from '../shared/git'
 import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, MenuItem, nativeTheme, net, Notification, protocol, screen, shell } from 'electron'
 import { existsSync } from 'node:fs'
@@ -374,6 +376,13 @@ function start(launchInfo?: unknown) {
       return net.fetch(pathToFileURL(join(renderer, asset)).href)
     })
     const worktrees = new Worktrees(client, join(app.getPath('userData'), 'git-worktrees.json'))
+    const workspaceGit = new WorkspaceGit(worktrees)
+    handle<[string, string, string]>('git:inclusion', async (tabId, repoId, sha) => {
+      const board = await client.request('requests.show', { tabId })
+      if (!board.commitLinks?.some(l => l.repoId === repoId && l.sha === sha)) return []
+      return workspaceGit.inclusion(tabId, repoId, sha)
+    })
+    handle<[string, string?]>('git:workspace', (tabId, remoteRepoId) => workspaceGit.read(tabId, remoteRepoId))
     handle<[GitTarget, number]>('git:read', (target, limit) => worktrees.read(target, limit))
     handle<[GitTarget, boolean]>('git:connect', (target, reset) => worktrees.connect(target, reset === true ? undefined : async () => {
       if (!window) return
@@ -471,7 +480,16 @@ function start(launchInfo?: unknown) {
     }))
     handle<[string, string]>('layout:rename-tab', (tabId, name) => client.request('tab.rename', { tabId, name }))
     handle<[string]>('layout:close-tab', tabId => client.request('tab.close', { tabId }))
-    handle<[string]>('work:show', taskId => client.request('work.show', { taskId }))
+    handle<[string]>('requests:show', async tabId => {
+      try { return await client.request('requests.show', { tabId }) }
+      catch (error) {
+        // The last terminal can exit between a turn's final notification and this refresh.
+        if (error instanceof Error && error.message === 'Workspace no longer exists') return undefined
+        throw error
+      }
+    })
+    handle<[BoardChange]>('requests:change', change => client.request('requests.change', change))
+    handle<[string,number?]>('work:show', (taskId,before) => client.request('work.show', { taskId,before }))
     handle<[string, number]>('work:evidence', (taskId, seq) => client.request('work.evidence', { taskId, seq }))
     const choices = new WorkerChoices(dataDirectory())
     const dev = new DevManager(dataDirectory())
@@ -519,9 +537,9 @@ function start(launchInfo?: unknown) {
       }
     })
     handle<[PaneLink, string]>('task:link', (link, taskId) => linkTask(client.request.bind(client), link, taskId))
-    handle<[PaneLink, string, string]>('task:create', async (link, title, projectId) => {
+    handle<[PaneLink, string, string, string?]>('task:create', async (link, title, projectId, requestId) => {
       await createLinkedTask(client.request.bind(client), link, {
-        title, projectId,
+        title, projectId, requestId,
       })
     })
     handle<[string]>('task:get', async taskId => {

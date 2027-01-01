@@ -50,7 +50,7 @@ The sidebar uses a gray ring for idle terminals, yellow for running agents, soli
 
 Agents that [report their state directly](architecture.md#status-detection) can remain idle through startup animations. For agents without direct reports or a submission hook, a spinner that disappears and leaves the input prompt ready for five seconds with no new answer returns to idle without a completion alert.
 
-The right panel keeps **내가 할 일** visible across the active workspace, including Dev. Select a waiting agent to focus its terminal. Live requests disappear when the agent resumes. A `context turn --action` reminder lets the answer finish normally. Use `context add --kind question` or `--kind approval` for a persistent blocker and resolve it when answered.
+The right panel keeps **내가 할 일** visible across the active workspace, including the task overview and Dev. Select a waiting agent to focus its terminal. Live requests disappear when the agent resumes. A `context turn --action` reminder lets the answer finish normally. Use `context add --kind question` or `--kind approval` for a persistent blocker and resolve it when answered.
 
 When you return, **Context** shows the selected goal, recent request, implementation and test progress, last update and decision. Select the failure count to inspect failed tests. **여기까지 확인** saves a local checkpoint for this selection. Expand **새 활동 보기** on your next visit to review subsequent activity within the most recent 150 events. This checkpoint leaves open requests and the Tree's visit history intact.
 
@@ -83,6 +83,18 @@ Closing a workspace keeps its live processes and records its layout under `~/.lo
 Quitting the GUI keeps the server and its terminals running. Reopening Munni reconnects to those same processes. A full server stop or reboot ends the processes. On the next launch, Munni restores the open layout with fresh shells. It resumes each linked Codex or Claude conversation once, using its saved ID, matching Task and working directory. Selecting a workspace during startup returns to its existing tab. The layout file contains no terminal output, commands or process IDs.
 
 See [agent integration](agent-integration.md) to link a conversation, or [workspace recovery](troubleshooting.md#workspace-recovery) if a saved layout fails to open.
+
+## Tracking requests
+
+Open **Tree → 전체 작업** to see linked plans and [work history](agent-integration.md#workspace-request-history). The hierarchy is topic, work item, then individual instructions. Expand a group to see its cards, including the collapsed list of completed work. Select a card to see its timeline or return to its live terminal.
+
+- **새 그룹** creates a reusable topic. **편집** renames it. **그룹 해제** preserves its cards in **미분류**.
+- Use **작업 상세 → 그룹** to move a card or create a group for it. The next agent reads the same saved assignment before choosing a destination.
+- **여기부터 분리** separates the later instructions into a card in the same group. **작업 정리** renames the card or merges it into a selected destination, keeping the destination's group. The latest instruction supplies the card's status. Use the status selector to correct it.
+
+An answer ending without an explicit result leaves the request at **확인 필요**. Test and deployment labels come from recorded results. **미커밋** shows files newly dirty at the end of the latest request, compared with its starting Git status. Expand Git in the timeline to see up to 20 paths per turn. Files already dirty at the start are excluded. Other activity in the same worktree can affect the comparison. HEAD changes and the local upstream difference do not confirm a push.
+
+For a larger job, **계획용 Task 만들기** creates a Task on an unlinked terminal after confirmation. Ask the agent for a plan when ready. **계획 상세** opens the existing tree and test and Dev controls. Closed workspaces with history can be restored from **Saved workspaces** even without a Task. A fresh shell does not automatically resume an unlinked conversation.
 
 ## Navigating the task tree
 

@@ -11,6 +11,11 @@ import { useConnection, useLayoutSync, useTerminalSeen } from './useLayoutSync'
 import { useDev } from './useDev'
 import { DetailSidebar } from './Details'
 import { WorkspaceActions } from './WorkspaceActions'
+import type { CommitLink } from '../shared/requests'
+import { issueDestination } from './board-navigation'
+import type { RepoChoice } from './repositories'
+import { RepositoryChanges, RepositoryDetails, selectedRepo, useWorkspaceGit } from './RepositoryChanges'
+import { RequestDetails, RequestOverview, useRequests } from './Requests'
 import { TreeView } from './TreeView'
 import { treeFeedback } from './plan-feedback'
 import { agentOrder, plannedAgents } from './plan-tree'
@@ -51,6 +56,9 @@ export function App() {
   const [productName, setProductName] = useState<string>()
   const [hasFrame, setHasFrame] = useState(false)
   const onFirstFrame = useCallback(() => setHasFrame(true), [])
+  const [overviewTabs, setOverviewTabs] = useState(() => loadPreference<Record<string, boolean>>('overviewTabs', {}))
+  const [planTarget, setPlanTarget] = useState<{ tabId: string; id: string }>()
+  useEffect(() => { savePreference('overviewTabs', overviewTabs) }, [overviewTabs])
   const [treeTabs, setTreeTabs] = useState(() => loadPreference<Record<string, boolean>>('treeTabs', {}))
   const [panelTabs, setPanelTabs] = useState(() => loadPreference<Record<string, boolean>>('panelTabs', {}))
   useEffect(() => { savePreference('panelTabs', panelTabs) }, [panelTabs])
@@ -148,7 +156,49 @@ export function App() {
   useTerminalSeen(activeSession, connected && loaded && terminalVisible && !browsing, report)
   const linked = taskId ?? activeTab?.taskId ?? activeTab?.pages.flatMap(page => [...terminalPanes(page)])
     .map(leaf => sessionById.get(leaf.sessionId)?.taskId).find(Boolean)
-  const [planTarget, setPlanTarget] = useState<{ tabId: string; id: string }>()
+  const overview = treeContext && !!activeTab && (overviewTabs[activeTab.id] ?? !linked)
+  const requests = useRequests(overview ? activeTab?.id : undefined, connected, report)
+  const { nav } = requests
+  const { repositoryMode, choice } = nav.page
+  const chooseRepo = (choice: RepoChoice) => nav.update({choice})
+  const setRepositoryMode = (repositoryMode: boolean) => nav.update({repositoryMode})
+  const git = useWorkspaceGit(overview && connected ? activeTab?.id : undefined, requests.links, repositoryMode)
+  const repo = selectedRepo(git.repos,choice)
+  function expandDetails() {
+    if (window.innerWidth < 980) switchView('panel')
+    else right.current?.expand(26)
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('.request-inspector')?.focus())
+  }
+  function origin(link: CommitLink) {
+    if (link.taskId) {
+      const family = families.get(link.taskId)
+      if (!family) return report(new Error('연결된 Task가 현재 워크스페이스에 없어요.'))
+      showTree(false, link.taskId)
+      setInspected(old => ({...old,[activeTab!.id+'.'+family.rootId]:link.taskId!}))
+      return
+    }
+    nav.visit(issueDestination(nav.page,link.requestId!,requests.links),panelView)
+    expandDetails()
+    requestAnimationFrame(() => {
+      document.querySelector('.target-turn')?.scrollIntoView({block:'nearest'})
+      document.querySelector('.request-card[aria-pressed=true]')?.scrollIntoView({block:'nearest'})
+    })
+  }
+  function openCommit(link: CommitLink) {
+    const pending = git.repos.find(r => r.repoId === link.repoId)?.commits.some(c => c.sha === link.sha)
+    nav.visit({ repositoryMode:true, choice:{repoId:link.repoId,sha:link.sha,category:pending ? 'commits' : 'history'} },panelView)
+    expandDetails()
+    requestAnimationFrame(()=>document.querySelector('.repo-commit-row[data-selected=true]')?.scrollIntoView({block:'nearest'}))
+  }
+  function returnToList() {
+    const previous = nav.back()
+    if (previous) {
+      if (previous.panel !== panelView) switchView(previous.panel ? 'panel' : 'tree')
+      return
+    }
+    if (panelView) switchView('tree')
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(repositoryMode ? '.repo-commit-row[data-selected=true] button' : '.request-card[aria-pressed=true]')?.focus())
+  }
   const workspaceSessions = activeTab?.pages.flatMap(page => [...terminalPanes(page)])
     .flatMap(leaf => sessionById.get(leaf.sessionId) ?? []) ?? []
   const plans = [...new Set(workspaceSessions.flatMap(session => session.taskId ? families.get(session.taskId) ?? [] : []))]
@@ -164,7 +214,7 @@ export function App() {
   const integration = treeContext && !!inspectedId && work?.checks.some(c => c.level === 'integration' &&
     'integration:' + c.planTaskId === inspectedId) === true
   const group = treeContext ? treePlan?.plan?.groups?.find(g => 'group/' + g.id === inspectedId) : undefined
-  const devSelected = treeContext && !!work && inspectedId === 'dev:' + work.rootId
+  const devSelected = treeContext && !overview && !!work && inspectedId === 'dev:' + work.rootId
   const dev = useDev(treePlan, devSelected, connected, sessions, work)
   const phase = planned.find(s => s.id === inspectedId)
   const assigned = treePlan?.plan?.phases?.find(p => 'phase/' + p.id === inspectedId)?.taskId
@@ -188,8 +238,16 @@ export function App() {
   useLayoutEffect(() => {
     if (panelView && focusRequest?.paneId && focusRequest.tabId === activeTab?.id) right.current?.expand(26)
   }, [panelView, focusRequest, activeTab?.id])
-  const title = phase?.title ?? selectedTask?.title ?? activeTab?.name
-  const attention = activeTab && connected && loaded && <WorkspaceActions works={plans}
+  const title = overview ? (repositoryMode ? repo?.repository : requests.selected?.title) ?? activeTab?.name : phase?.title ?? selectedTask?.title ?? activeTab?.name
+  function showTree(overview: boolean, target?: string) {
+    if (!activeTab) return
+    const tabId = activeTab.id
+    setPlanTarget(target ? { tabId, id: target } : undefined)
+    setOverviewTabs(old => ({ ...old, [tabId]: overview }))
+    if (panelView) switchView('tree')
+    right.current?.expand()
+  }
+  const attention = activeTab && connected && loaded && <WorkspaceActions workspaceId={activeTab.id} works={plans}
     sessions={workspaceSessions} all={sessions} plan={treePlan?.plan}
     open={id => {
       const session = sessionById.get(id)
@@ -199,8 +257,7 @@ export function App() {
     }}
     review={id => {
       switchView('tree')
-      setPlanTarget({ tabId: activeTab.id, id })
-      right.current?.expand()
+      showTree(false, id)
       setInspected(current => ({ ...current, [activeTab.id + '.' + id]: id }))
     }} />
   const windowTitle = [productName, title].filter(Boolean).join(' — ') || 'Terminal'
@@ -443,9 +500,23 @@ export function App() {
                 <WorkspaceViewSwitch view={panelView ? 'panel' : tree ? 'tree' : 'terminal'} select={switchView} />
               </>}
               {rightCollapsed && <IconButton icon="right" label={panelView ? 'Show terminal sidebar' : 'Show right sidebar'} aria-expanded={false}
-                className="show-details" onClick={() => right.current?.expand(panelView ? 26 : undefined)} />}
+                className="show-details" onClick={() => right.current?.expand(panelView ? 26 : Math.min(30, Math.max(16, 32000 / window.innerWidth)))} />}
             </div>
-            {tree && activeTab && (work ? <TreeView key={selectionKey} tabId={activeTab.id} workspace={activeTab} connected={connected && loaded}
+            {tree && activeTab && <nav className="request-switch" aria-label="Tree 보기">
+              <button aria-pressed={overview} onClick={() => showTree(true)}><Icon name="list" />전체 작업</button>
+              <button aria-pressed={!overview} onClick={() => showTree(false)}><Icon name="tree" />계획 상세</button>
+            </nav>}
+            {tree && activeTab && (overview ? <>
+              <nav className="board-tabs" aria-label="전체 작업 보기">
+                {nav.canBack && <button className="board-back" onClick={returnToList}>← 뒤로</button>}
+                <button aria-pressed={!repositoryMode} onClick={()=>setRepositoryMode(false)}>이슈 <b>{requests.items.length}</b></button>
+                <button aria-pressed={repositoryMode} onClick={()=>setRepositoryMode(true)}>저장소 <b>{git.status || git.repos.length ? git.repos.length : '…'}</b></button>
+              </nav>
+              {repositoryMode ? <RepositoryChanges git={git} choice={choice} links={requests.links} choose={chooseRepo}
+                origin={origin} inspect={sha=>{ chooseRepo({...choice,repoId:repo?.repoId,sha}); expandDetails() }}/> :
+                <RequestOverview key={activeTab.id} view={requests} plans={plans} sessions={workspaceSessions} connected={connected}
+                  openPlan={id => showTree(false, id)} expand={expandDetails} />}
+            </> : work ? <TreeView key={selectionKey} tabId={activeTab.id} workspace={activeTab} connected={connected && loaded}
               reconnect={reconnect} resumableTasks={resumableTasks} reconnecting={reconnecting || connection === 'connecting' || (connected && !loaded)}
               work={work} sessions={sessions} planned={planned} devStatus={dev.label} selected={integration || phase || group || devSelected ? inspectedId! : selectedTask?.id ?? work.rootId}
               plan={treePlan?.plan} delivered={delivered} viewPlan={id => { inspect(id); switchView('panel') }}
@@ -526,10 +597,21 @@ export function App() {
         </div>
       </Surface>
       <Surface slot={panelView ? centerSlot : rightSlot}>
-        <DetailSidebar attention={attention} key={detailKey + '.' + selectedTask?.id + '.' + !!phase} preference={detailKey} work={work} node={selectedTask}
+        {overview && activeTab && repositoryMode ? <RepositoryDetails tabId={activeTab.id} canBack={nav.canBack} repo={repo} choice={choice} links={requests.links}
+          origin={origin} attention={attention} centered={panelView} back={returnToList} collapse={()=>right.current?.collapse()}/> :
+          overview && activeTab ? <RequestDetails commit={openCommit} back={returnToList} attention={attention} view={requests} centered={panelView} collapse={() => right.current?.collapse()}
+          terminal={id => void selectSession(id)} sessions={workspaceSessions} plan={id => showTree(false, id)}
+          create={async (session, title, turnId) => {
+            const pane = { tabId: activeTab.id, sessionId: session.id, paneId: session.paneId }
+            try {
+              await window.munni.tasks.create(pane, title, session.agentCwd ?? session.initialCwd, turnId)
+              refresh()
+              showTree(false, (await window.munni.layout.snapshot()).sessions.find(s => s.id === session.id)?.taskId)
+            } catch (error) { report(error) }
+          }} /> : <DetailSidebar attention={attention} key={detailKey + '.' + selectedTask?.id + '.' + !!phase} preference={detailKey} work={work} node={selectedTask}
           openDev={work && activeTab ? () => {
             switchView('tree')
-            setPlanTarget({ tabId: activeTab.id, id: work.rootId })
+            showTree(false, work.rootId)
             inspect('dev:' + work.rootId)
           } : undefined}
           treePlan={treePlan} phase={phase} group={group} devPanel={dev.panel}
@@ -538,8 +620,8 @@ export function App() {
             inspect(id)
           } } : undefined}
           centered={panelView} collapse={() => right.current?.collapse()} picker={!tree && detailsVisible ? picker : undefined}
-          sessions={sessions} tree={treeContext} integration={integration} open={id => void selectSession(id)}
-          activeSession={activeSession} workspaceId={activeTab?.id} visible={detailsVisible} connected={connected} />
+          workspaceSessions={workspaceSessions} sessions={sessions} tree={treeContext} integration={integration} open={id => void selectSession(id)}
+          activeSession={activeSession} workspaceId={activeTab?.id} visible={detailsVisible} connected={connected} />}
       </Surface>
     </main>
 

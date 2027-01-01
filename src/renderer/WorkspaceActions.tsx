@@ -31,18 +31,20 @@ function agentName(live: TerminalSession[], node?: WorkNode, session?: TerminalS
 
 // Scope by workspace membership first. A task may have multiple terminals,
 // and an old session ID must never silently redirect to a different agent.
-export function workspaceActions(works: Work[], sessions: TerminalSession[], all: TerminalSession[], plan?: Plan | null) {
+export function workspaceActions(works: Work[], sessions: TerminalSession[], all: TerminalSession[], plan?: Plan | null, workspaceId?: string) {
   const live = sessions.filter(s => s.processStatus === 'running')
   const nodes = new Map(works.flatMap(w => w.nodes.map(n => [n.id, n] as const)))
   const items: Action[] = []
   const covered = new Set<string>()
   const other = all.filter(s => !sessions.some(local => local.id === s.id))
   const owner = (e: Activity) => {
-    const candidates = live.filter(s => s.taskId === e.taskId)
+    const candidates = live.filter(s => s.taskId === e.taskId &&
+      (!e.conversationRef || e.conversationRef === s.conversationRef))
     if (e.sessionId) return candidates.find(s => s.id === e.sessionId)
     return candidates.length === 1 ? candidates[0] : undefined
   }
   function elsewhere(e: Activity) {
+    if (workspaceId && e.workspaceId && e.workspaceId !== workspaceId) return true
     if (e.sessionId && other.some(s => s.id === e.sessionId)) return true
     return !sessions.some(s => s.taskId === e.taskId) && other.some(s => s.taskId === e.taskId)
   }
@@ -63,7 +65,8 @@ export function workspaceActions(works: Work[], sessions: TerminalSession[], all
   }
   for (const work of works) {
     const latest = new Map((work.conversations ?? work.events)
-      .filter(e => e.kind === 'turn' || e.kind === 'discussion').map(e => [e.taskId, e]))
+      .filter(e => (e.kind === 'turn' || e.kind === 'discussion') && !elsewhere(e) &&
+        (!e.conversationRef || owner(e))).map(e => [e.taskId, e]))
     for (const node of work.nodes) {
       const turn = latest.get(node.id)
       const root = node.id === work.rootId
@@ -74,7 +77,8 @@ export function workspaceActions(works: Work[], sessions: TerminalSession[], all
       // above have their own explicit resolution and survive plan transitions.
       if (turn?.action && !elsewhere(turn) && (!boundary || turn.at >= boundary) &&
           (!node.implementation || turn.seq > node.implementation.seq) &&
-          !work.open.some(e => e.taskId === node.id && e.summary === turn.action)) {
+          !work.open.some(e => !elsewhere(e) && e.taskId === node.id && e.summary === turn.action &&
+            (!e.conversationRef || e.conversationRef === turn.conversationRef))) {
         const session = owner(turn)
         items.push({ id: 'turn-' + turn.seq, title: node.title, label: draft ? '계획 검토' : '확인할 일',
           event: turn, sessionId: draft ? undefined : session?.id, planId: draft ? node.id : undefined, at: turn.at })
@@ -95,11 +99,21 @@ function elapsed(at: number, now: number) {
   return Math.floor(minutes / 1440) + '일 전'
 }
 
-export function WorkspaceActions({ works, sessions, all, plan, open, review }: {
+export function WorkspaceActions({ works, sessions, all, plan, open, review, workspaceId }: {
+  workspaceId?: string
   works: Work[]; sessions: TerminalSession[]; all: TerminalSession[]; plan?: Plan | null
   open: (id: string) => void; review: (id: string) => void
 }) {
-  const items = workspaceActions(works, sessions, all, plan)
+  const requests = workspaceActions(works, sessions, all, plan, workspaceId)
+  const groups = new Map<string,Action[]>()
+  for (const r of requests) {
+    const key = r.waiting && r.sessionId ? r.sessionId : r.id
+    const group = groups.get(key) ?? []
+    group.push(r)
+    groups.set(key,group)
+  }
+  const items = [...groups.values()]
+  const people = items.filter(([item]) => item.waiting && item.sessionId).length
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     if (!items.length) return
@@ -109,8 +123,8 @@ export function WorkspaceActions({ works, sessions, all, plan, open, review }: {
   }, [items.length])
   if (!items.length) return <div className="attention-empty" role="status">내가 할 일 <span>지금은 없어요</span></div>
   return <section className="workspace-attention" aria-label="워크스페이스 전체 요청">
-    <h3 aria-live="polite">내가 할 일 <b>{items.length}</b><span>워크스페이스 전체</span></h3>
-    <ul>{items.map(item => {
+    <h3 aria-live="polite">내가 할 일 <b>{requests.length}건</b>{people > 0 && <span>{people}명 대기</span>}</h3>
+    <ul>{items.map(([item,...rest]) => {
       const { sessionId, planId, event } = item
       const text = event?.action ?? event?.summary
       const content = <>
@@ -120,6 +134,7 @@ export function WorkspaceActions({ works, sessions, all, plan, open, review }: {
         </span>
         {text && <span className="attention-body">{text}</span>}
         {event?.reason && <span className="attention-body">{event.reason}</span>}
+        {rest.map(r => <span className="attention-body" key={r.id}>{r.label} · {r.event?.summary}</span>)}
       </>
       return <li key={item.id} className={item.waiting ? 'needs-reply' : undefined}>
         {sessionId || planId ? <button type="button" className="attention-row"
@@ -128,6 +143,7 @@ export function WorkspaceActions({ works, sessions, all, plan, open, review }: {
           {content}<Icon name="expand" size={14} />
         </button> : <div className="attention-row">{content}</div>}
         {event?.hasEvidence && <EvidenceView event={event} />}
+        {rest.map(r=>r.event?.hasEvidence && <EvidenceView event={r.event} key={r.id} />)}
       </li>
     })}</ul>
   </section>

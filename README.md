@@ -64,6 +64,8 @@ npm start
 
 Press **⌘ Shift Space** (**Ctrl Shift Space** on Linux) from another app to open a [quick session](docs/workspaces.md#quick-sessions). Pick a workspace to start Codex. The shortcut returns to that workspace’s last quick conversation. Choose a window position and default agent in **Settings…** (**⌘,**). Press **⌘ N** for a new session or **⌘ Enter** to send a message and hide the window. Answers require the [agent hooks](docs/agent-integration.md#restore-tasks-with-codex-or-claude-code).
 
+Work history is on by default. Once you [connect agent hooks](docs/agent-integration.md#workspace-request-history), the agent groups investigations, edits and operations by topic under **Tree → 전체 작업**. It skips ordinary conversation. Choose **자동 기록 끄기** to stop recording in that workspace. **계획 상세** opens the existing task tree.
+
 > [!IMPORTANT]
 > The first-run Codex permission prompt is optional. Choose **나중에** (Later) to keep your settings.
 > **허용하기** (Allow) lets Codex run all `munni` commands across workspaces, including reading other terminals, sending input, ending sessions, and deleting Tasks. [Review the access options](docs/agent-integration.md#codex-inside-munni).
@@ -103,7 +105,7 @@ Press **⌘ Shift Space** (**Ctrl Shift Space** on Linux) from another app to op
     </td>
     <td valign="top">
       <h3>Preview a local deployment</h3>
-      <p>With Dev configured, review the services to rebuild and the ones to keep. After deployment, inspect container health and logs, then record manual checks.</p>
+      <p>Approving implementation fixes the Docker build targets. Munni builds the images once integration is complete and tests pass. Review the services and images, then start local deployment yourself.</p>
       <img src="docs/images/dev.png" alt="Docker Compose preview showing API and web changing while the indexer and database stay up">
     </td>
   </tr>

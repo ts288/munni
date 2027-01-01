@@ -37,6 +37,8 @@ export interface WorkspaceStatus {
 }
 
 export interface WorktreeApi {
+  inclusion(tabId: string, repoId: string, sha: string): Promise<{ worktreeId: string; included: boolean }[]>
+  workspace(tabId: string, remoteRepoId?: string): Promise<WorkspaceStatus>
   read(target: GitTarget, limit: number): Promise<GitView>
   connect(target: GitTarget, reset: boolean): Promise<boolean>
 }

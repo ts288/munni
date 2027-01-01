@@ -1,4 +1,5 @@
 import type { QuickSettings, QuickTarget, ChatSnapshot, ChatEdit, ChatView } from './quick'
+import type { RequestBoard, BoardChange } from './requests'
 import type { WorktreeApi } from './git'
 import type { Work, Evidence } from './work'
 import type { Plan, PlanReview, PlanTarget, TestRemoval } from './plan'
@@ -41,6 +42,10 @@ export interface MunniApi {
   }
   git: WorktreeApi
   ready(): Promise<string | undefined>
+  requests: {
+    show(tabId: string): Promise<RequestBoard | undefined>
+    change(change: BoardChange): Promise<RequestBoard>
+  }
   work: {
     show(taskId: string, before?: number): Promise<Work>
     evidence(taskId: string, seq: number): Promise<Evidence>
@@ -61,7 +66,7 @@ export interface MunniApi {
     list(): Promise<TaskChoice[]>
     openWorkspace(taskId: string): Promise<WorkspaceResult>
     link(pane: PaneLink, taskId: string): Promise<void>
-    create(pane: PaneLink, title: string, projectId: string): Promise<void>
+    create(pane: PaneLink, title: string, projectId: string, requestId?: string): Promise<void>
   }
   terminal: {
     onCloseShortcut(listener: () => void): () => void

@@ -1634,6 +1634,44 @@ test('review storage failures are visible and do not discard the draft in memory
   assert.doesNotMatch(render(Harness), /저장하지 못했어요/)
 })
 
+test('request overview keeps completion, Git observations and test failures distinct', () => {
+  const { RequestOverview, RequestDetails } = require('../src/renderer/Requests')
+  const item = { id: 'r1', title: '한글 입력 수정', turns: [
+    { id: 'a', status: 'review', kind: 'investigation', provider: 'codex', at: 1, subject: '자모 분리 원인' },
+    { id: 'b', status: 'completed', kind: 'change', provider: 'codex', at: 2, subject: '수정', summary: '패치 적용',
+      git: { count: 1, files: ['src/input.ts'] }, test: 'failed' },
+  ] }
+  const view = { board: { enabled: true }, selected: item, visible: [item], items: [item], filter: 'all' }
+  const overview = render(RequestOverview, { view, plans: [], connected: true })
+  assert.match(overview, /완료 <b>1/)
+  assert.doesNotMatch(overview, /테스트 실패|requests-done/)
+  const detail = render(RequestDetails, { view, sessions: [] })
+  assert.match(detail, /테스트 실패/)
+  assert.match(detail, /자모 분리 원인/)
+  assert.match(detail, /src\/input.ts/)
+  assert.match(detail, /여기부터 분리/)
+  assert.doesNotMatch(detail, /터미널 열기/)
+})
+
+test('workspace topics show distinct tasks, preserve empty user groups and respect the active filter', () => {
+  const { RequestOverview, RequestDetails } = require('../src/renderer/Requests')
+  const board = { enabled: true, groups: [{ id: 'ui', title: '앱 화면 개선' }, { id: 'docs', title: '문서' }] }
+  const items = ['아이콘 변경', '화면 배치'].map((title, i) => ({ id: 'item' + i, title, groupId: 'ui', turns: [
+    { id: 'a' + i, status: i ? 'in_progress' : 'completed', kind: 'change', provider: 'codex', at: 10 - i, subject: title },
+  ] }))
+  const view = { board, selected: items[1], visible: items, items, filter: 'all' }
+  const overview = render(RequestOverview, { view, plans: [], connected: true })
+  assert.match(overview, /앱 화면 개선/)
+  assert.match(overview, /화면 배치/)
+  assert.match(overview, /아이콘 변경/)
+  assert.match(overview, /문서 그룹 편집/)
+  const detail = render(RequestDetails, { view, sessions: [] })
+  assert.match(detail, /작업 그룹/)
+  assert.match(detail, /새 그룹 만들기/)
+  const filtered = render(RequestOverview, { view: { ...view, filter: 'in_progress', visible: items.slice(1) }, plans: [], connected: true })
+  assert.doesNotMatch(filtered, /아이콘 변경|문서 그룹 편집/)
+})
+
 test('workspace actions merge live waits with recorded blockers, keep each terminal identity and skip other workspaces', () => {
   const { workspaceActions, WorkspaceActions } = require('../src/renderer/WorkspaceActions')
   const { work, sessions } = fixture()
@@ -1738,4 +1776,29 @@ test('a return to Context distinguishes completed workers from failing and unrun
   assert.match(html, /구현.*2 \/ 2.*커밋.*1 \/ 1.*통합 테스트.*1 \/ 5/s)
   assert.match(html, /통과 1.*실패 1.*재검증 1.*미실행 1.*건너뜀 1/)
   assert.doesNotMatch(html, /내가 할 일/)
+})
+
+test('a reused terminal or a sibling workspace cannot take over an old approval or direct reply', () => {
+  const { workspaceActions } = require('../src/renderer/WorkspaceActions')
+  const { ContextPanel } = require('../src/renderer/Activity')
+  const { sessions, work } = fixture()
+  const selected = { ...sessions[0], agent: 'claude', conversationRef: 'current', agentState: 'waiting' }
+  const base = { taskId: selected.taskId, workspaceId: 'here', sessionId: selected.id, conversationRef: 'current' }
+  work.open = [
+    { ...base, kind: 'approval', seq: 1, summary: 'Old request', conversationRef: 'old' },
+    { ...base, kind: 'approval', seq: 2, summary: 'Other workspace', workspaceId: 'there', sessionId: 'closed' },
+  ]
+  work.events = [
+    { ...base, seq: 3, kind: 'turn', question: 'Active?', summary: 'Current answer', action: 'Current reminder' },
+    { ...base, seq: 4, kind: 'turn', question: 'Previous?', summary: 'Previous answer', action: 'Stale reminder', conversationRef: 'old' },
+  ]
+  const actions = workspaceActions([work], [selected], [selected], undefined, 'here')
+  assert.equal(actions.find(a => a.event?.seq === 1)?.sessionId, undefined)
+  assert.equal(actions.some(a => a.event?.seq === 2), false)
+  assert.equal(actions.some(a => a.id === 'wait-' + selected.id), true)
+  assert.equal(actions.some(a => a.event?.seq === 3), true)
+  assert.equal(actions.some(a => a.event?.seq === 4), false)
+  const html = render(ContextPanel, { work, node: work.nodes[2], sessions: [selected], selected, workspaceId: 'here' })
+  assert.match(html, /Current answer/)
+  assert.doesNotMatch(html, /Previous answer|Other workspace/)
 })

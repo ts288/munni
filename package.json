@@ -14,7 +14,7 @@
     "build": "npm run build:runtime && npm run typecheck && vite build",
     "build:runtime": "tsc -p tsconfig.runtime.json && node scripts/build-server.cjs && node scripts/build-vt.cjs",
     "test": "npm run build:runtime && npm run typecheck && node --test tests/*.test.cjs",
-    "test:electron": "npm run build && electron tests/electron-smoke.cjs",
+    "test:electron": "npm run build && electron tests/electron-smoke.cjs && electron tests/electron-issues.cjs && electron tests/electron-chat.cjs",
     "typecheck": "tsc --noEmit",
     "cli:install": "node scripts/install-cli.cjs",
     "hooks:install": "node scripts/agent-hooks.cjs install",

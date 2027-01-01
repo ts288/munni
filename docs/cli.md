@@ -76,7 +76,9 @@ Task status updates require the Task revision. Keep the returned revision for th
 
 ## Context
 
-The right panel remembers the selected section for each terminal and tree selection. **Context → All** shows user actions at the top and conversation summaries in chronological order. The agent writes a pair with `munni context turn TASK --question TEXT --answer TEXT [--action TEXT]`. The optional action is for the user. Older discussion summaries remain intact. Decisions and changes have separate filters.
+The right panel remembers the selected section for each terminal and tree selection. **내가 할 일** collects requests across the active workspace. **Context** shows the selected task's goal, progress and recent decisions above its conversation history. Decisions and changes have separate filters.
+
+The agent records an exchange with `munni context turn TASK --question TEXT --answer TEXT [--action TEXT]`. A new exchange, plan edit, confirmation or successful implementation request supersedes an earlier action on that Task. A delivery entry records that Munni sent the request. The agent confirms the plan and reports progress separately.
 
 Workers publish change notes and questions through `munni context add`. `munni context show TASK --json` reads one goal family. Use `--since SEQ` for new events and `--before SEQ` to page through earlier entries. Reads never resolve requests. `munni context resolve TASK SEQ --summary TEXT` records a response to an open item without sending terminal input or changing agent permissions.
 
