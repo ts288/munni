@@ -2,6 +2,7 @@ import { workerDirectory } from '../runtime/group-git'
 import { readCommit } from '../runtime/git-status'
 import type { RegisterCommit, RequestCaller, RequestStart } from '../shared/requests'
 import { QuickChat } from './quick-chat'
+import { CodexRuntime } from './codex-runtime'
 import { RequestStore } from './request-store'
 import { createServer, type Socket } from 'node:net'
 import { launchWorker } from './worker-launch'
@@ -42,6 +43,20 @@ export function createTerminalServer(dataDirectory: string) {
     }
   }
   const requests = new RequestStore(join(dataDirectory, 'requests'), emit)
+  let watchingCodex = false
+  const codex = new CodexRuntime({
+    onActive(active) {
+      watchingCodex = active
+      watchAgents()
+    },
+    onDisconnect({ sessionId }) {
+      if (!stopping) emit({ event: 'quick.changed', sessionId })
+    },
+  })
+  function releaseCodex(id: string) {
+    const session = codex.session(id)
+    if (session) void codex.release(session)
+  }
   function observeActivity(activity: Activity) {
     try { requests.observe(activity) }
     catch (error) { console.error('Could not save request observation', error) }
@@ -67,6 +82,7 @@ export function createTerminalServer(dataDirectory: string) {
   function layoutEvent(event: ServerEvent) {
     if (!stopping) {
       if (event.event === 'session.exited' || event.event === 'session.removed') {
+        releaseCodex(event.sessionId)
         quick.remove(event.sessionId)
         endRequest(event.sessionId, true)
       }
@@ -105,14 +121,21 @@ export function createTerminalServer(dataDirectory: string) {
     catch (error) { console.error('Could not save workspace history', error) }
   }, id => {
     if (stopping) return
+    if (sessions.foreground(id) !== 'codex') releaseCodex(id)
     quick.remove(id)
     agents.prune()
     endRequest(id, true)
   })
   let agentTimer: NodeJS.Timeout | undefined
   function watchLayout(socket: Socket, watch: boolean) {
-    if (watch) {
-      layoutViewers.add(socket)
+    if (watch) layoutViewers.add(socket)
+    else layoutViewers.delete(socket)
+    watchAgents()
+  }
+
+  function watchAgents() {
+    // A managed CLI can exit back to its shell with no desktop connected.
+    if (!stopping && (watchingCodex || layoutViewers.size)) {
       if (!agentTimer) {
         agentTimer = setInterval(() => {
           if (sessions.refreshAgents()) {
@@ -121,7 +144,7 @@ export function createTerminalServer(dataDirectory: string) {
           }
         }, 500).unref()
       }
-    } else if (layoutViewers.delete(socket) && !layoutViewers.size) {
+    } else {
       clearInterval(agentTimer)
       agentTimer = undefined
     }
@@ -714,6 +737,8 @@ export function createTerminalServer(dataDirectory: string) {
     // the desktop client has disconnected and its polling timer is off.
     agents.prune()
     stopping = true
+    clearInterval(agentTimer)
+    void codex.stop()
     quick.dispose()
     inbox.stop()
     server.close()
@@ -727,5 +752,5 @@ export function createTerminalServer(dataDirectory: string) {
     }, 1000).unref()
   }
 
-  return { server, shutdown }
+  return { server, shutdown, codex }
 }

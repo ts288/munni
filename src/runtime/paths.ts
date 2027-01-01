@@ -1,5 +1,5 @@
-import { lstatSync, mkdirSync } from 'node:fs'
-import { resolve, join } from 'node:path'
+import { lstatSync, mkdirSync, mkdtempSync } from 'node:fs'
+import { dirname, resolve, join } from 'node:path'
 import { homedir } from 'node:os'
 import { createConnection, type Socket } from 'node:net'
 
@@ -32,6 +32,13 @@ export function runtimePaths() {
     throw new Error('Terminal runtime directory must be owned by the current user with mode 0700')
   }
   return { socket, lock: join(directory, 'server.lock'), log: join(directory, 'server.log') }
+}
+
+export function reserveCodexSocket() {
+  // c-XXXXXX/rpc fits within the checked byte budget for terminal.sock.
+  // Reserve a private directory atomically, never reuse a previous listener.
+  const directory = mkdtempSync(join(dirname(runtimePaths().socket), 'c-'))
+  return join(directory, 'rpc')
 }
 
 export function connectSocket(path: string): Promise<Socket> {

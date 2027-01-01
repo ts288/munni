@@ -17,7 +17,7 @@ const config: ForgeConfig = {
     ignore: [
       /^\/(?!package\.json$|bin(?:\/|$)|dist(?:\/|$)|skills(?:\/|$)|node_modules(?:\/|$))/,
       /^\/dist\/(?!runtime(?:\/|$)|renderer(?:\/|$))/,
-      /^\/node_modules\/(?!node-pty(?:\/|$))/,
+      /^\/node_modules\/(?!(?:node-pty|ws)(?:\/|$))/,
       /^\/node_modules\/node-pty\/(?!package\.json$|LICENSE$|(?:lib|build|prebuilds)(?:\/|$))/,
       new RegExp(`^/node_modules/node-pty/prebuilds/(?!${process.platform}-${process.arch}(?:/|$))`),
     ],
