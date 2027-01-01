@@ -148,12 +148,11 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
 .session-state { color: var(--muted); font-size: 13px; }
 .tabs-section .selected .session-state { color: var(--purple); }
 .status-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-.session-select .status-dot { box-sizing: border-box; margin-top: 6px; }
-.session-select .agent-idle { background: transparent; border: 1px solid var(--muted); }
-.session-select .agent-running { background: light-dark(var(--yellow), #e5c07b); }
-.session-select .agent-waiting { background: light-dark(var(--danger), #e06c75); }
-.session-select .agent-error { background: transparent; border: 2px solid light-dark(var(--danger), #e06c75); }
-.session-select .agent-done { background: light-dark(var(--green), #98c379); }
+.session-select .status-dot { box-sizing: border-box; margin-top: 6px; background: transparent; }
+.session-select .agent-idle, .session-select .agent-error { border: 1px solid var(--muted); }
+.session-select .agent-running { background: light-dark(#d4a000, #f6ce55); }
+.session-select .agent-waiting { background: light-dark(#d32f3e, #ff656d); }
+.session-select .agent-done { background: light-dark(#218441, #60ce83); }
 .status-dot.exited, .status-dot.disconnected, .status-dot.blocked { background: var(--danger); }
 .status-dot.connecting, .status-dot.in_progress { background: var(--yellow); }
 .status-dot.completed { background: var(--green); }

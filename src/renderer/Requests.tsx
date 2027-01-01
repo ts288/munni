@@ -5,6 +5,7 @@ import type { BoardEdit, CommitLink, RequestBoard, RequestGroup, RequestItem, Re
 import type { TerminalSession } from '../shared/types'
 import type { Work } from '../shared/work'
 import { Icon, IconButton } from './icons'
+import { sessionState } from './workspace'
 
 type Change = (edit: BoardEdit, done?: () => void) => void
 const states = { in_progress: '진행 중', review: '확인 필요', blocked: '막힘', interrupted: '중단', completed: '완료', pending: '예정' }
@@ -182,7 +183,7 @@ export function RequestOverview({ view, plans, openPlan, expand, connected, sess
     if (row?.dataset.issue) { row.focus(); view.setSelection(row.dataset.issue) }
   }
   const renderItem = (item: RequestItem) => <RequestCard key={item.id} item={item} count={view.links?.count(item.id) ?? 0} selected={item === selected}
-    waiting={latest(item).status === 'in_progress' && sessions.some(s => s.id === latest(item).sessionId && s.agentState === 'waiting')}
+    waiting={latest(item).status === 'in_progress' && sessions.some(s => s.id === latest(item).sessionId && sessionState(s) === 'waiting')}
     open={() => { view.setSelection(item.id); expand() }} />
   const sections = view.sections ?? issueList({ ...board!, items }, filter, '', []).sections
   const [creating, setCreating] = useState(false)

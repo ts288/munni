@@ -3,6 +3,7 @@ import { planSections, type PlanSection } from '../shared/plan-sections'
 import { testLevel, type Work } from '../shared/work'
 import type { TerminalSession } from '../shared/types'
 import { isPlannedAgent, previewOrder } from '../shared/plan-order'
+import { sessionState } from './workspace'
 
 // Unassigned phases have stable plan IDs, not terminal or task IDs. Once the
 // main agent links a child Task, the actual worker card takes its place.
@@ -41,8 +42,7 @@ export function treeWaiting(work: Work, sessions: TerminalSession[]) {
     if (!waiting.has(request.taskId)) waiting.set(request.taskId, request.kind === 'approval' ? '승인 대기' : '답변 대기')
   }
   for (const session of sessions) {
-    if (session.taskId && session.agent && session.processStatus === 'running' && session.agentState === 'waiting' &&
-        !waiting.has(session.taskId)) {
+    if (session.taskId && session.agent && sessionState(session) === 'waiting' && !waiting.has(session.taskId)) {
       waiting.set(session.taskId, '입력·승인 대기')
     }
   }

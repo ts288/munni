@@ -54,6 +54,27 @@ test('direct reports suppress fallback notices and keep acknowledged failures re
   assert.deepEqual(shown.map(n => n.title), ['에이전트 작업 실패', '입력 또는 권한 승인 필요'])
 })
 
+test('live work under a Task question refreshes indicators without repeating the waiting alert', () => {
+  const states = [], updates = []
+  const activity = new AgentActivity(state => states.push(state), () => updates.push(activity.wait?.running))
+  const start = id => activity.live({ method: 'turn/started', params: { turn: { id } } })
+  start('one')
+  activity.signal('request')
+  assert.equal(activity.wait.running, true)
+  activity.live({ method: 'item/commandExecution/requestApproval', id: 1, params: { turnId: 'one' } })
+  assert.equal(activity.wait.running, undefined)
+  activity.live({ method: 'serverRequest/resolved', params: { requestId: 1 } })
+  assert.equal(activity.wait.running, true)
+  assert.deepEqual(states, ['running', 'waiting'])
+  assert.deepEqual(updates, [undefined, true])
+  // A replacement turn can arrive before the previous turn's completion.
+  start('two')
+  assert.equal(activity.state, 'running')
+  assert.equal(activity.wait, undefined)
+  activity.live({ method: 'turn/completed', params: { turn: { id: 'one', status: 'completed' } } })
+  assert.equal(activity.state, 'running')
+})
+
 test('macOS launch and second-instance forwarding preserve only the clicked pane, once per notice', () => {
   const source = fixture()
   const target = fixture()

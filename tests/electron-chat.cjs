@@ -294,6 +294,18 @@ async function test() {
   await until(
     'document.querySelectorAll(".needs-reply").length === 2 && !!document.querySelector(".activity-panel[data-stage=implementing]")'
   )
+  const background = selector => read('getComputedStyle(' + el(selector) + ').backgroundColor')
+  const clear = 'rgba(0, 0, 0, 0)'
+  const light = await read('getComputedStyle(document.documentElement).colorScheme === "light"')
+  const yellow = light ? 'rgb(212, 160, 0)' : 'rgb(246, 206, 85)'
+  const red = light ? 'rgb(211, 47, 62)' : 'rgb(255, 101, 109)'
+  const green = light ? 'rgb(33, 132, 65)' : 'rgb(96, 206, 131)'
+  const checkDot = async (selector, color) => {
+    assert.equal(await background(selector), color)
+    assert.equal(await read('getComputedStyle(' + el(selector) + ').borderTopWidth'), color === clear ? '1px' : '0px')
+  }
+  await until('!!' + el('.tabs-section .agent-waiting'))
+  await checkDot('.tabs-section .agent-waiting', red)
   await click('.resume-checkpoint button')
   assert.equal((await request('work.show', { taskId })).open.length, 3)
   await capture('implementing')
@@ -312,6 +324,24 @@ async function test() {
   )
   await capture('done')
   await until('!!' + el(send + ':enabled'))
+  const report = (state, output = outputs[0]) => output('\x1b]7501;state=' + state + ':app=codex\x07')
+  const peerOutput = outputs.at(-1)
+  report('done', peerOutput)
+  await until('!!' + el('.tabs-section .agent-done'))
+  await checkDot('.tabs-section .agent-done', green)
+  const grouping = 'button[aria-label="Group agents by workspace"]'
+  await until('!!' + el('.agent-group-toggle .agent-done'))
+  assert.equal(await read(el(grouping) + '.getAttribute("aria-pressed")'), 'true')
+  assert.equal(await read('document.querySelectorAll(".agent-group-toggle[aria-expanded=true]").length'), 0)
+  await checkDot('.agent-group-toggle .agent-done', green)
+  await click(grouping)
+  await until('!!' + el('.sessions-section > ul'))
+  await checkDot('.sessions-section .agent-done', green)
+  await checkDot('.sessions-section .agent-idle', clear)
+  await click(grouping)
+  await click('.agent-group-toggle[aria-expanded=false]')
+  await until(el('.agent-group ul') + '?.checkVisibility()')
+  await checkDot('.agent-group-toggle .agent-done', green)
   writes.length = 0
   await click(send)
   await until('!!' + el(stop))
@@ -319,9 +349,27 @@ async function test() {
     { type: 'userMessage', id: 'question', content: [{ type: 'text', text: 'ㄱㄱㄱ' }] },
   ] }
   turns.unshift(running)
-  const report = state => outputs[0]('\x1b]7501;state=' + state + ':app=codex\x07')
   report('working')
   await until('!!' + el(stop + ':enabled') + ' && ' + draft + '.value === ""')
+  await until('!!' + el('.tabs-section .agent-running'))
+  await checkDot('.agent-group ul .agent-running', yellow)
+  await checkDot('.tabs-section .agent-running', yellow)
+  await checkDot('.agent-group-toggle .agent-running', yellow)
+  await checkDot('.agent-group ul .agent-done', green)
+  report('blocked', peerOutput)
+  await until('!!' + el('.tabs-section .agent-waiting'))
+  await checkDot('.agent-group ul .agent-waiting', red)
+  await checkDot('.tabs-section .agent-waiting', red)
+  await checkDot('.agent-group-toggle .agent-waiting', red)
+  report('working', peerOutput)
+  await until('document.querySelectorAll(".agent-group ul .agent-running").length === 2')
+  await checkDot('.tabs-section .agent-running', yellow)
+  report('error', peerOutput)
+  await until('!!' + el('.agent-group ul .agent-error'))
+  await checkDot('.agent-group ul .agent-error', clear)
+  await checkDot('.tabs-section .agent-running', yellow)
+  report('done', peerOutput)
+  await until('!!' + el('.tabs-section .agent-running'))
   await until('document.querySelectorAll(".quick-user").length === 3 && !document.querySelector(".quick-user.pending")')
   const atBottom = await scrollTo('log.scrollHeight')
   const partial = { type: 'agentMessage', id: 'partial', phase: 'partial_answer', text: '첫 문단\n\n'.repeat(40) }
@@ -348,6 +396,10 @@ async function test() {
   report('idle')
   await request('agent.signal', { ...pane, ...agent, signal: 'interrupt', turnId: running.id })
   await until('!!' + el(send + ':enabled') + ' && ' + draft + '.value === "다음 질문"')
+  await until('!!' + el('.tabs-section .agent-done'))
+  await checkDot('.tabs-section .agent-done', green)
+  await checkDot('.agent-group-toggle .agent-done', green)
+  console.log('OK · sidebar dots show pending requests, running work, unread replies and idle sessions')
 
   // Once history rolls over, the same message no longer has the same scrollTop.
   const longChat = { ...pane, provider: 'codex', conversationId: 'long-chat' }

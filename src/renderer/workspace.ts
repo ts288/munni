@@ -63,9 +63,14 @@ export function terminalTabName(page: TerminalPage, index: number, sessions: Map
   return titles.size === 1 ? titles.values().next().value! : saved
 }
 
-export function sessionState(session?: TerminalSession, work?: Work): AgentState {
+export function sessionState(session?: TerminalSession, work?: Work, workspaceId?: string): AgentState {
   if (!session || session.processStatus !== 'running') return 'idle'
-  if (work?.open.some(note => note.taskId === session.taskId && (!note.sessionId || note.sessionId === session.id))) {
+  // An async question can outlive a turn, even after its completion was seen.
+  if (session.agentWait) return 'waiting'
+  if (work?.open.some(note => note.taskId === session.taskId &&
+    (!note.sessionId || note.sessionId === session.id) &&
+    (!note.conversationRef || note.conversationRef === session.conversationRef) &&
+    (!note.workspaceId || !workspaceId || note.workspaceId === workspaceId))) {
     return 'waiting'
   }
   return session.agent ? session.agentState ?? 'idle' : 'idle'

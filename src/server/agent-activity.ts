@@ -83,7 +83,7 @@ export function screenCue(frame: TerminalFrame, mode?: 'activity' | 'composer') 
 // progress and unacknowledged completion separate.
 export class AgentActivity {
   state: AgentState = 'idle'
-  wait?: { kind: WaitKind; since: number }
+  private waitInfo?: { kind: WaitKind; since: number }
   private reported?: { state: AgentState; seen: boolean; kind?: WaitKind }
   private prompted = false
   private finished?: 'screen' | 'hook'
@@ -130,6 +130,8 @@ export class AgentActivity {
       this.liveTurn = turnId
       this.pending.clear()
       this.prompted = false
+      // The prior turn may also have reported working underneath a Task prompt.
+      this.reported = undefined
       this.report('working')
     } else if (method === 'turn/completed') {
       this.retire(turnId)
@@ -142,15 +144,21 @@ export class AgentActivity {
     }
   }
 
+  // A Task question can stay open while the CLI keeps working.
+  get wait() {
+    return this.waitInfo && this.prompted && this.reported?.state === 'running'
+      ? { ...this.waitInfo, running: true as const } : this.waitInfo
+  }
+
   private set(state: AgentState, kind?: WaitKind) {
     if (state === this.state) {
-      if (this.wait && kind && this.wait.kind !== kind) {
-        this.wait = { kind, since: Date.now() }
+      if (this.waitInfo && kind && this.waitInfo.kind !== kind) {
+        this.waitInfo = { kind, since: Date.now() }
         this.waitChanged?.()
       }
       return
     }
-    this.wait = state === 'waiting' ? { kind: kind ?? 'input', since: Date.now() } : undefined
+    this.waitInfo = state === 'waiting' ? { kind: kind ?? 'input', since: Date.now() } : undefined
     this.state = state
     this.candidate = undefined
     this.changed(state)
@@ -168,9 +176,11 @@ export class AgentActivity {
     const state = programStates[status]
     if (state === 'waiting') kind ??= 'input'
     if (state === this.reported?.state && kind === this.reported.kind) return
+    const wasRunning = this.reported?.state === 'running'
     this.reported = { state, seen: false, kind }
     this.candidate = this.runningOutput = undefined
     if (!this.prompted) this.set(state, kind)
+    else if (wasRunning !== (state === 'running')) this.waitChanged?.()
   }
 
   signal(signal: AgentSignal | 'request' | 'resolved' | 'seen', kind?: WaitKind) {

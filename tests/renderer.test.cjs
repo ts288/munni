@@ -542,22 +542,146 @@ test('Agents groups follow workspace IDs and share workspace dots, with detached
   const families = new Map()
   const sidebar = () => render(SessionsSidebar, { sessions, tabs, active: 'UI', families, connection: 'connected' })
   const agents = () => sidebar().split('aria-label="Agents"')[1]
-  assert.match(agents(), /aria-label="Group agents by workspace" aria-pressed="false"/)
-  assert.doesNotMatch(agents(), /agent-group-toggle/)
-  global.localStorage = { getItem: key => key === 'munni.groupAgentsByWorkspace' ? 'true' : null }
+  assert.match(agents(), /aria-label="Group agents by workspace" aria-pressed="true"/)
+  global.localStorage = { getItem: key => key === 'munni.groupAgentsByWorkspace' ? 'false' : null }
   t.after(() => { delete global.localStorage })
   const html = agents()
   assert.match(html, /aria-pressed="true"/)
   assert.equal(html.match(/class="agent-group"/g).length, 3)
+  assert.equal(html.match(/agent-group-toggle" aria-expanded="false"/g).length, 3)
+  assert.equal(html.match(/<ul aria-label="(?:Same|Detached)" hidden=""/g).length, 3)
   assert.deepEqual([...html.matchAll(/class="session-name"[^>]*>([^<]+)/g)].map(m => m[1]),
     ['Same', 'Editor', 'Same', 'API', 'UI', 'Detached', 'DetachedWorker'])
   assert.match(html, /class="selected"><button[^>]*aria-current="true"[^>]*title="Claude Code · UI/)
   assert.doesNotMatch(html, />Old<|>Shell<|>Empty</)
   const states = () => [...sidebar().matchAll(/status-dot agent-(\w+)/g)].map(m => m[1])
-  assert.deepEqual(states(), ['idle', 'error', 'idle', 'idle', 'idle', 'error', 'running', 'error', 'done', 'done'])
+  assert.deepEqual(states(), ['idle', 'running', 'idle', 'idle', 'idle', 'running', 'running', 'error', 'done', 'done'])
+  assert.equal(sidebar().match(/aria-label="Failed · Unread"/g)?.length, 1)
   // Even a request on a helper shell must affect both workspace indicators.
   families.set(base.taskId, { ...work, open: [{ taskId: base.taskId, sessionId: 'Shell' }] })
   assert.deepEqual(states(), ['idle', 'waiting', 'idle', 'idle', 'idle', 'waiting', 'running', 'error', 'done', 'done'])
+  assert.equal(sidebar().match(/aria-label="Needs attention/g)?.length, 2)
+})
+
+test('a workspace shows unread completions after the last running sibling finishes', () => {
+  const { sessions: [base] } = fixture()
+  const sessions = ['done', 'running', 'done'].map((agentState, i) => ({
+    ...base, id: String(i), agent: 'codex', agentState,
+  }))
+  const pages = sessions.map(({ id }) => ({ kind: 'terminal', id, sessionId: id }))
+  const tabs = [{ id: 'w', name: 'Work', pages }]
+  const sidebar = () => render(SessionsSidebar, { sessions, tabs, families: new Map(), connection: 'connected' })
+  const states = () => [...sidebar().matchAll(/status-dot agent-(\w+)/g)].map(m => m[1])
+  assert.deepEqual(states(), ['running', 'running', 'done', 'running', 'done'])
+  sessions[1].agentState = 'idle'
+  assert.deepEqual(states(), ['done', 'done', 'done', 'idle', 'done'])
+  assert.doesNotMatch(sidebar(), /data-running/)
+})
+
+test('a pending async question survives turn completion and acknowledgement until it is answered', () => {
+  const { workspaceActions } = require('../src/renderer/WorkspaceActions')
+  const props = fixture()
+  const { work, sessions: [session] } = props
+  const families = new Map([[session.taskId, work]])
+  work.open = []
+  session.agent = 'codex'
+  session.agentWait = { kind: 'question', since: 30 }
+  const actions = visible => workspaceActions([work], [session], [session], undefined, undefined, visible)
+  for (const state of ['running', 'done', 'idle']) {
+    session.agentState = state
+    assert.match(closePrompt([session], families), /입력 또는 승인 대기 중/)
+    assert.match(render(TreeView, props), /tree-node current progress-waiting/)
+    assert.deepEqual(actions().map(row => [row.label, row.at]), [['답변 대기', 30]])
+    assert.deepEqual(actions(new Set([session.paneId])), [])
+  }
+  delete session.agentWait
+  assert.equal(closePrompt([session], families), undefined)
+  assert.deepEqual(actions(), [])
+})
+
+test('sidebar dots follow work, a question, completion and acknowledgement', () => {
+  const { work, sessions: [session] } = fixture()
+  work.open = []
+  Object.assign(session, { agent: 'codex', agentState: 'running' })
+  const sessions = [session]
+  const pages = [{ kind: 'terminal', id: session.paneId, sessionId: session.id }]
+  const props = { sessions, tabs: [{ id: 'w', name: 'Work', pages }],
+    families: new Map([[session.taskId, work]]), connection: 'connected' }
+  const dots = () => [...render(SessionsSidebar, props).matchAll(/status-dot agent-(\w+)/g)].map(m => m[1])
+  assert.deepEqual(dots(), ['running', 'running', 'running'])
+  session.agentWait = { kind: 'question', since: 30 }
+  assert.deepEqual(dots(), ['waiting', 'waiting', 'waiting'])
+  session.agentWait.previousTurn = true
+  assert.deepEqual(dots(), ['running', 'running', 'running'])
+  assert.doesNotMatch(render(SessionsSidebar, props), /개입 필요|답변 대기/)
+  assert.match(closePrompt([session], props.families), /입력 또는 승인 대기 중/)
+  delete session.agentWait.previousTurn
+  session.agentState = 'done'
+  assert.deepEqual(dots(), ['done', 'done', 'done'])
+  assert.doesNotMatch(render(SessionsSidebar, props), /개입 필요/)
+  session.agentState = 'idle'
+  assert.deepEqual(dots(), ['idle', 'idle', 'idle'])
+  session.agentState = 'done'
+  session.agentWait = { kind: 'permission', since: 40 }
+  assert.deepEqual(dots(), ['waiting', 'waiting', 'waiting'])
+  session.agentWait = { kind: 'question', since: 30 }
+  work.open = [{ taskId: session.taskId, sessionId: session.id, kind: 'approval' }]
+  assert.deepEqual(dots(), ['waiting', 'waiting', 'waiting'])
+  work.open = []
+  sessions.push({ ...session, id: 'peer', paneId: 'peer', agentState: 'waiting' })
+  pages.push({ kind: 'terminal', id: 'peer', sessionId: 'peer' })
+  assert.deepEqual(dots(), ['waiting', 'waiting', 'done', 'waiting'])
+})
+
+test('a pending question wins over work until the last request clears in every sidebar view', () => {
+  const { work, sessions: [session] } = fixture()
+  Object.assign(session, { agent: 'codex', agentState: 'running', conversationRef: 'active' })
+  const question = { kind: 'question', taskId: session.taskId, sessionId: session.id, conversationRef: 'active', workspaceId: 'w' }
+  const tabs = [{ id: 'w', name: 'Work', pages: [{ kind: 'terminal', id: 'p', sessionId: session.id }] }]
+  const families = new Map([[session.taskId, work]])
+  const dots = (connection = 'connected') => [...render(SessionsSidebar, { sessions: [session], tabs, families, connection })
+    .matchAll(/status-dot agent-(\w+)/g)].map(m => m[1])
+  session.agentWait = { kind: 'question', since: 1 }
+  work.open = []
+  assert.deepEqual(dots(), ['waiting', 'waiting', 'waiting'])
+  delete session.agentWait
+  assert.deepEqual(dots(), ['running', 'running', 'running'])
+  work.open = [question]
+  assert.deepEqual(dots(), Array(3).fill('waiting'))
+  session.agentState = 'waiting'
+  session.agentWait = { kind: 'input', since: 1, running: true }
+  assert.deepEqual(dots(), Array(3).fill('waiting'))
+  session.agentWait = { kind: 'permission', since: 2 }
+  assert.deepEqual(dots(), Array(3).fill('waiting'))
+  work.open = []
+  assert.deepEqual(dots(), Array(3).fill('waiting'))
+  session.agentState = 'running'
+  delete session.agentWait
+  assert.deepEqual(dots(), Array(3).fill('running'))
+  session.agentState = 'done'
+  assert.deepEqual(dots(), Array(3).fill('done'))
+  session.agentState = 'idle'
+  assert.deepEqual(dots(), Array(3).fill('idle'))
+  assert.deepEqual(dots('disconnected'), ['idle'])
+  session.processStatus = 'exited'
+  assert.deepEqual(dots(), ['idle'])
+})
+
+test('an approval from another conversation or workspace does not mark the current agent as waiting', () => {
+  const { work, sessions: [session] } = fixture()
+  Object.assign(session, { agent: 'codex', agentState: 'running', conversationRef: 'current' })
+  const tabs = [{ id: 'w', name: 'Work', pages: [{ kind: 'terminal', id: 'p', sessionId: session.id }] }]
+  const families = new Map([[session.taskId, work]])
+  const sidebar = () => render(SessionsSidebar, { sessions: [session], tabs, families, connection: 'connected' })
+  const approval = { ...work.open[0], sessionId: session.id, conversationRef: 'old', workspaceId: 'w' }
+  work.open = [approval]
+  assert.doesNotMatch(sidebar(), /agent-waiting/)
+  assert.match(closePrompt([session], families), /작업 중/)
+  approval.conversationRef = 'current'
+  approval.workspaceId = 'elsewhere'
+  assert.doesNotMatch(sidebar(), /agent-waiting/)
+  approval.workspaceId = 'w'
+  assert.equal(sidebar().match(/agent-waiting/g)?.length, 3)
 })
 
 test('attention dot clears on resolution, task details retain context and fold directory differences', () => {
@@ -617,18 +741,18 @@ test('sidebar selection is independent from the agent state and workspace priori
     ({ kind: 'terminal', id: s.paneId, sessionId: s.id })) }]
   const states = () => [...render(SessionsSidebar, { sessions, tabs, active: 'agent', activeTab: tabs[0],
     families: new Map(), connection: 'connected' }).matchAll(/status-dot agent-(\w+)/g)].map(m => m[1])
-  assert.deepEqual(states(), ['idle', 'idle', 'idle'])
+  assert.deepEqual(states(), ['idle', 'idle', 'idle', 'idle'])
   sessions[0].agentState = 'running'
-  assert.deepEqual(states(), ['running', 'running', 'idle'])
+  assert.deepEqual(states(), ['running', 'running', 'running', 'idle'])
   sessions[0].agentState = 'idle'
-  assert.deepEqual(states(), ['idle', 'idle', 'idle'])
+  assert.deepEqual(states(), ['idle', 'idle', 'idle', 'idle'])
   sessions[0].agentState = 'running'
   sessions[1].agentState = 'done'
-  assert.deepEqual(states(), ['done', 'running', 'done'])
+  assert.deepEqual(states(), ['running', 'running', 'running', 'done'])
   sessions[0].agentState = 'error'
-  assert.deepEqual(states(), ['error', 'error', 'done'])
+  assert.deepEqual(states(), ['done', 'done', 'error', 'done'])
   sessions[0].agentState = 'waiting'
-  assert.deepEqual(states(), ['waiting', 'waiting', 'done'])
+  assert.deepEqual(states(), ['waiting', 'waiting', 'waiting', 'done'])
 })
 
 test('Git keeps the live graph without a plan and separates main and worker scopes', () => {
@@ -1678,7 +1802,8 @@ test('workspace actions merge live waits with recorded blockers, keep each termi
   const first = { ...sessions[0], agent: 'codex', agentState: 'waiting', agentWait: { kind: 'permission', since: 1 } }
   const second = { ...first, id: 'other', paneId: 'other-pane', agent: 'claude', agentWait: { kind: 'question', since: 2 } }
   const third = { ...first, id: 'free', name: 'Shell 3', taskId: undefined, agentWait: undefined }
-  const local = [first, second, third, { ...first, id: 'idle', agentState: 'idle' }, { ...first, id: 'dead', processStatus: 'exited' }]
+  const local = [first, second, third, { ...first, id: 'idle', agentState: 'idle', agentWait: undefined },
+    { ...first, id: 'dead', processStatus: 'exited' }]
   const all = local.concat({ ...first, id: 'elsewhere' })
   const actions = () => workspaceActions([work], local, all)
   work.open[0].sessionId = first.id
@@ -1692,6 +1817,7 @@ test('workspace actions merge live waits with recorded blockers, keep each termi
   work.open = []
   assert.equal(actions()[0].label, '권한 승인 대기')
   first.agentState = 'running'
+  delete first.agentWait
   assert.deepEqual(actions().map(a => a.sessionId), ['other', 'free'])
   work.open = [{ seq: 4, taskId: first.taskId, kind: 'question', sessionId: 'expired', summary: 'old' }]
   assert.equal(actions().find(a => a.event).sessionId, undefined)

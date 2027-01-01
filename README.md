@@ -76,7 +76,7 @@ Work history is on by default. Once you [connect agent hooks](docs/agent-integra
   <tr>
     <td width="50%" valign="top">
       <h3>Find the agent that needs you</h3>
-      <p>A red dot means a question or approval is waiting. A red ring marks a failed turn. Yellow means work is running. Green marks an unread answer. Click a notification to open the right pane.</p>
+      <p>A hollow circle means idle, yellow means working, and red means a question or approval needs your attention. When Codex finishes, the dot turns green even if a question is still open. Reading the result clears the dot. You can still answer the question in chat. Pending approvals keep the dot red. Click a notification to open its terminal.</p>
       <img src="docs/images/agents.png" alt="Codex and Claude Code sessions with different activity indicators">
     </td>
     <td width="50%" valign="top">

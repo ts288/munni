@@ -5,6 +5,7 @@ import type { Activity, Work, WorkNode } from '../shared/work'
 import { EvidenceView } from './Activity'
 import { Icon } from './icons'
 import { useRequestPanes } from './AgentRequest'
+import { sessionState } from './workspace'
 
 const kinds = { question: '답변 대기', permission: '권한 승인 대기', auth: '로그인 대기', input: '입력 대기' }
 
@@ -61,7 +62,7 @@ export function workspaceActions(works: Work[], sessions: TerminalSession[], all
     }
   }
   for (const s of live) {
-    if (!s.agent || s.agentState !== 'waiting' || covered.has(s.id) || visibleRequests?.has(s.paneId)) continue
+    if (!s.agent || sessionState(s) !== 'waiting' || covered.has(s.id) || visibleRequests?.has(s.paneId)) continue
     items.push({ id: 'wait-' + s.id, title: agentName(live, s.taskId ? nodes.get(s.taskId) : undefined, s),
       label: kinds[s.agentWait?.kind ?? 'input'], sessionId: s.id, at: s.agentWait?.since, waiting: true })
   }

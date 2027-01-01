@@ -44,11 +44,15 @@ Select an agent in **Tree** or **Agents** to focus its terminal. Clicking a noti
 
 **Agents** appears when a terminal runs `codex` or `claude` in the foreground. Select an entry to open that terminal, even if its workspace was closed. When the agent exits, the shell stays in its terminal tab and the entry disappears. The server checks the foreground process name every half second while the desktop app watches the layout. A wrapper that keeps its own process in the foreground can prevent detection.
 
-Use **Group agents by workspace** at the top right of **Agents** to toggle grouping. Munni remembers your choice. Select a group heading to collapse or expand it. Its dot matches the one in **Workspaces** even while collapsed. Agents without an open workspace appear under **Detached**.
+Each time Munni starts, **Agents** groups sessions by workspace with all groups collapsed. Use **Group agents by workspace** at the top right of **Agents** to toggle grouping for the current session. Select a group heading to collapse or expand it. Its dot matches the one in **Workspaces** even while collapsed. Agents without an open workspace appear under **Detached**.
 
-The sidebar uses a gray ring for idle terminals, yellow for running agents, solid red for input or permission requests, a red ring for unread failures and green for unread answers. A workspace prioritizes requests, failures, unread answers, then running agents. Selecting a running agent leaves its yellow dot in place. Unread indicators clear as soon as the terminal is selected and visible in the focused app. Selecting the tree leaves the result unread.
+The sidebar shows one dot per agent, workspace and group. Red means a question or approval is pending. When the last request clears, a working agent returns to yellow. Selecting the agent keeps the yellow dot visible. A completed reply stays green until you view the session in the focused app. Workspace and group dots show red first, then yellow, then green.
+
+A hollow circle marks idle sessions. Failed or interrupted turns also use a hollow circle, with the failure shown in the tooltip and notification. Opening the tree leaves unread results intact.
 
 Agents that [report their state directly](architecture.md#status-detection) can remain idle through startup animations. For agents without direct reports or a submission hook, a spinner that disappears and leaves the input prompt ready for five seconds with no new answer returns to idle without a completion alert.
+
+New sessions show only **Context** in the right panel. Expand **저장된 작업 열기 또는 연결하기** to open a saved workspace, link a Task or create one. **Plan**, **Tests** and **Git** appear when the selected Task has a registered plan.
 
 The right panel keeps **내가 할 일** visible across the active workspace, including the task overview and Dev. Select a waiting agent to focus its terminal. A visible chat card replaces that terminal's live waiting row. A `context turn --action` reminder lets the answer finish normally. Use `context add --kind question` or `--kind approval` for a persistent blocker and resolve it when answered. Resolving a Task note never approves an execution request.
 

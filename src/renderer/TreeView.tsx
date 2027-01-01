@@ -13,7 +13,7 @@ import { useTreeFeedback } from './plan-feedback'
 import { TreeLinks } from './TreeLinks'
 import { executionRows, memberState, stepState, treeEdges, treeProgress, treeWaiting, type RepositoryColumn, type Step } from './plan-tree'
 import { TreeCanvas } from './TreeCanvas'
-import { loadPreference, savePreference } from './workspace'
+import { loadPreference, savePreference, sessionState } from './workspace'
 
 type TreeProps = WorkProps & {
   selected: string
@@ -157,7 +157,7 @@ function TaskCard({ node, props, requirement, merge, parent }: {
   const agents = running.filter(session => session.agent)
   const local = agents.filter(session => props.workspace?.pages.some(page => containsPane(page, session.paneId)))
   const requested = work.open.find(e => e.taskId === node.id)
-  const previous = local.find(s => s.id === requested?.sessionId) ?? local.find(s => s.agentState === 'waiting') ?? local[0] ??
+  const previous = local.find(s => s.id === requested?.sessionId) ?? local.find(s => sessionState(s) === 'waiting') ?? local[0] ??
     (agents.length === 1 ? agents[0] : !root && running.length === 1 ? running[0] : undefined)
   const target = props.connected ? previous : undefined
   const canReconnect = props.connected ? !agents.length && props.resumableTasks?.includes(node.id) : !!previous
