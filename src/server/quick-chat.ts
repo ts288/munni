@@ -1,7 +1,8 @@
-import { HistoryClient, readHistory } from './chat-history'
+import type { CodexRuntime, CodexSession } from './codex-runtime'
+import { HistoryClient, LiveHistory, readHistory, readTurns } from './chat-history'
 import type { ChatSource, ChatStop } from '../shared/quick'
 import { createHash, randomUUID } from 'node:crypto'
-import { internalPrompt, type QuickMessage, type QuickSend, type QuickTarget } from '../shared/quick'
+import { internalPrompt, uncertainDelivery, type QuickMessage, type QuickSend, type QuickTarget } from '../shared/quick'
 import type { AgentStart, AgentSignal } from '../shared/types'
 import { conversationKey } from '../runtime/conversation-store'
 import { CodexAppError } from '../runtime/codex-app'
@@ -10,7 +11,17 @@ import type { Layout } from './layout'
 import type { SessionManager } from './session-manager'
 import { readTranscript, recent } from './quick-transcript'
 
+type Live = {
+  member: CodexSession
+  history: LiveHistory
+  unsubscribe: () => void
+  version: number
+  stopping?: string
+  checking?: boolean
+}
+
 type Chat = {
+  live?: Live
   source?: string
   complete?: ChatSource['complete']
   latest?: string
@@ -19,6 +30,7 @@ type Chat = {
   apiRunning?: boolean
   hasSubmit?: boolean
   submitted?: string
+  received?: string[]
   sendId?: string
   expectedText?: string
   deadline?: NodeJS.Timeout
@@ -51,15 +63,12 @@ export class QuickChat {
     private sessions: SessionManager,
     private layout: Layout,
     private agents: AgentLinks,
-    private changed: (id: string) => void
+    private changed: (id: string) => void,
+    private codex?: Pick<CodexRuntime, 'session' | 'subscribe' | 'request'>
   ) {}
 
-  start() {
-    void this.history.start().catch(error => {
-      const details = error instanceof CodexAppError ? error.diagnostic : { stage: 'launch', reason: 'unexpected' }
-      console.warn('[codex-history]', JSON.stringify({ at: new Date().toISOString(), ...details }))
-    })
-  }
+  // Server startup needs no history process. HistoryClient connects on list.
+  start() {}
 
   dispose() {
     for (const id of this.chats.keys()) this.remove(id)
@@ -68,6 +77,7 @@ export class QuickChat {
 
   remove(id: string) {
     const chat = this.chats.get(id)
+    chat?.live?.unsubscribe()
     chat?.reading?.abort()
     clearTimeout(chat?.timer)
     clearTimeout(chat?.deadline)
@@ -76,6 +86,7 @@ export class QuickChat {
 
   ended(id: string, turnId?: string) {
     const chat = this.chats.get(id)
+    if (chat?.live) return !!turnId && chat.live.history.ended(turnId)
     // Restored turns may have no local Stop. Once a new prompt is submitted,
     // a delayed hook for its baseline must not finish the new request.
     return !!turnId && (turnId === chat?.after || chat?.seen?.has(turnId))
@@ -95,7 +106,7 @@ export class QuickChat {
   // leaves SessionManager. A later manual submission cannot acknowledge ours.
   input(id: string) {
     const chat = this.chats.get(id)
-    if (!chat || (chat.key && !chat.source)) return
+    if (!chat || chat.live || (chat.key && !chat.source)) return
     this.settle(chat, false)
     chat.expectedText = undefined
     chat.after = chat.latest
@@ -110,7 +121,14 @@ export class QuickChat {
 
   async recordingTurn(id: string, threadId: string) {
     const chat = this.chats.get(id)
-    if (!chat || chat.source !== threadId || !this.sessions.codexWorking(id)) return
+    if (!chat || chat.source !== threadId) return
+    if (chat.live) {
+      if (!this.current(chat, chat.live)) return
+      const turn = chat.live.history.snapshot()
+      if (turn.direct && turn.status === 'inProgress') return turn.latest
+      return
+    }
+    if (!this.sessions.codexWorking(id)) return
     const input = chat.input
     const turn = await readHistory(threadId, AbortSignal.timeout(3500), this.history, true)
     if (this.chats.get(id) !== chat || input !== chat.input || !this.sessions.codexWorking(id) ||
@@ -118,6 +136,67 @@ export class QuickChat {
         !turn.startedAt || turn.startedAt < (input?.at ?? chat.boundAt ?? 0) - 5 ||
         (chat.hasSubmit && turn.latest === chat.after)) return
     return turn.latest
+  }
+
+  private current(chat: Chat, live: Live) {
+    const { member } = live
+    const id = member.sessionId
+    if (this.chats.get(id) !== chat || this.codex?.session(id) !== member ||
+        this.sessions.codexSuspended(id) || member.threadId !== chat.source) return false
+    const agent = this.agents.caller(id)
+    return !!agent && conversationKey(agent) === chat.key
+  }
+
+  private publish(chat: Chat, live: Live) {
+    clearTimeout(chat.timer)
+    chat.timer = undefined
+    const history = live.history.snapshot()
+    if (history.latest !== chat.latest) {
+      live.version++
+      live.stopping = undefined
+    }
+    chat.latest = history.latest
+    chat.apiRunning = history.status === 'inProgress'
+    chat.interrupted = history.status === 'failed' || history.status === 'interrupted'
+    chat.stopped = !!history.latest && !chat.apiRunning
+    chat.turn = history.latest
+    chat.messages = history.messages
+    chat.received = history.received
+    if (chat.sendId && history.received.includes(chat.sendId)) this.settle(chat, true)
+    chat.complete = history.complete
+    this.changed(live.member.sessionId)
+  }
+
+  private load(chat: Chat, live: Live) {
+    if (chat.reading) return
+    const read = chat.reading = new AbortController()
+    void readTurns(chat.source!, read.signal,
+      (params, signal) => this.codex!.request(live.member, 'thread/turns/list', params, signal))
+      .then(turns => {
+        if (!this.current(chat, live)) return
+        live.history.fill(turns)
+        chat.failed = false
+      })
+      .catch(() => { chat.failed = true })
+      .finally(() => {
+        chat.reading = undefined
+        if (this.current(chat, live)) this.publish(chat, live)
+      })
+  }
+
+  private attach(chat: Chat, member: CodexSession) {
+    const history = new LiveHistory(chat.source!)
+    const unsubscribe = this.codex!.subscribe(member, event => {
+      if (!this.current(chat, live) || !history.receive(event)) return
+      // Coalesce token bursts without delaying lifecycle or user events.
+      if (event.method === 'item/agentMessage/delta') {
+        chat.timer ??= setTimeout(() => {
+          if (this.current(chat, live)) this.publish(chat, live)
+        }, 32).unref()
+      } else this.publish(chat, live)
+    })
+    const live: Live = chat.live = { member, history, unsubscribe, version: 0 }
+    this.load(chat, live)
   }
 
   private refresh(id: string, chat: Chat, retry = 0) {
@@ -229,7 +308,11 @@ export class QuickChat {
     if (!current || conversationKey(current) !== key) return
     const launch = this.chats.get(id)
     const repeated = agent.provider === 'codex' ? agent.source !== 'clear' : ['compact', 'startup'].includes(agent.source ?? '')
-    if (launch?.key === key && repeated) {
+    const member = agent.provider === 'codex' ? this.codex?.session(id) : undefined
+    if (agent.provider === 'codex' && this.sessions.managedCodex?.(id) && !member) return
+    if (member && (member.threadId !== agent.conversationId || this.sessions.codexSuspended(id))) return
+    if (launch?.key === key && repeated && launch.live?.member === member) {
+      if (launch.live) return
       if (agent.source === 'resume' && launch.source) this.refresh(id, launch)
       return
     }
@@ -243,7 +326,8 @@ export class QuickChat {
     if (agent.provider === 'codex') {
       chat.source = agent.conversationId
       chat.path = undefined
-      this.refresh(id, chat)
+      if (member) this.attach(chat, member)
+      else this.refresh(id, chat)
       this.changed(id)
       return
     }
@@ -273,7 +357,7 @@ export class QuickChat {
   ) {
     const { sessionId: id, signal, turnId } = agent
     const chat = this.chats.get(id)
-    if (!chat || chat.key !== conversationKey(agent)) return
+    if (!chat || chat.live || chat.key !== conversationKey(agent)) return
     if (chat.source) {
       if (signal === 'stop' || signal === 'interrupt') {
         if (chat.stopped && (!turnId || chat.turn === turnId)) return
@@ -348,7 +432,13 @@ export class QuickChat {
     if (!session.quick && this.sessions.foreground(id) !== 'codex')
       return { state: 'unavailable', conversation: '', messages: [] }
     const agent = this.agents.caller(id)
-    if (agent?.provider === 'codex' && this.chats.get(id)?.key !== conversationKey(agent)) {
+    const member = this.codex?.session(id)
+    if ((member || this.sessions.managedCodex?.(id) || this.chats.get(id)?.live) &&
+        (!member || this.sessions.codexSuspended(id) || agent?.provider !== 'codex' ||
+          member.threadId !== agent.conversationId))
+      return { state: 'unavailable', conversation: '', messages: [] }
+    if (agent?.provider === 'codex' && (this.chats.get(id)?.key !== conversationKey(agent) ||
+        this.chats.get(id)?.live?.member !== member)) {
       this.bind({ ...agent, sessionId: id, paneId, source: 'resume' })
     }
     let chat = this.chats.get(id)
@@ -382,10 +472,33 @@ export class QuickChat {
       }
     }
     const cue = this.sessions.quickState(id, agent.provider)
-    const running = chat.apiRunning && (cue === 'ready' || cue === 'done')
-    const state = running ? 'running' : cue
-    if ((recover || running) && !chat.reading && Date.now() - (chat.refreshed ?? 0) > 1500) this.refresh(id, chat)
+    let state: ChatSource['state'] = cue
+    let stopVersion: number | undefined
+    if (chat.live) {
+      // quickState checks running before draftInput. stopVersion guards
+      // against a draft or an active IME composition during a live turn.
+      if (cue === 'running' && this.sessions.stopVersion(id) === undefined) state = 'unavailable'
+      else if (cue !== 'waiting' && cue !== 'unavailable' && cue !== 'starting') {
+        if (chat.apiRunning) {
+          state = 'running'
+          if (!chat.live.stopping) stopVersion = chat.live.version
+        } else if (!chat.latest && chat.reading) state = 'starting'
+        else if (chat.interrupted) state = 'error'
+        else if (chat.stopped) state = 'done'
+      }
+      if (recover && chat.failed) this.load(chat, chat.live)
+      else if (recover && chat.unconfirmed) this.checkReceipt(chat, chat.live)
+    } else {
+      const running = chat.apiRunning && (cue === 'ready' || cue === 'done')
+      if (running) state = 'running'
+      if (cue === 'running') stopVersion = this.sessions.stopVersion(id)
+      if ((recover || running) && !chat.reading && Date.now() - (chat.refreshed ?? 0) > 1500) this.refresh(id, chat)
+    }
     const connected = this.sessions.foreground(id) === agent.provider
+    if (chat.live && !connected) {
+      state = 'unavailable'
+      stopVersion = undefined
+    }
     const complete =
       connected && !chat.failed && !chat.pending && !['waiting', 'running', 'error'].includes(state)
         ? chat.complete
@@ -396,6 +509,7 @@ export class QuickChat {
       complete,
       terminalConfirmed: !!complete && !!chat.stopped && chat.turn === complete.turnId,
       submitted: chat.submitted,
+      received: chat.received,
       unconfirmed: chat.unconfirmed,
       taskId: session.taskId,
       connected,
@@ -404,7 +518,8 @@ export class QuickChat {
       historyError: chat.failed,
       conversationRef: createHash('sha256').update(chat.key).digest('hex'),
       pending: !!chat.pending,
-      stopVersion: cue === 'running' ? this.sessions.stopVersion(id) : undefined,
+      stopVersion,
+      steerVersion: chat.live && !chat.pending ? stopVersion : undefined,
       state:
         state === 'waiting' || state === 'running'
           ? state
@@ -426,14 +541,112 @@ export class QuickChat {
         current.stopVersion === undefined || input.stopVersion !== current.stopVersion) {
       throw new Error('작업이 끝났거나 변경되어 정지할 수 없어요.')
     }
+    const chat = this.chats.get(input.sessionId)!
+    if (chat.live) return this.interrupt(chat, chat.live)
     this.sessions.write(input.sessionId, '\x03')
     this.changed(input.sessionId)
+  }
+
+  private async interrupt(chat: Chat, live: Live) {
+    const turnId = chat.latest!
+    live.stopping = turnId
+    try {
+      await this.codex!.request(live.member, 'turn/interrupt', { turnId }, AbortSignal.timeout(3500))
+    } catch {
+      if (this.current(chat, live) && live.stopping === turnId) {
+        live.stopping = undefined
+        this.changed(live.member.sessionId)
+      }
+      throw new Error('정지 요청을 확인하지 못했어요. 터미널을 확인해 주세요.')
+    }
+    if (!this.current(chat, live)) throw new Error('대화가 변경됐어요.')
+    this.changed(live.member.sessionId)
+  }
+
+  // Reconcile an uncertain delivery by reading, never by retrying the write.
+  private checkReceipt(chat: Chat, live: Live) {
+    if (live.checking) return
+    live.checking = true
+    const before = chat.latest
+    const expected = chat.unconfirmed
+    void readTurns(chat.source!, AbortSignal.timeout(3500),
+      (params, signal) => this.codex!.request(live.member, 'thread/turns/list', params, signal))
+      .then(turns => {
+        if (!expected || chat.unconfirmed !== expected || !this.current(chat, live)) return
+        const turn = turns.find(t => t.items.some(i => i.type === 'userMessage' && i.clientId === expected))
+        if (!turn) return
+        if (turn === turns[0] && before === chat.latest && !live.history.ended(turn.id)) {
+          live.history.receive({
+            method: turn.status === 'inProgress' ? 'turn/started' : 'turn/completed',
+            params: { threadId: chat.source, turn },
+          })
+        } else live.history.fill([turn], chat.after)
+        this.publish(chat, live)
+      })
+      .catch(() => {}) // Keep the draft until a verified item arrives.
+      .finally(() => { live.checking = false })
+  }
+
+  private async deliver(chat: Chat, live: Live, input: QuickSend) {
+    const { text, sessionId, sendId = randomUUID() } = input
+    if (typeof sendId !== 'string' || !sendId || sendId.length > 128 ||
+        chat.received?.includes(sendId) || chat.sendId === sendId)
+      throw new Error('이미 전송했거나 올바르지 않은 메시지예요.')
+    const before = chat.latest
+    const steer = input.steerVersion !== undefined
+    chat.after = before
+    chat.sendId = sendId
+    chat.pending = Date.now()
+    chat.unconfirmed = undefined
+    chat.complete = undefined
+    const uncertain = () => {
+      if (!this.current(chat, live) || chat.sendId !== sendId || !chat.pending) return
+      this.settle(chat, false)
+      this.checkReceipt(chat, live)
+      this.changed(sessionId)
+    }
+    chat.deadline = setTimeout(uncertain, 15000).unref()
+    this.changed(sessionId)
+    try {
+      const response = await this.codex!.request(live.member, steer ? 'turn/steer' : 'turn/start', {
+        clientUserMessageId: sendId,
+        input: [{ type: 'text', text, text_elements: [] }],
+        ...(steer ? { expectedTurnId: before } : {}),
+      }, AbortSignal.timeout(3500)) as { turn?: { id: string; status: string }; turnId?: string }
+      if (!this.current(chat, live)) throw new Error(uncertainDelivery)
+      if (chat.sendId !== sendId || chat.submitted === sendId) return
+      if (steer) {
+        if (response.turnId !== before) throw new Error(uncertainDelivery)
+      } else {
+        const turn = response.turn
+        if (!turn?.id || !turn.status) throw new Error(uncertainDelivery)
+        if (chat.latest === before || chat.latest === turn.id) {
+          live.history.receive({ method: 'turn/started', params: { threadId: chat.source, turn } })
+          this.publish(chat, live)
+        }
+      }
+    } catch (error) {
+      if (!this.current(chat, live)) throw new Error(uncertainDelivery)
+      if (chat.submitted === sendId) return
+      if (chat.sendId === sendId &&
+          error instanceof CodexAppError && error.diagnostic.reason === 'rpc') {
+        clearTimeout(chat.deadline)
+        chat.pending = chat.sendId = undefined
+        this.publish(chat, live)
+        throw new Error('Codex가 입력을 거절했어요. 현재 대화를 확인해 주세요.')
+      }
+      uncertain()
+      throw new Error(uncertainDelivery)
+    }
   }
 
   send(input: QuickSend, main = false) {
     const { sessionId: id, conversation, text } = input
     const current = this.show(input, main)
-    if (!conversation || conversation !== current.conversation || !['ready', 'done', 'error'].includes(current.state)) {
+    const allowed = input.steerVersion === undefined
+      ? ['ready', 'done', 'error'].includes(current.state)
+      : current.steerVersion === input.steerVersion
+    if (!conversation || conversation !== current.conversation || !allowed || current.pending) {
       throw new Error('대화가 바뀌었거나 입력할 수 없는 상태예요. 본창에서 확인해 주세요.')
     }
     if (
@@ -446,6 +659,7 @@ export class QuickChat {
       throw new Error('메시지는 제어 문자 없이 32,000자까지 보낼 수 있어요.')
     }
     const chat = this.chats.get(id)!
+    if (chat.live) return this.deliver(chat, chat.live, input)
     const before = chat.input
     this.sessions.write(id, '\x1b[200~' + text + '\x1b[201~\r')
     chat.sendId = input.sendId

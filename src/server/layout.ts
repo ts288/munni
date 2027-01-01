@@ -21,6 +21,7 @@ function newPage(pages: Workspace['pages'], leaf: Leaf, name?: string) {
 export class Layout {
   incompleteRestore = false
   private readonly tabs = new Map<string, Workspace>()
+  private readonly inherited = new WeakSet<TerminalSession>()
 
   constructor(
     private readonly sessions: SessionManager,
@@ -30,6 +31,7 @@ export class Layout {
     conversations: ConversationStore,
     private readonly plans: PlanStore,
   ) {
+    conversations.resolveRoots(id => this.tasks.has(id) ? this.rootTask(id) : null)
     const launched = new Set<string>()
     const tabs = restoreLayout(dataDirectory, (tabId, pane) => {
       const sessionId = randomUUID()
@@ -42,11 +44,14 @@ export class Layout {
           const key = conversationKey(pane.agent)
           const directory = pane.agent.cwd ?? this.tasks.show(pane.taskId).effectiveWorkingDirectory
           if (!launched.has(key) && this.tasks.has(pane.taskId) &&
-              conversations.get(key)?.taskId === pane.taskId && usableDirectory(directory)) {
+              conversations.canResume(pane.agent, pane.taskId) && usableDirectory(directory)) {
             resume = pane.agent
             cwd = directory
-          }
-        } catch (error) { console.error('Could not verify saved agent for pane', pane.id, error) }
+          } else this.incompleteRestore = true
+        } catch (error) {
+          this.incompleteRestore = true
+          console.error('Could not verify saved agent for pane', pane.id, error)
+        }
       }
       if (pane.quick && !pane.taskId && pane.agent) {
         const key = conversationKey(pane.agent)
@@ -117,6 +122,16 @@ export class Layout {
   // Keep the original terminal as the default even after a left or upper split.
   private workspaceTask(tab: Workspace) {
     return this.sessions.info(tab.primarySessionId).taskId ?? null
+  }
+
+  // Preserve a shell's default Task and directory without treating a Codex
+  // started by its user as an explicitly assigned plan terminal.
+  inheritsTask(sessionId: string) {
+    return this.inherited.has(this.sessions.info(sessionId))
+  }
+
+  inheritTask(sessionId: string) {
+    this.inherited.add(this.sessions.info(sessionId))
   }
 
   snapshot() {
@@ -243,6 +258,7 @@ export class Layout {
     const resume = worker && 'agent' in worker ? worker : undefined
     this.spawn(updated, leaf, resume ? null : taskId, cwd, name, false,
       worker && 'execution' in worker ? worker.execution : undefined, resume, quick)
+    if (taskId && !worker) this.inheritTask(leaf.sessionId)
     return this.describe(updated, leaf)
   }
 
@@ -293,6 +309,7 @@ export class Layout {
     const source = this.sessions.info(leaf.sessionId)
     const task = taskId ?? source.taskId ?? null
     this.spawn(updated, added, task, this.workingDirectory(task, cwd, source.initialCwd), name)
+    if (task && !taskId) this.inheritTask(added.sessionId)
     return this.describe(updated, added)
   }
 
@@ -302,10 +319,11 @@ export class Layout {
     if (existing) return this.describe(existing.tab, existing.leaf)
     const leaf: Leaf = { kind: 'terminal', id: session.paneId, sessionId }
     const target = tabId === undefined ? undefined : this.tabs.get(tabId)
-    const root = this.rootTask(session.taskId)
+    const root = this.rootTask(session.taskId ?? this.sessions.restoring(sessionId)?.taskId)
     const pageName = this.agentPageName(sessionId)
     let tab: Workspace
-    if (target && this.rootTask(this.sessions.info(target.primarySessionId).taskId) === root) {
+    if (target && this.panes(target).some(pane =>
+      this.rootTask(pane.taskId ?? this.sessions.restoring(pane.sessionId)?.taskId) === root)) {
       // A detached pane's old number may have been reused in this workspace.
       const panes = this.panes(target)
       if (/^[1-9]\d*$/.test(session.name) && panes.some(p => p.name === session.name)) {
@@ -355,9 +373,11 @@ export class Layout {
   }
 
   assignTask(sessionId: string, taskId: string | undefined, expectedTask?: string) {
-    const previous = this.sessions.info(sessionId).taskId
+    const session = this.sessions.info(sessionId)
+    const previous = session.taskId
     if (taskId !== undefined) this.tasks.get(taskId)
     this.sessions.assignTask(sessionId, taskId, expectedTask)
+    this.inherited.delete(session)
     if (previous !== taskId) this.changed()
   }
 

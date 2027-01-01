@@ -22,6 +22,7 @@ export type QuickSnapshot = {
   submitted?: string
   pending?: boolean
   stopVersion?: number
+  steerVersion?: number
   state: 'starting' | 'unavailable' | 'ready' | 'running' | 'waiting' | 'error' | 'done'
 }
 export type ChatSource = QuickSnapshot & {
@@ -29,10 +30,12 @@ export type ChatSource = QuickSnapshot & {
   taskId?: string
   quick?: boolean
   unconfirmed?: string
+  received?: string[]
   connected?: boolean
   conversationRef?: string
 }
-export type QuickSend = QuickTarget & { sendId?: string; conversation: string; text: string }
+export type QuickSend = QuickTarget & { sendId?: string; conversation: string; text: string; steerVersion?: number }
+export const uncertainDelivery = '전송 결과를 확인하지 못했어요. 다시 보내기 전에 터미널을 확인해 주세요.'
 export type ChatStop = QuickTarget & { conversation: string; stopVersion: number }
 
 // Hand-offs have their own plan and activity records. Exclude them both
@@ -71,6 +74,7 @@ export type ChatSnapshot = QuickSnapshot & {
 export type ChatEdit = QuickTarget & {
   conversation: string
   lease: number
+  steerVersion?: number
   editor: Editor
   action?: 'dismiss' | 'accept' | 'shown' | 'delete' | 'restore'
 }

@@ -1,4 +1,5 @@
 import type { AgentIdentity, AgentSignal, AgentState, TerminalFrame, WaitKind } from '../shared/types'
+import type { CodexEvent } from '../runtime/codex-live'
 import type { ProgramStatus } from '../runtime/screen'
 
 const programStates: Record<ProgramStatus, AgentState> = {
@@ -96,6 +97,50 @@ export class AgentActivity {
   private lastCompletion?: string
 
   constructor(private readonly changed: (state: AgentState) => void, private readonly waitChanged?: () => void) {}
+
+  // The managed lease owns this activity instance. PTY/OSC updates and
+  // late hooks must not move its turn backwards, even after acknowledgement.
+  private liveTurn?: string
+  private ended?: Set<string>
+  private readonly pending = new Map<string | number, WaitKind>()
+
+  private retire(id: string) {
+    const ended = this.ended ??= new Set()
+    ended.add(id)
+    if (ended.size > 256) ended.delete(ended.values().next().value!)
+  }
+
+  live({ method, params, id }: CodexEvent) {
+    const turn = params.turn as { id?: string; status?: string } | undefined
+    const turnId = turn?.id ?? params.turnId
+    if (id === undefined && method === 'serverRequest/resolved') {
+      const key = params.requestId
+      if ((typeof key === 'number' || typeof key === 'string') && this.pending.delete(key) && this.liveTurn)
+        this.report(this.pending.size ? 'blocked' : 'working', this.pending.values().next().value)
+      return
+    }
+    if (typeof turnId !== 'string' || !turnId || this.ended?.has(turnId)) return
+    if (id !== undefined) {
+      if (this.liveTurn && this.liveTurn !== turnId) return
+      this.liveTurn = turnId
+      this.pending.set(id, method === 'item/tool/requestUserInput' ? 'question' : 'permission')
+      this.report('blocked', this.pending.values().next().value)
+    } else if (method === 'turn/started' && this.liveTurn !== turnId) {
+      if (this.liveTurn) this.retire(this.liveTurn)
+      this.liveTurn = turnId
+      this.pending.clear()
+      this.prompted = false
+      this.report('working')
+    } else if (method === 'turn/completed') {
+      this.retire(turnId)
+      if (this.liveTurn !== turnId) return
+      this.liveTurn = undefined
+      this.pending.clear()
+      const interrupted = turn?.status !== 'completed'
+      this.report(interrupted ? 'error' : 'done')
+      return { turnId, interrupted }
+    }
+  }
 
   private set(state: AgentState, kind?: WaitKind) {
     if (state === this.state) {

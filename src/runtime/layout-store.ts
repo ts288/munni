@@ -14,11 +14,19 @@ export type SavedTerminal = {
   kind: 'terminal'; id: string; name: string; cwd: string; taskId?: string
   agent?: SavedAgent
   quick?: true
+  inherited?: true
 }
 type Tree<T> = T | { kind: 'split'; id: string; direction: Axis; first: Tree<T>; second: Tree<T> }
 type Leaf = Extract<PaneTree, { kind: 'terminal' }>
 type Page<T> = Tree<T> & { page?: PageInfo }
 export type SavedTab = { id: string; name: string; primaryPaneId?: string; pages: Page<SavedTerminal>[] }
+
+export function *savedTerminals(pages: SavedTab['pages']): Generator<SavedTerminal> {
+  for (const page of pages) {
+    if (page.kind === 'terminal') yield page
+    else yield* savedTerminals([page.first, page.second])
+  }
+}
 
 function mapPage<A extends { kind: 'terminal' }, B extends { kind: 'terminal' }>(
   page: Page<A>, visit: (leaf: A) => B | undefined,
@@ -38,22 +46,28 @@ function mapTree<A extends { kind: 'terminal' }, B extends { kind: 'terminal' }>
   return { kind: 'split', id: tree.id, direction: tree.direction, first, second }
 }
 
-export function saveTab(tab: TerminalTab, sessions: Map<string, TerminalSession>,
-  capture?: (sessionId: string, taskId?: string) => Pick<SavedTerminal, 'agent' | 'taskId'> | undefined): SavedTab {
+type Capture = (sessionId: string, taskId?: string) => Pick<SavedTerminal, 'agent' | 'taskId' | 'inherited'> | undefined
+
+export function saveTab(tab: TerminalTab, sessions: Map<string, TerminalSession>, capture?: Capture): SavedTab {
   const pages = tab.pages.map(page => mapPage<Leaf, SavedTerminal>(page, leaf => {
     const session = sessions.get(leaf.sessionId)
     if (session?.processStatus !== 'running') return
     const target = capture?.(session.id, session.taskId)
-    return { kind: 'terminal', id: leaf.id, name: session.name, cwd: session.initialCwd, taskId: session.taskId, quick: session.quick, ...target }
+    const agent = target?.agent
+    return {
+      kind: 'terminal', id: leaf.id, name: session.name, cwd: session.initialCwd,
+      taskId: target?.taskId ?? session.taskId, quick: session.quick, inherited: target?.inherited,
+      agent: agent && { provider: agent.provider, conversationId: agent.conversationId, cwd: agent.cwd,
+        transcriptPath: session.quick && agent.provider === 'claude' ? agent.transcriptPath : undefined },
+    }
   })).filter(page => page !== undefined)
   return { id: tab.id, name: tab.name, primaryPaneId: sessions.get(tab.primarySessionId)?.paneId, pages }
 }
 
-export function saveLayout(directory: string, snapshot: LayoutSnapshot,
-  capture?: (sessionId: string, taskId?: string) => Pick<SavedTerminal, 'agent' | 'taskId'> | undefined) {
+export function saveLayout(directory: string, snapshot: LayoutSnapshot, capture?: Capture) {
   const sessions = new Map(snapshot.sessions.map(session => [session.id, session]))
   const tabs = snapshot.tabs.map(tab => saveTab(tab, sessions, capture)).filter(tab => tab.pages.length)
-  writeJson(join(directory, 'layout.json'), { version: 1, tabs })
+  writeJson(join(directory, 'layout.json'), { version: 2, tabs })
 }
 
 export function validateTab(tab: SavedTab, ids = new Set<string>()) {
@@ -65,7 +79,8 @@ export function validateTab(tab: SavedTab, ids = new Set<string>()) {
     checkId(tree.id)
     if (tree.kind === 'terminal') {
       terminalName(tree.name)
-      if ((tree.quick !== undefined && tree.quick !== true) || !isAbsolute(tree.cwd) || (tree.taskId !== undefined && typeof tree.taskId !== 'string')) {
+      if ((tree.quick !== undefined && tree.quick !== true) || (tree.inherited !== undefined && tree.inherited !== true) ||
+          !isAbsolute(tree.cwd) || (tree.taskId !== undefined && typeof tree.taskId !== 'string')) {
         throw new Error('Invalid saved terminal')
       }
       if (tree.agent) {
@@ -95,7 +110,7 @@ export function validateTab(tab: SavedTab, ids = new Set<string>()) {
 
 function readLayout(directory: string): SavedTab[] {
   const saved = JSON.parse(readFileSync(join(directory, 'layout.json'), 'utf8'))
-  if (saved?.version !== 1 || !Array.isArray(saved.tabs)) throw new Error('Invalid workspace layout')
+  if (![1, 2].includes(saved?.version) || !Array.isArray(saved.tabs)) throw new Error('Invalid workspace layout')
   const ids = new Set<string>()
   for (const tab of saved.tabs) validateTab(tab, ids)
   return saved.tabs
@@ -103,11 +118,7 @@ function readLayout(directory: string): SavedTab[] {
 
 export function savedTerminal(directory: string, tabId: string, paneId: string) {
   const tab = readLayout(directory).find(tab => tab.id === tabId)
-  function find(tree: Tree<SavedTerminal>): SavedTerminal | undefined {
-    if (tree.kind === 'split') return find(tree.first) ?? find(tree.second)
-    return tree.id === paneId ? tree : undefined
-  }
-  return tab?.pages.map(find).find(Boolean)
+  if (tab) for (const pane of savedTerminals(tab.pages)) if (pane.id === paneId) return pane
 }
 
 export function restoreTab(tab: SavedTab, visit: (pane: SavedTerminal) => Leaf | undefined) {

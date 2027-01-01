@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { afterSend } from '../shared/quick'
+import { afterSend, uncertainDelivery } from '../shared/quick'
 import type {
   ChatEdit,
   ChatSnapshot,
@@ -25,7 +25,7 @@ type State = {
   taskId?: string
   version?: string
   seen?: string
-  pending?: { id: string; text: string }
+  pending?: { id: string; text: string; revision: number }
   unsent?: { id: string; text: string }
   ref?: string
   suggestion?: Suggestion
@@ -63,7 +63,7 @@ function recoverSend(s: State, uncertain = false) {
   s.pending = undefined
   // An unknown delivery must not put a duplicate back under the Enter key.
   // A newer draft, including an active IME composition, also takes precedence.
-  if (uncertain || s.editor.text || s.editor.composing) {
+  if (uncertain || s.editor.text || s.editor.composing || s.editor.revision !== pending.revision) {
     s.unsent = pending
     return
   }
@@ -335,6 +335,7 @@ export class Chat {
       submitted,
       pending,
       stopVersion: source.stopVersion,
+      steerVersion: source.steerVersion,
       conversationRef,
     }
     if (!conversation) {
@@ -373,12 +374,13 @@ export class Chat {
     if (conversationRef) s.ref = [id, view.tabId, view.paneId, conversationRef].join('/')
     s.taskId = source.taskId
     s.version = complete?.version
-    if (s.pending && source.unconfirmed === s.pending.id) recoverSend(s, true)
-    if (s.pending && submitted === s.pending.id) {
+    const received = (id: string) => submitted === id || source.received?.includes(id)
+    if (s.pending && received(s.pending.id)) {
       s.pending = undefined
       clear(s)
     }
-    if (s.unsent && submitted === s.unsent.id) s.unsent = undefined
+    if (s.pending && source.unconfirmed === s.pending.id) recoverSend(s, true)
+    if (s.unsent && received(s.unsent.id)) s.unsent = undefined
     if (s.evidence && s.version && (s.suggestion || s.previous || s.resume)) {
       // A removed or temporarily unavailable Task invalidates its predictions.
       // Keep the chat, its draft and the active editor available.
@@ -504,8 +506,8 @@ export class Chat {
       throw new Error('입력을 확인해 주세요. 명령은 터미널에서 실행해 주세요.')
     }
     const sendId = randomUUID()
-    s.pending = { id: sendId, text }
     s.editor = afterSend(s.editor)
+    s.pending = { id: sendId, text, revision: s.editor.revision }
     invalidate(s)
     try {
       await this.client.request('chat.send', {
@@ -514,11 +516,13 @@ export class Chat {
         conversation: s.token,
         sendId,
         text,
+        ...(edit.steerVersion !== undefined ? { steerVersion: edit.steerVersion } : {}),
       })
     } catch (error) {
-      const unknown = error instanceof LostServerReply
+      const unknown = error instanceof LostServerReply || (error instanceof Error && error.message === uncertainDelivery)
+      if (s.pending?.id !== sendId && !s.unsent && this.states.get(edit.sessionId) === s) return
       if (s.pending?.id === sendId) recoverSend(s, unknown)
-      if (unknown) throw new Error('전송 결과를 확인하지 못했어요. 다시 보내기 전에 터미널을 확인해 주세요.')
+      if (unknown) throw new Error(uncertainDelivery)
       throw error
     } finally {
       this.changed(edit.sessionId)

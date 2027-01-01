@@ -8,6 +8,7 @@ import { basename, delimiter, dirname, isAbsolute, resolve } from 'node:path'
 import { spawn, type IPty } from 'node-pty'
 import type { AgentIdentity, Attachment, ReplaySize, TerminalSession, WaitKind } from '../shared/types'
 import { conversationKey } from '../runtime/conversation-store'
+import type { CodexEvent } from '../runtime/codex-live'
 import type { CodexInvocation, ServerEvent } from '../shared/protocol'
 import { CodexResume, CodexSwitch } from './codex-resume'
 import { AgentActivity, screenCue, titleCue } from './agent-activity'
@@ -143,7 +144,11 @@ export class SessionManager {
     private readonly onVerified?: (id: string, target?: RestoreTarget) => void,
     private readonly onInput?: (id: string, submitted: boolean) => void,
     private readonly beforeCleanExit?: (paneId: string) => void,
-    private readonly onAgentExit?: (id: string) => void) {}
+    private readonly onAgentExit?: (id: string) => void,
+    private readonly managed?: {
+      hasParent: (workerId: string) => boolean
+      review: (id: string, taskId: string, prompt: string) => Promise<void>
+    }) {}
 
   restoring(id: string) {
     return this.sessions.get(id)?.restoring
@@ -281,6 +286,12 @@ export class SessionManager {
     if (previous) this.onAgentExit?.(session.info.id)
   }
 
+  codexEvent(id: string, event: CodexEvent) {
+    const session = this.sessions.get(id)
+    if (!session?.managed?.active || session.managed.suspended || session.agent !== 'codex') return
+    return session.activity?.live(event)
+  }
+
   agentSignal(id: string, signal: Parameters<AgentActivity['signal']>[0], kind?: WaitKind) {
     const session = this.sessions.get(id)
     if (!session) return
@@ -330,7 +341,7 @@ export class SessionManager {
             session.shellActivity.observe(session.sequence, current)
             continue
           }
-          if (!session.activity.reporting) {
+          if (!session.managed && !session.activity.reporting) {
             session.activity.observe(session.sequence, current, titleCue(agent, session.screen.title()))
           }
           const { codexResume, restoring, info } = session
@@ -370,7 +381,9 @@ export class SessionManager {
     delete env.MUNNI_CODEX_PURPOSE
     delete env.MUNNI_CODEX_GROUP
     // Default cutover belongs to the final compatibility phase.
-    if (env.MUNNI_CODEX_MANAGED === '1') env.MUNNI_CODEX_LAUNCH = randomUUID()
+    // A Claude or --no-daemon parent has no App Server to join.
+    const legacyWorker = worker && taskId && this.managed && !this.managed.hasParent(taskId)
+    if (env.MUNNI_CODEX_MANAGED === '1' && !legacyWorker) env.MUNNI_CODEX_LAUNCH = randomUUID()
     else delete env.MUNNI_CODEX_LAUNCH
     // Launchers such as Codex disable color for their own output. Each new
     // interactive PTY should start in truecolor and honor its shell's settings.
@@ -429,7 +442,7 @@ export class SessionManager {
         this.track(session, agent)
         this.emit({ event: 'layout.changed' })
       }
-      session.activity?.report(status, kind)
+      if (!session.managed) session.activity?.report(status, kind)
     }
     pty.onData(data => {
       if (!data || info.processStatus !== 'running' || !this.sessions.has(id)) return
@@ -523,6 +536,10 @@ export class SessionManager {
     const { info, screen, activity } = session
     if (session.managed?.suspended || (!info.quick && provider !== 'codex') || this.foreground(id) !== provider || session.agent !== provider || !activity ||
         session.restoring || session.quickResume || info.cols * info.rows > 50000) return 'unavailable'
+    if (session.managed && activity.reporting) {
+      if (session.draftInput || session.composing?.size) return 'unavailable'
+      return activity.state === 'idle' ? 'ready' : activity.state
+    }
     const frame = screen.frame()
     const cue = titleCue(provider, screen.title()) ?? screenCue(frame, 'composer')
     if (activity.state === 'waiting' || cue === 'waiting') return 'waiting'
@@ -548,6 +565,12 @@ export class SessionManager {
       throw new Error(`Implementation request already sent. Wait for the ${recipient} agent to respond.`)
     }
     if (session.draftInput || session.composing?.size) throw new Error(`Finish the current input in the ${recipient} terminal first.`)
+    if (session.managed) {
+      if (!this.managed || recipient !== 'main' || implementation ||
+          !['ready', 'done', 'error'].includes(this.quickState(id, 'codex')))
+        throw new Error('Verify the managed conversation before sending.')
+      return this.managed.review(id, taskId, prompt)
+    }
     this.write(id, '\x1b[200~' + prompt + '\x1b[201~\r')
     // Only legacy agents use a synthetic submit to track worker dispatch.
     if (recipient === 'worker' && !session.activity?.reporting) session.activity?.signal('submit')
@@ -574,6 +597,8 @@ export class SessionManager {
     const { agent, activity } = session
     if (session.managed?.suspended || !agent || !activity || session.restoring || session.draftInput || session.composing?.size ||
         info.cols * info.rows > 50000) return
+    // Inbox routes managed nudges through the verified plan author directly.
+    if (session.managed) return
     if (activity.settling) return 'settling'
     // Even a reported idle state doesn't prove that it is safe to paste text.
     // Require the visible composer before sending an automatic wake.
@@ -612,8 +637,8 @@ export class SessionManager {
       if (data.endsWith('\r') || data === '\x03' || data === '\x15') session.draftInput = false
       else if (typed && !retry) session.draftInput = true
     }
-    if (session.activity) session.activity.input(data)
-    else session.shellActivity.input(data)
+    if (!session.activity) session.shellActivity.input(data)
+    else if (!session.managed) session.activity.input(data)
     if (typed) {
       if (submitted) session.firstInput = false
       this.onInput?.(id, submitted)

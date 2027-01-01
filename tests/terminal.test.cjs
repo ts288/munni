@@ -15,7 +15,9 @@ const { cellWidth, cellHeight } = require('../dist/runtime/shared/terminal-metri
 const { Screens } = require('../dist/runtime/main/screens')
 const { ServerClient } = require('../dist/runtime/main/server-client')
 const { createLinkedTask, linkTask } = require('../dist/runtime/shared/task-link')
-const { request } = require('../dist/runtime/cli/common')
+const { request: cliRequest } = require('../dist/runtime/cli/common')
+const { desktopMethods } = require('../dist/runtime/shared/protocol')
+
 const { layoutCommand } = require('../dist/runtime/cli/layout')
 const { sessionCommand } = require('../dist/runtime/cli/session')
 const { inboxCommand } = require('../dist/runtime/cli/inbox')
@@ -23,10 +25,39 @@ const { taskCommand } = require('../dist/runtime/cli/task')
 const { planCommand } = require('../dist/runtime/cli/plan')
 const { sessionStart } = require('../dist/runtime/cli/resume')
 
+// Simulated user actions use the same handshake as the Electron main process.
+// Real CLI commands and negative checks stay on the unprivileged connection.
+async function request(method, params) {
+  if (!desktopMethods.has(method) && !(method === 'layout.snapshot' && params.watch) &&
+      !['session.read', 'session.write', 'session.rename', 'session.kill'].includes(method))
+    return cliRequest(method, params)
+  const client = new ServerClient(() => {}, () => {})
+  try {
+    await client.connect(true)
+    return await client.request(method, params)
+  } finally { client.dispose() }
+}
+
+async function desktopSocket() {
+  const socket = await runtime.connectSocket()
+  const desktop = JSON.parse(readFileSync(runtime.runtimePaths().socket + '.desktop', 'utf8'))
+  await new Promise(resolve => {
+    readMessages(socket, message => { if (message.id === 0 && message.ok) resolve() })
+    sendMessage(socket, { id: 0, method: 'server.info', params: { desktop } })
+  })
+  return socket
+}
+
 // Keep the real framing, handshake, handlers and stores. No user socket or login shell.
 function fixture(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'munni-service-')))
-  let service = createTerminalServer(dir)
+  const start = () => {
+    const service = createTerminalServer(dir)
+    service.server.address = () => join(dir, 'test.sock')
+    service.server.emit('listening')
+    return service
+  }
+  let service = start()
   const shells = []
   t.mock.method(pty, 'spawn', (_, args, options) => {
     const shell = {
@@ -49,7 +80,7 @@ function fixture(t) {
   const warnings = []
   t.mock.method(console, 'log', line => output.push(line))
   t.mock.method(console, 'error', line => warnings.push(line))
-  const keys = ['MUNNI_SESSION_ID', 'MUNNI_PANE_ID', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID']
+  const keys = ['MUNNI_SESSION_ID', 'MUNNI_PANE_ID', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID', 'MUNNI_CODEX_GROUP']
   const original = { ...process.env }
   for (const key of keys) delete process.env[key]
   t.after(() => {
@@ -66,9 +97,9 @@ function fixture(t) {
       for (const shell of shells) shell.exit({ exitCode: 0 })
     })
     try { service.shutdown() } finally { stop.mock.restore() }
-    service = createTerminalServer(dir)
+    service = start()
   }
-  return { dir, shells, warnings, restart, last: () => JSON.parse(output.at(-1)) }
+  return { dir, shells, warnings, restart, service, last: () => JSON.parse(output.at(-1)) }
 }
 
 test('reopening during passive reconnect starts one replacement only if the server is still absent', async t => {
@@ -265,7 +296,7 @@ test('agent detection follows the foreground job across changes and stops when t
   shells[0].output('codex and claude')
   shells[1].process = '/opt/bin/codex'
   shells[2].process = 'node'
-  const socket = await runtime.connectSocket()
+  const socket = await desktopSocket()
   t.after(() => socket.destroy())
   const events = []
   readMessages(socket, message => events.push(message))
@@ -1699,6 +1730,7 @@ test('CLI and RPC reject missing or stale revisions and retain test plans', asyn
 test('concurrent send --enter commands submit one complete message each', async t => {
   const { shells, dir } = fixture(t)
   const { sessionId } = await request('tab.create', { cwd: dir })
+  process.env.MUNNI_SESSION_ID = sessionId
   await Promise.all([
     sessionCommand('send', [sessionId, '--enter', 'one']),
     sessionCommand('send', [sessionId, '--paste', '--enter', 'two\nlines']),
@@ -2066,7 +2098,7 @@ test('Codex reports idle before its startup spinner and owns status through hook
   const pane = await request('tab.create', { cwd: dir })
   const shell = shells[0]
   shell.process = 'codex'
-  const socket = await runtime.connectSocket()
+  const socket = await desktopSocket()
   t.after(() => socket.destroy())
   const changes = []
   readMessages(socket, event => { if (event.event === 'agent.state') changes.push(event.state) })
@@ -2164,7 +2196,7 @@ test('dispatch reserves a reporting worker without inferring a running state fro
 test('agent hooks send only state changes for the bound conversation and acknowledge the exact completion', async t => {
   const { dir, shells } = fixture(t)
   const pane = await request('tab.create', { cwd: dir })
-  const socket = await runtime.connectSocket()
+  const socket = await desktopSocket()
   t.after(() => socket.destroy())
   const changes = []
   readMessages(socket, event => { if (event.event === 'agent.state') changes.push(event) })
@@ -2277,7 +2309,7 @@ test('Codex OSC activity supersedes stale permission signals and old forms witho
   const pane = await request('tab.create', { cwd: dir })
   shells[0].process = 'codex'
   await hook(pane, 'codex', 'moving', 'startup')
-  const socket = await runtime.connectSocket()
+  const socket = await desktopSocket()
   t.after(() => socket.destroy())
   const changes = []
   readMessages(socket, event => { if (event.event === 'agent.state') changes.push(event) })
@@ -3740,7 +3772,7 @@ test('implementation delivery refreshes Context, persists through progress and e
   assert.equal((await show()).cursor, before)
   shells[0].process = 'codex'
   await request('layout.snapshot', {})
-  const socket = await runtime.connectSocket()
+  const socket = await desktopSocket()
   t.after(() => socket.destroy())
   const changes = []
   readMessages(socket, event => { if (event.event === 'work.changed') changes.push(event.taskId) })
@@ -4361,4 +4393,251 @@ test('a previously missing turn that predates a chat send cannot confirm it', as
   turns.unshift(turn('current', Math.floor(Date.now() / 1000)))
   await request('agent.signal', { ...agent, signal: 'stop', turnId: 'current' })
   assert.equal((await read()).submitted, 'new')
+})
+
+// Keep the actual terminal server, App Server sockets, launch reservations,
+// AgentLinks and stores. Control only the provider's responses and timing.
+async function boundary(t) {
+  const { randomUUID } = require('node:crypto')
+  const { CodexLive } = require('../dist/runtime/runtime/codex-live')
+  const { CodexAppError } = require('../dist/runtime/runtime/codex-app')
+  const { dir, service, shells } = fixture(t)
+  const original = process.env.MUNNI_CODEX_MANAGED
+  process.env.MUNNI_CODEX_MANAGED = '1'
+  const sockets = []
+  const events = []
+  const desktop = new ServerClient(() => {}, event => events.push(event))
+  t.after(async () => {
+    if (original === undefined) delete process.env.MUNNI_CODEX_MANAGED
+    else process.env.MUNNI_CODEX_MANAGED = original
+    desktop.dispose()
+    for (const socket of sockets) socket.destroy()
+    await service.codex.stop()
+  })
+  await desktop.connect(true)
+  const spawn = require('node:child_process').spawn
+  const markers = new Map()
+  const executable = join(__dirname, 'helpers/codex-app-server.cjs')
+  t.mock.method(require('node:child_process'), 'spawn', (file, args, options) => {
+    assert.equal(file, executable)
+    markers.set(args[2], options.env.MUNNI_CODEX_GROUP)
+    return spawn(file, args, options)
+  })
+  t.mock.method(runtime, 'reserveCodexSocket', () => join(mkdtempSync('/tmp/mjb-'), 'rpc'))
+  const threads = new Map()
+  const calls = []
+  const handlers = new Map()
+  t.mock.method(CodexLive.prototype, 'request', async function (method, params) {
+    calls.push({ method, params })
+    if (method === 'thread/start' || method === 'thread/resume') {
+      const id = params.threadId ?? randomUUID()
+      threads.set(id, this)
+      return { thread: { id } }
+    }
+    if (method === 'thread/turns/list') return { data: [] }
+    if (method === 'turn/steer') return { turnId: params.expectedTurnId }
+    if (method === 'turn/start') {
+      const handle = handlers.get(params.threadId)
+      if (handle) return handle(params)
+      throw new CodexAppError({ stage: 'live', reason: 'rpc' })
+    }
+    return {}
+  })
+  async function launch(pane, purpose = 'direct') {
+    const { sessionId, paneId, model, effort } = pane
+    const shell = shells.find(s => s.options.env.MUNNI_SESSION_ID === sessionId)
+    const socket = await runtime.connectSocket()
+    sockets.push(socket)
+    const params = { sessionId, paneId, model, effort, executable, purpose, mode: 'start',
+      roots: [], cwd: dir, path: process.env.PATH, capability: shell.options.env.MUNNI_CODEX_LAUNCH }
+    const { threadId, remote } = await new Promise((resolve, reject) => {
+      readMessages(socket, reply => {
+        if (reply.id === 1) reply.ok ? resolve(reply.result) : reject(new Error(reply.error))
+      })
+      sendMessage(socket, { id: 1, method: 'codex.launch', params })
+    })
+    shell.output('\x1b[2J\x1b[H› Type a message')
+    const agent = { provider: 'codex', conversationId: threadId }
+    const source = { ...pane, agent, groupId: markers.get(remote) }
+    const event = (method, fields, id) => threads.get(threadId).onEvent({ method, id, params: { threadId, ...fields } })
+    const turn = (status, id = 'shared') => event(status === 'inProgress' ? 'turn/started' : 'turn/completed',
+      { turn: { id, status, items: [] } })
+    const close = async () => {
+      socket.destroy()
+      for (let i = 0; i < 100 && service.codex.session(sessionId); i++) await delay(2)
+      assert.equal(service.codex.session(sessionId), undefined)
+    }
+    return { ...pane, agent, source, threadId, remote, shell, turn, event, close }
+  }
+  async function plan(title, beside) {
+    const { id: taskId } = await request('task.create', { title, projectId: dir })
+    const pane = beside
+      ? await request('pane.split', { target: { paneId: beside.paneId }, direction: 'right', taskId, cwd: dir })
+      : await request('tab.create', { taskId, cwd: dir })
+    const main = await launch(pane)
+    const link = { ...pane, agent: main.agent }
+    const input = { goal: title, approach: 'verify', tests: [], phases: [
+      { id: 'phase-one', title: 'worker', summary: 'verify', dependsOn: [], commitIds: ['one'],
+        execution: { model: 'gpt-6.3-astra', effort: 'high', reason: 'check' } },
+    ], prs: [{ id: 'work', title, purpose: 'verify', scope: 'assigned', commits: [
+      { id: 'one', message: 'test', purpose: 'check', changes: ['verify'], plannedFiles: ['a.ts'] },
+    ] }] }
+    const draft = await request('plan.update', { taskId, link, plan: input })
+    const saved = await request('plan.confirmAssigned', { taskId, revision: draft.revision })
+    const target = { taskId, revision: saved.revision, planId: saved.id, sessionId: pane.sessionId }
+    const assignment = { taskId, revision: saved.revision, workerId: saved.phases[0].taskId, link }
+    const worker = await launch(await request('plan.launch', assignment), 'worker')
+    assert.equal(worker.remote, main.remote)
+    const receipt = async () => (await request('work.show', { taskId })).nodes.find(n => n.id === taskId).implementation
+    const dispatch = () => request('plan.dispatch', { ...assignment, sessionId: worker.sessionId })
+    return { main, worker, pane, target, receipt, dispatch }
+  }
+  const a = await plan('A')
+  const b = await plan('B', a.pane)
+  assert.equal(a.worker.tabId, b.worker.tabId)
+  assert.notEqual(a.main.remote, b.main.remote)
+  return { a, b, launch, events, calls, desktop, handlers, shells }
+}
+
+test('u-boundary: replacing the author before acceptance and rejecting another plan leave no delivery', { timeout: 15000 }, async t => {
+  const { a, b, desktop, launch, handlers, shells } = await boundary(t)
+  const started = Promise.withResolvers()
+  const reply = Promise.withResolvers()
+  handlers.set(a.main.threadId, () => { started.resolve(); return reply.promise })
+  const pending = desktop.request('plan.implementAssigned', a.target)
+  await started.promise
+  assert.equal(await a.receipt(), undefined)
+  await assert.rejects(desktop.request('plan.implement', b.target), /unavailable/)
+  assert.equal(await b.receipt(), undefined)
+  await a.main.close()
+  const replacement = await launch(a.pane)
+  assert.notEqual(replacement.threadId, a.main.threadId)
+  reply.resolve({ turn: { id: 'shared', status: 'inProgress' } })
+  await assert.rejects(pending)
+  a.main.turn('inProgress')
+  a.main.turn('completed')
+  assert.equal(await a.receipt(), undefined)
+  const state = (await desktop.request('layout.snapshot', {})).sessions.find(s => s.id === replacement.sessionId)
+  assert.equal(state.agentState, 'idle')
+  handlers.set(b.main.threadId, () => ({ turn: { id: 'shared' } }))
+  await desktop.request('plan.implement', b.target)
+  assert.equal((await b.receipt()).sessionId, b.main.sessionId)
+  assert.ok(shells.every(shell => !shell.writes.length))
+})
+
+test('u-boundary: two plans isolate worker input, approval waits, late hooks and duplicate completion', { timeout: 15000 }, async t => {
+  const { a, b, desktop, handlers, events, calls } = await boundary(t)
+  const { RequestStore } = require('../dist/runtime/server/request-store')
+  const finish = t.mock.method(RequestStore.prototype, 'finish')
+  const started = Promise.withResolvers()
+  const accepted = Promise.withResolvers()
+  handlers.set(a.worker.threadId, () => { started.resolve(); return accepted.promise })
+  let delivered = false
+  const dispatch = a.dispatch().then(result => { delivered = true; return result })
+  await started.promise
+  await request('session.list')
+  assert.equal(delivered, false)
+  accepted.resolve({ turn: { id: 'shared' } })
+  assert.equal((await dispatch).turnId, 'shared')
+  const state = async pane => (await desktop.request('layout.snapshot', {})).sessions.find(s => s.id === pane.sessionId).agentState
+  const control = (from, to) => ({ sessionId: to.sessionId, source: from.source, fromSessionId: from.sessionId })
+  const target = control(a.main, b.worker)
+  for (const method of ['session.read', 'session.write', 'session.rename', 'session.kill']) {
+    for (const from of [a.main, a.worker]) {
+      await assert.rejects(cliRequest(method, { ...control(from, b.worker), name: 'wrong', data: 'wrong\r' }), /assigned workers/)
+    }
+    await assert.rejects(cliRequest(method, { sessionId: b.worker.sessionId, data: 'unknown' }), /calling terminal/)
+  }
+  await assert.rejects(cliRequest('server.info', { desktop: b.worker.sessionId }), /Invalid desktop/)
+  await assert.rejects(cliRequest('layout.snapshot', { watch: true }), /unavailable/)
+  await assert.rejects(cliRequest('plan.implement', a.target), /unavailable/)
+  await assert.rejects(cliRequest('session.attach', target), /unavailable/)
+  await assert.rejects(cliRequest('chat.stop', { ...b.worker.source, main: true }), /unavailable/)
+  await assert.rejects(cliRequest('session.write', { ...target, fromSessionId: b.main.sessionId }), /calling terminal/)
+  await assert.rejects(cliRequest('session.read', { ...target, source: { ...a.main.source, groupId: b.main.source.groupId } }))
+  await assert.rejects(cliRequest('session.write', { ...control(a.worker, a.main), data: 'report' }), /inbox send/)
+  assert.match(await cliRequest('session.read', control(a.main, a.worker)), /Type a message/)
+  const bChat = await desktop.request('chat.read', { ...b.worker.source, main: true })
+  await assert.rejects(desktop.request('chat.send', {
+    ...b.worker.source, main: true, conversation: bChat.conversation, text: 'reject',
+  }), /거절/)
+  assert.deepEqual(b.worker.shell.writes, [])
+  await desktop.request('session.write', { sessionId: b.worker.sessionId, data: 'user\r' })
+  assert.deepEqual(b.worker.shell.writes, ['user\r'])
+  for (const worker of [a.worker, b.worker]) {
+    worker.turn('inProgress')
+    worker.event('item/commandExecution/requestApproval', { turnId: 'shared' }, 1)
+    assert.equal(await state(worker), 'waiting')
+  }
+  a.worker.event('serverRequest/resolved', { requestId: 1 })
+  assert.equal(await state(a.worker), 'running')
+  assert.equal(await state(b.worker), 'waiting')
+  await cliRequest('session.write', { ...control(a.main, a.worker), data: 'follow up\r' })
+  const steer = calls.filter(call => call.method === 'turn/steer')
+  assert.equal(steer.length, 1)
+  assert.equal(steer[0].params.threadId, a.worker.threadId)
+  assert.equal(steer[0].params.expectedTurnId, 'shared')
+  assert.deepEqual(a.worker.shell.writes, [])
+  a.worker.turn('completed')
+  a.worker.turn('completed')
+  a.worker.turn('inProgress')
+  a.worker.shell.output('\x1b]7501;state=working:app=codex\x1b\\')
+  await cliRequest('agent.signal', { ...a.worker.source, ...a.worker.agent, turnId: 'shared', signal: 'permission' })
+  assert.equal(await state(a.worker), 'done')
+  assert.equal(events.filter(e => e.event === 'agent.state' && e.sessionId === a.worker.sessionId && e.state === 'done').length, 1)
+  assert.ok(events.some(e => e.event === 'quick.changed' && e.sessionId === a.worker.sessionId))
+  a.worker.turn('inProgress', 'next')
+  a.worker.turn('completed')
+  await cliRequest('agent.signal', { ...a.worker.source, ...a.worker.agent, turnId: 'shared', signal: 'stop' })
+  assert.equal(await state(a.worker), 'running')
+  assert.equal(finish.mock.calls.filter(c => c.arguments[0] === a.worker.sessionId).length, 1)
+  await desktop.request('session.write', { sessionId: a.worker.sessionId, data: '/resume\r' })
+  await assert.rejects(cliRequest('session.read', control(a.main, a.worker)))
+  await assert.rejects(cliRequest('session.write', { ...control(a.main, a.worker), data: 'stale\r' }))
+  assert.deepEqual(a.worker.shell.writes, ['/resume\r'])
+  assert.equal(await state(b.worker), 'waiting')
+})
+
+test('u-boundary: shutdown saves the latest foreground links once before PTY exits', async t => {
+  const { dir, shells, restart } = await workspaceFixture(t)
+  const split = () => JSON.parse(readFileSync(join(dir, 'layout.json'), 'utf8')).tabs[0].pages[0]
+  assert.equal(split().second.agent.conversationId, 'thread-a')
+  const save = t.mock.method(require('../dist/runtime/runtime/layout-store'), 'saveLayout')
+  shells[0].process = 'zsh'
+  restart()
+  assert.equal(save.mock.callCount(), 1)
+  assert.equal(split().second.agent, undefined)
+  assert.equal(split().first.agent.conversationId, 'thread-b')
+})
+
+test('u-boundary: shutdown preserves a replaced layout with duplicate tabs after restart', async t => {
+  const { dir, shells, restart } = fixture(t)
+  await request('tab.create', { cwd: dir })
+  restart()
+  const file = join(dir, 'layout.json')
+  const saved = JSON.parse(readFileSync(file, 'utf8'))
+  saved.tabs.push(saved.tabs[0])
+  const invalid = JSON.stringify(saved)
+  writeFileSync(file + '.new', invalid)
+  require('node:fs').renameSync(file + '.new', file)
+  const count = shells.length
+  restart()
+  assert.equal(readFileSync(file, 'utf8'), invalid)
+  assert.equal(shells.length, count)
+  assert.deepEqual(await request('layout.snapshot', {}), { sessions: [], tabs: [] })
+})
+
+test('u-boundary: pruning on shutdown preserves a future layout for recovery on the next edit', async t => {
+  const { dir, shells, restart } = await workspaceFixture(t)
+  const file = join(dir, 'layout.json')
+  const future = '{"version":99,"tabs":[]}\n'
+  writeFileSync(file, future)
+  shells[0].process = 'zsh'
+  const count = shells.length
+  restart()
+  assert.equal(readFileSync(file, 'utf8'), future)
+  assert.equal(shells.length, count)
+  await request('tab.create', { cwd: dir })
+  const backups = readdirSync(dir).filter(name => name.startsWith('layout-recovery-'))
+  assert.deepEqual(backups.map(name => readFileSync(join(dir, name), 'utf8')), [future])
 })

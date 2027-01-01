@@ -157,3 +157,88 @@ test('Codex local transcript is never used even on restore', () => {
   const data = rows.map(payload => JSON.stringify({ type: 'event_msg', payload })).join('\n')
   assert.deepEqual(parseTranscript('codex', data), [])
 })
+
+test('u-stop: a stale stop or steer cannot target the next turn, even with the same terminal version', async t => {
+  const { QuickChat } = require('../dist/runtime/server/quick-chat')
+  const { Chat } = require('../dist/runtime/main/chat')
+  const pane = { sessionId: 's', tabId: 't', paneId: 'p', mode: 'chat' }
+  const member = { sessionId: 's', threadId: 'thread' }
+  const agent = { ...pane, provider: 'codex', conversationId: member.threadId }
+  let notify, focused = 'main', typing = false, suspended = false
+  const calls = []
+  const runtime = {
+    session: () => member,
+    subscribe(owner, handler) { notify = handler; return () => {} },
+    async request(owner, method, params) {
+      assert.equal(owner, member)
+      if (method === 'thread/turns/list') return { data: [] }
+      calls.push([method, params])
+      if (method === 'turn/steer') return { turnId: params.expectedTurnId }
+      assert.equal(method, 'turn/interrupt')
+    },
+  }
+  const server = new QuickChat({
+    info: () => ({ quick: true, processStatus: 'running' }), foreground: () => 'codex',
+    quickStart() {}, quickState: () => 'running', stopVersion: () => typing ? undefined : 7,
+    codexSuspended: () => suspended, write() { assert.fail('PTY fallback') },
+  }, { current: () => pane }, { caller: () => agent }, () => {}, runtime)
+  const chat = new Chat({
+    async request(method, params) {
+      if (method === 'chat.read') return server.show(params, params.main)
+      if (method === 'chat.stop') return server.stop(params, params.main)
+      assert.equal(method, 'chat.send')
+      return server.send(params, params.main)
+    },
+  }, () => ({}), name => focused === name, () => {})
+  t.after(() => { chat.dispose(); server.dispose() })
+  const read = () => chat.read(focused, pane)
+  const edit = c => ({ ...pane, lease: c.lease, conversation: c.conversation, editor: c.editor })
+  const event = (id, status) => notify({
+    method: status === 'inProgress' ? 'turn/started' : 'turn/completed',
+    params: { threadId: member.threadId, turn: { id, status, items: [] } },
+  })
+  server.bind(agent)
+  chat.view('main', pane)
+  event('a', 'inProgress')
+  const a = await read()
+  assert.equal(typeof a.stopVersion, 'number')
+  event('a', 'completed')
+  event('b', 'inProgress')
+  event('a', 'completed')
+  await assert.rejects(chat.stop('main', edit(a), a.stopVersion), /정지할 수 없어요/)
+  const b = await read()
+  assert.notEqual(b.stopVersion, a.stopVersion)
+  await assert.rejects(async () => server.send({ ...edit(b), text: 'old', steerVersion: a.steerVersion }))
+  await assert.rejects(async () => server.send({ ...edit(b), text: 'implicit' }))
+  typing = true
+  await assert.rejects(chat.stop('main', edit(b), b.stopVersion))
+  await assert.rejects(async () => server.send({ ...edit(b), text: '보류', steerVersion: b.steerVersion }))
+  typing = false
+  focused = 'quick'
+  chat.view('quick', pane)
+  const next = await read()
+  await assert.rejects(chat.stop('main', edit(b), b.stopVersion), /활성 입력창/)
+  assert.equal(calls.length, 0)
+  chat.edit('quick', { ...edit(next), editor: { ...next.editor, text: '추가' } })
+  const ready = await read()
+  await chat.send('quick', { ...edit(ready), steerVersion: ready.steerVersion })
+  assert.equal(calls[0][0], 'turn/steer')
+  const params = calls[0][1]
+  assert.equal(params.expectedTurnId, 'b')
+  assert.equal(params.input[0].text, '추가')
+  notify({ method: 'item/completed', params: { threadId: 'thread', turnId: 'b',
+    item: { id: 'follow', type: 'userMessage', clientId: params.clientUserMessageId, content: params.input } } })
+  const after = await read()
+  assert.equal(after.pending, false)
+  assert.equal(after.stopVersion, b.stopVersion)
+  await chat.stop('quick', edit(after), after.stopVersion)
+  await assert.rejects(chat.stop('quick', edit(after), after.stopVersion))
+  event('b', 'interrupted')
+  assert.equal((await read()).stopVersion, undefined)
+  event('c', 'inProgress')
+  const latest = await read()
+  suspended = true
+  await assert.rejects(chat.stop('quick', edit(latest), latest.stopVersion))
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[1], ['turn/interrupt', { turnId: 'b' }])
+})

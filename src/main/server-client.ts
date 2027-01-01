@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
 import type { Socket } from 'node:net'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -97,7 +97,11 @@ export class ServerClient {
           else pending.reject(new Error(frame.error))
         })
         try {
-          const info = await this.request('server.info', undefined).catch(error => {
+          // Older terminal servers have no desktop capability file.
+          let desktop: string | undefined
+          try { desktop = JSON.parse(readFileSync(paths.socket + '.desktop', 'utf8')) }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+          const info = await this.request('server.info', desktop ? { desktop } : undefined).catch(error => {
             // Servers predating the handshake need the same recovery instructions.
             if (error.message === 'Unknown terminal server method') return undefined
             throw error

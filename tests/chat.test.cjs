@@ -729,3 +729,128 @@ test('a failed background validation cannot invalidate a newer visible answer', 
   await f.leave()
   assert.equal(f.calls[0]?.lastTurnId, 'new-turn')
 })
+
+test('u-send: reconcile a lost runtime reply by client ID without changing the next edit', async t => {
+  const { QuickChat } = require('../dist/runtime/server/quick-chat')
+  const member = { sessionId: view.sessionId, threadId: 'thread', generation: 1 }
+  const agent = { ...view, provider: 'codex', conversationId: member.threadId }
+  const sent = [], lost = Promise.withResolvers(), reconcile = Promise.withResolvers()
+  const baseline = turn('baseline', '이전 질문', '이전 답변')
+  let notify, draft = false, reads = 0
+  const runtime = {
+    session: () => member,
+    subscribe(owner, listener) {
+      assert.equal(owner, member)
+      notify = listener
+      return () => {}
+    },
+    async request(owner, method, params) {
+      assert.equal(owner, member)
+      if (method === 'thread/turns/list') return ++reads === 1 ? { data: [baseline] } : reconcile.promise
+      assert.equal(method, 'turn/start')
+      sent.push(params)
+      return sent.length === 1 ? lost.promise : { turn: { id: 'second', status: 'inProgress', items: [] } }
+    },
+  }
+  const sessions = {
+    info: () => ({ quick: true, processStatus: 'running' }), foreground: () => 'codex',
+    quickState: () => draft ? 'unavailable' : 'ready', quickStart() {}, codexSuspended: () => false,
+    write() { assert.fail('must not paste into PTY') },
+  }
+  const server = new QuickChat(sessions, { current: () => view }, { caller: () => agent },
+    id => chat.historyChanged(id), runtime)
+  const chat = new Chat({
+    async request(method, params) {
+      if (method === 'chat.read') return server.show(params, params.main, params.recover)
+      assert.equal(method, 'chat.send')
+      return server.send(params, params.main)
+    },
+  }, () => ({}), () => true, () => {}, () => {})
+  t.after(() => { chat.dispose(); server.dispose() })
+  const read = () => chat.read('main', view)
+  const edit = (c, text) => ({ ...view, conversation: c.conversation, lease: c.lease,
+    editor: { ...c.editor, text, start: text.length, end: text.length } })
+  server.bind(agent)
+  await delay(0)
+  chat.view('main', view)
+  const text = '동일한 질문'
+  chat.edit('main', edit(await read(), text))
+  const sending = chat.send('main', edit(await read(), text))
+  chat.view('main', other)
+  chat.view('main', view)
+  assert.equal((await read()).pendingText, text)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].input[0].text, text)
+  assert.ok(sent[0].clientUserMessageId)
+  lost.reject(new Error('transport lost'))
+  await assert.rejects(sending, /확인하지 못했어요/)
+  const uncertain = await read()
+  assert.equal(uncertain.unsentText, text)
+  assert.equal(uncertain.editor.text, '')
+  chat.edit('main', edit(uncertain, '새로운 초안'))
+  const first = turn('first', text, '첫 답변')
+  first.items[0].clientId = sent[0].clientUserMessageId
+  const event = result => notify({ method: 'turn/completed', params: { threadId: member.threadId, turn: result } })
+  const tui = turn('tui', text, '터미널에서 입력')
+  event(tui)
+  assert.equal((await read()).unsentText, text, 'same text in another turn cannot acknowledge this send')
+  reconcile.resolve({ data: [tui, first, baseline] })
+  await delay(0)
+  const confirmed = await read()
+  assert.equal(confirmed.editor.text, '새로운 초안')
+  assert.equal(confirmed.unsentText, undefined)
+  assert.equal(confirmed.pending, false)
+  assert.equal(sent.length, 1)
+  chat.edit('main', edit(confirmed, text))
+  await chat.send('main', edit(await read(), text))
+  assert.notEqual(sent[1].clientUserMessageId, sent[0].clientUserMessageId)
+  event(first)
+  assert.equal((await read()).pendingText, text)
+  const second = turn('second', text, '두 번째 답변')
+  second.items[0].clientId = sent[1].clientUserMessageId
+  event(second)
+  const done = await read()
+  assert.equal(done.pending, false)
+  assert.deepEqual(done.messages.filter(m => m.role === 'user').map(m => m.turnId), ['baseline', 'first', 'tui', 'second'])
+  chat.edit('main', edit(done, '터미널 보호'))
+  draft = true
+  await assert.rejects(chat.send('main', edit(await read(), '터미널 보호')), /입력할 수 없는/)
+  assert.equal((await read()).editor.text, '터미널 보호')
+  assert.equal(sent.length, 2)
+  assert.equal(reads, 2)
+})
+
+test('u-history: switching chats restores the visible item when an older page moves it', t => {
+  require('./helpers/register-renderer.cjs')
+  const previous = { window: global.window, CSS: global.CSS }
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete global[key]
+      else global[key] = value
+    }
+  })
+  global.window = { munni: {} }
+  global.CSS = { escape: key => key }
+  const { rememberPosition, restorePosition } = require('../src/renderer/QuickChat')
+  const viewport = (offset, top) => {
+    const item = {
+      getAttribute: () => 'turn/item',
+      getBoundingClientRect: () => ({ top: offset - el.scrollTop, bottom: offset + 80 - el.scrollTop }),
+    }
+    const el = {
+      scrollTop: top, clientHeight: 240, scrollHeight: 900,
+      getBoundingClientRect: () => ({ top: 0 }),
+      querySelector: selector => selector === '.chat-column' ? { children: [item] }
+        : selector === '[data-chat-item="turn/item"]' ? item : null,
+    }
+    return el
+  }
+  rememberPosition('main', viewport(200, 220))
+  rememberPosition('worker', viewport(50, 60))
+  const main = viewport(500, 0)
+  restorePosition('main', main)
+  assert.equal(main.scrollTop, 520)
+  const worker = viewport(50, 0)
+  restorePosition('worker', worker)
+  assert.equal(worker.scrollTop, 60)
+})

@@ -3,19 +3,23 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { taskLabel, terminalPanes } from '../shared/layout'
+import { taskLabel } from '../shared/layout'
 import type { AgentIdentity, TaskChoice, TerminalSession, WorkspaceResult } from '../shared/types'
 import type { AgentLinks } from './agent-links'
 import { conversationKey, type ConversationStore } from '../runtime/conversation-store'
 import { writeJson } from '../runtime/json-file'
 import type { Layout } from './layout'
-import { restoreTab, saveTab, validateTab, type SavedTab, type SavedTerminal } from '../runtime/layout-store'
+import { restoreTab, savedTerminals, saveTab, validateTab, type SavedTab, type SavedTerminal } from '../runtime/layout-store'
 import { nextNumberedName, usableDirectory, type SessionManager } from './session-manager'
 import type { TaskStore } from './task-store'
 
 // Closed workspaces are reopened only by an explicit selection. layout.json
 // remains the list of visible workspaces to restore on a server restart.
 export class Workspaces {
+  // Only a running PTY can outlive its closed view. Keep the lookup out of
+  // the archive so a new shell can never inherit a previous session's ID.
+  private readonly detached = new WeakMap<TerminalSession, { tabId: string; roots: Set<string> }>()
+
   constructor(private directory: string, private layout: Layout, private sessions: SessionManager,
     private tasks: TaskStore, private agents: AgentLinks, private conversations: ConversationStore,
     private requests: RequestStore) {}
@@ -70,7 +74,7 @@ export class Workspaces {
       if (!/^history-[0-9a-f-]{36}\.json$/i.test(file)) continue
       const id = file.slice(0, -5)
       try {
-        const tab = this.read(id)
+        const tab = this.read(id)?.tab
         if (tab && tab.pages.length && id === 'history-' + tab.id) yield { id, tab, updatedAt: statSync(this.file(id)).mtimeMs }
       } catch { /* A damaged layout must not hide other saved workspaces. */ }
     }
@@ -81,14 +85,39 @@ export class Workspaces {
     const tab = tabs.find(t => t.id === tabId)
     if (!tab) throw new Error('Workspace no longer exists')
     const byId = new Map(sessions.map(s => [s.id, s]))
-    const firstTask = tab.taskId ?? tab.pages.flatMap(p => [...terminalPanes(p)])
-      .map(p => byId.get(p.sessionId)?.taskId ?? this.agents.restoring(p.sessionId)?.taskId).find(Boolean)
-    const task = this.layout.rootTask(firstTask)
-    const history = 'history-' + tabId
-    if (!task && !this.requests.hasHistory(tabId)) return
-    const root = task ?? history
-    const saved = saveTab(tab, byId, (id, taskId) => this.agents.capture(id, taskId))
-    if (saved.pages.length) writeJson(this.file(root), { version: 1, root, tab: saved })
+    const saved = saveTab(tab, byId, (id, taskId) => ({
+      ...this.agents.capture(id, taskId),
+      inherited: this.layout.inheritsTask(id) ? true : undefined,
+    }))
+    const roots = new Set<string>()
+    for (const pane of savedTerminals(saved.pages)) {
+      const root = this.layout.rootTask(pane.taskId)
+      if (root) roots.add(root)
+    }
+    if (saved.pages.length && !roots.size && this.requests.hasHistory(tabId)) roots.add('history-' + tabId)
+    const shared = 'workspace-' + tabId
+    const previous = this.record(shared)
+    if (roots.size === 1) {
+      const root = [...roots][0]
+      writeJson(this.file(root), { version: 2, root, tab: saved })
+    } else if (roots.size > 1) {
+      // One shared layout. Closing another workspace can supersede just one
+      // of its plan lookups without overwriting the other plan's copy.
+      writeJson(this.file(shared), { version: 2, roots: [...roots], tab: saved })
+      for (const root of roots) writeJson(this.file(root), { version: 2, root, workspaceId: tabId })
+    }
+    // Do not resurrect a detached plan from an older multi-root snapshot.
+    if (previous?.version === 2 && previous.tab?.id === tabId && Array.isArray(previous.roots)) {
+      for (const root of previous.roots) {
+        if (typeof root !== 'string' || roots.has(root)) continue
+        const link = this.record(root)
+        if (link?.version === 2 && link.root === root && link.workspaceId === tabId) this.remove(root)
+      }
+      if (roots.size <= 1) this.remove(shared)
+    }
+    for (const pane of this.layout.listPanes(tabId)) {
+      if (!pane.taskId) this.detached.set(this.sessions.info(pane.sessionId), { tabId, roots })
+    }
   }
 
   // The last pane can also be closed directly from the terminal tab strip.
@@ -99,20 +128,21 @@ export class Workspaces {
 
   openSession(sessionId: string, tabId?: string) {
     const pane = this.layout.current(sessionId)
-    if (!pane.tabId && !pane.taskId) {
-      // A Task-less workspace owns its recording setting and board by tab ID.
-      // Recover only an exact saved pane, never another tab with the same cwd.
-      const contains = (page: SavedTab['pages'][number]): boolean => page.kind === 'terminal'
-        ? page.id === pane.paneId
-        : contains(page.first) || contains(page.second)
-      for (const { id, tab } of this.savedHistories()) {
-        if (!tab.pages.some(contains)) continue
-        const restored = this.open(id)
-        return this.layout.openSession(sessionId, restored.tabId)
+    const taskId = pane.taskId ?? this.agents.restoring(sessionId)?.taskId
+    if (!pane.tabId && !taskId) {
+      // A quick session or plain shell can belong to a shared workspace too.
+      const saved = this.detached.get(this.sessions.info(sessionId))
+      if (saved) {
+        for (const root of saved.roots) {
+          const tab = this.read(root)?.tab
+          if (tab?.id !== saved.tabId || ![...savedTerminals(tab.pages)].some(p => p.id === pane.paneId)) continue
+          const restored = this.open(root)
+          return this.layout.openSession(sessionId, restored.tabId)
+        }
       }
     }
-    if (!pane.tabId && pane.taskId) {
-      const root = this.layout.rootTask(pane.taskId)!
+    if (!pane.tabId && taskId) {
+      const root = this.layout.rootTask(taskId)!
       const open = this.openTabs().get(root)
       if (!open) {
         // Selecting a detached agent must not strand its sibling terminals.
@@ -124,6 +154,29 @@ export class Workspaces {
     return this.layout.openSession(sessionId, tabId)
   }
 
+  // A pending PTY is reserved by conversation, not by provider, Task or
+  // cwd. AgentLinks.lookup also rechecks managed leases and suspension.
+  private existing(agent: AgentIdentity, taskId?: string) {
+    const paired = this.agents.lookup(agent)
+    if (paired) {
+      if (paired.taskId !== (taskId ?? null)) throw new Error('다른 작업에서 이미 사용 중인 대화예요.')
+      return paired
+    }
+    const key = conversationKey(agent)
+    const pending = this.sessions.list().filter(session => {
+      if (session.processStatus !== 'running') return false
+      const target = this.sessions.restoring(session.id)
+      const resume = target?.agent ?? this.sessions.quickResume(session.id)
+      if (!resume || conversationKey(resume) !== key) return false
+      if (target?.taskId !== taskId || this.sessions.codexSuspended(session.id)) {
+        throw new Error('연결 중인 대화의 작업을 확인해 주세요.')
+      }
+      return true
+    })
+    if (pending.length > 1) throw new Error('연결 중인 터미널이 여러 개예요. Agents에서 선택해 주세요.')
+    if (pending.length) return this.layout.current(pending[0].id)
+  }
+
   reconnectTask(taskId: string, tabId: string) {
     const root = this.layout.rootTask(taskId)
     const tab = this.layout.listTabs().find(t => t.tabId === tabId)
@@ -131,19 +184,16 @@ export class Workspaces {
       throw new Error('현재 워크스페이스에 연결된 작업을 선택해 주세요.')
     }
     const links = this.conversations.forTask(taskId)
+    const existing = links.map(agent => this.existing(agent, taskId)).filter(p => p !== undefined)
+    if (existing.length === 1) return this.openSession(existing[0].sessionId, tabId)
     if (links.length !== 1) throw new Error('저장된 대화를 하나로 확인할 수 없어요. 터미널에서 /resume으로 선택해 주세요.')
     const { provider, conversationId } = links[0]
     const agent = { provider, conversationId }
-    const paired = this.agents.lookup(agent)
-    if (paired) {
-      if (paired.taskId !== taskId) throw new Error('다른 작업에서 이미 사용 중인 대화예요.')
-      return this.openSession(paired.sessionId, tabId)
+    if (!this.conversations.canResume(agent, taskId) || this.sessions.list().some(s =>
+      s.processStatus === 'running' && s.taskId === taskId &&
+      (this.sessions.managedCodex(s.id) || this.sessions.foreground(s.id)))) {
+      throw new Error('대화 연결을 확인할 수 없어요. Agents에서 터미널을 확인해 주세요.')
     }
-    // The CLI can still be starting up when another window requests the same Task.
-    const live = this.sessions.list().filter(s => s.processStatus === 'running' &&
-      (this.agents.restoring(s.id)?.taskId === taskId || (s.taskId === taskId && this.sessions.foreground(s.id))))
-    if (live.length > 1) throw new Error('연결된 터미널이 여러 개예요. Agents에서 선택해 주세요.')
-    if (live.length) return this.openSession(live[0].id, tabId)
     return this.layout.addPage(tabId, {}, { taskId, agent })
   }
 
@@ -151,16 +201,37 @@ export class Workspaces {
     rmSync(this.file(taskId), { force: true })
   }
 
-  private read(root: string): SavedTab | undefined {
-    let data
-    try { data = JSON.parse(readFileSync(this.file(root), 'utf8')) }
+  private record(root: string) {
+    try { return JSON.parse(readFileSync(this.file(root), 'utf8')) }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
       throw error
     }
-    if (data?.version !== 1 || data.root !== root) throw new Error('Invalid workspace record')
+  }
+
+  private read(root: string): { tab: SavedTab; roots: Set<string> } | undefined {
+    const data = this.record(root)
+    if (data === undefined) return
+    if (![1, 2].includes(data?.version) || data.root !== root) throw new Error('Invalid workspace record')
+    if (data.version === 2 && data.workspaceId !== undefined) {
+      const id = data.workspaceId
+      if (typeof id !== 'string' || !/^[\da-f-]{36}$/i.test(id)) throw new Error('Invalid workspace ID')
+      const shared = this.record('workspace-' + id)
+      if (shared?.version !== 2 || shared.tab?.id !== id || !Array.isArray(shared.roots) ||
+          !shared.roots.includes(root)) throw new Error('Invalid shared workspace')
+      validateTab(shared.tab)
+      const roots = new Set([root])
+      for (const other of shared.roots) {
+        if (other === root || typeof other !== 'string' || !this.tasks.has(other)) continue
+        const link = this.record(other)
+        if (link?.version === 2 && link.root === other && link.workspaceId === id) roots.add(other)
+      }
+      return { tab: shared.tab, roots }
+    }
+    // Legacy files may contain unrelated panes. Only their named root was
+    // authorized for restore, regardless of what appears inside the tree.
     validateTab(data.tab)
-    return data.tab
+    return { tab: data.tab, roots: new Set([root]) }
   }
 
   // Tasks predating workspace snapshots can have an exact conversation link
@@ -169,9 +240,10 @@ export class Workspaces {
     const main = this.tasks.show(root)
     const pages: SavedTerminal[] = []
     const family = [main, ...this.tasks.list().filter(t => t.parentTaskId && this.layout.rootTask(t.id) === root)]
-    const reserved = live.filter(s => family.some(t => t.id === s.taskId))
+    const taskOf = (s: TerminalSession) => s.taskId ?? this.agents.restoring(s.id)?.taskId
+    const reserved = live.filter(s => family.some(t => t.id === taskOf(s)))
     for (const task of family) {
-      const sessions = live.filter(s => s.taskId === task.id)
+      const sessions = reserved.filter(s => taskOf(s) === task.id)
       for (const session of sessions) {
         pages.push({ kind: 'terminal', id: session.paneId, taskId: task.id, name: session.name, cwd: session.initialCwd })
       }
@@ -195,67 +267,75 @@ export class Workspaces {
   open(taskId: string): WorkspaceResult {
     const history = /^history-[0-9a-f-]{36}$/i.test(taskId)
     const root = history ? taskId : this.layout.rootTask(this.tasks.get(taskId).id)!
-    const open = history ? this.layout.listTabs().find(t => root === 'history-' + t.tabId)?.tabId : this.openTabs().get(root)
+    const openTabs = this.openTabs()
+    const open = history ? this.layout.listTabs().find(t => root === 'history-' + t.tabId)?.tabId : openTabs.get(root)
     if (open) return { tabId: open, restored: false, warnings: [] }
 
     const warnings: string[] = []
     const sessions = this.sessions.list()
     const running = sessions.filter(s => s.processStatus === 'running')
     let saved: SavedTab | undefined
-    try { saved = this.read(root) }
-    catch {
+    let roots = new Set([root])
+    try {
+      const record = this.read(root)
+      if (record) {
+        saved = record.tab
+        roots = record.roots
+      }
+    } catch {
       // A damaged record must never become a request to launch other conversations.
       warnings.push('Could not read the saved workspace. Only the Task was opened.')
       saved = { id: randomUUID(), name: 'Workspace', pages: [] }
     }
     if (history && (!saved || root !== 'history-' + saved.id)) throw new Error('Saved workspace is unavailable')
     saved ??= this.fromTasks(root, running, warnings)
-    if (this.layout.listTabs().some(t => t.tabId === saved.id)) saved.id = randomUUID()
+    if (this.layout.listTabs().some(t => t.tabId === saved.id)) {
+      return { tabId: saved.id, restored: false, warnings: ['Check the existing workspace before reconnecting this Task.'] }
+    }
     const claimed = new Set<string>()
     const attached = new Set<string>()
-    let hasTask = false
+    let hasRoot = false
     const additional: SavedTerminal[] = []
     const start = (pane: SavedTerminal) => {
       const id = pane.taskId
-      if (id && (!this.tasks.has(id) || this.layout.rootTask(id) !== root)) return
+      if (id && !this.tasks.has(id)) return
+      const family = this.layout.rootTask(id)
+      if (family && (!roots.has(family) || openTabs.has(family))) return
       const match = running.find(s => s.paneId === pane.id)
       if (match && ((match.taskId ?? this.agents.restoring(match.id)?.taskId) !== id || this.layout.current(match.id).tabId || attached.has(match.id))) return
-      let resume: AgentIdentity | undefined
-      if (id && pane.agent) {
+      let resume: SavedTerminal['agent']
+      let existing: ReturnType<Workspaces['existing']>
+      if (pane.agent && (id || pane.quick)) {
         const key = conversationKey(pane.agent)
         try {
-          if (this.conversations.get(key)?.taskId === id && !claimed.has(key)) {
+          const valid = id ? this.conversations.canResume(pane.agent, id) : !this.conversations.get(key)
+          if (!valid) warnings.push('Check the saved conversation for ' + pane.name + ' before resuming.')
+          else if (!claimed.has(key)) {
             claimed.add(key)
+            existing = this.existing(pane.agent, id)
             resume = pane.agent
           }
         } catch { warnings.push('Conversation links unavailable. Skipped resume for ' + pane.name) }
       }
-      if (!id && pane.quick && pane.agent && !match) {
-        const key = conversationKey(pane.agent)
-        if (!claimed.has(key) && !this.conversations.get(key)) {
-          claimed.add(key)
-          resume = pane.agent
-        }
-      }
       if (match) {
         // Keep even an idle shell. If its agent ended meanwhile, resume in
         // another fresh PTY so input can never land in a running program.
-        if (resume && !this.agents.restoring(match.id) && !this.sessions.foreground(match.id)) {
+        if (resume && existing?.sessionId !== match.id && !this.sessions.foreground(match.id) &&
+            !this.sessions.managedCodex(match.id) && !this.sessions.restoring(match.id) && !this.sessions.quickResume(match.id)) {
           claimed.delete(conversationKey(resume))
           additional.push({ ...pane, id: randomUUID(), name: pane.name.slice(0, 110) + ' · resume' })
+        } else if (resume && !existing) {
+          warnings.push('Check the active terminal for ' + pane.name + ' before resuming.')
         }
         attached.add(match.id)
-        if (id) hasTask = true
+        if (family === root) hasRoot = true
         return { kind: 'terminal' as const, id: match.paneId, sessionId: match.id }
       }
-      if (resume) {
-        const paired = this.agents.lookup(resume)
-        if (paired) {
-          if (paired.tabId || paired.taskId !== id || attached.has(paired.sessionId)) return
-          attached.add(paired.sessionId)
-          if (id) hasTask = true
-          return { kind: 'terminal' as const, id: paired.paneId, sessionId: paired.sessionId }
-        }
+      if (existing) {
+        if (existing.tabId || attached.has(existing.sessionId)) return
+        attached.add(existing.sessionId)
+        if (family === root) hasRoot = true
+        return { kind: 'terminal' as const, id: existing.paneId, sessionId: existing.sessionId }
       }
       const taskDir = id ? this.tasks.show(id).effectiveWorkingDirectory : undefined
       const dir = resume ? pane.agent?.cwd ?? taskDir ?? pane.cwd : pane.cwd
@@ -271,15 +351,16 @@ export class Workspaces {
         this.sessions.create({ sessionId, paneId, tabId: saved.id, taskId: id ?? null },
           () => this.layout.killSession(sessionId), cwd, pane.name, resume && id ? { agent: resume, taskId: id } : undefined,
           undefined, pane.quick ? { resume: id ? undefined : resume } : undefined)
+        if (id && pane.inherited && !resume) this.layout.inheritTask(sessionId)
       } catch (error) {
         warnings.push(pane.name + ' could not start. ' + (error as Error).message)
         return
       }
-      if (id) hasTask = true
+      if (family === root) hasRoot = true
       return { kind: 'terminal' as const, id: paneId, sessionId }
     }
     let tab = restoreTab(saved, start)
-    if (!hasTask && !history) {
+    if (!hasRoot && !history) {
       const task = this.tasks.show(root)
       const leaf = start({ kind: 'terminal', id: randomUUID(), name: '1', taskId: root, cwd: task.effectiveWorkingDirectory })
       if (leaf) {

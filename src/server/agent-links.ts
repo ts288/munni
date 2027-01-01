@@ -8,6 +8,11 @@ import type { RestoreTarget, SavedAgent } from '../runtime/layout-store'
 import type { SessionManager } from './session-manager'
 import type { TaskStore } from './task-store'
 
+export type SessionSource = Pick<PaneLink, 'sessionId' | 'paneId' | 'agent'> & {
+  taskId: string | null
+  groupId?: string
+}
+
 type LiveAgent = SavedAgent & { sessionId: string }
 
 // A live caller is tied to a running PTY. Its saved Task belongs to the
@@ -191,6 +196,40 @@ export class AgentLinks {
     const agent = link?.agent ?? current
     if (agent && target !== undefined) this.checkTarget(agent, target)
     return agent
+  }
+
+  // For CLI requests only. The transport must independently verify the
+  // managed group marker. GUI attachment/input does not impersonate a CLI.
+  checkControl(source: SessionSource, targetId: string,
+    matchesGroup: (threadId: string, marker?: string) => boolean) {
+    const { sessionId, paneId, agent, taskId } = source
+    const from = this.sessions.info(sessionId)
+    if (from.processStatus !== 'running' || from.paneId !== paneId || (from.taskId ?? null) !== taskId)
+      throw new Error('The calling terminal or Task changed.')
+    const caller = this.caller(sessionId, source, taskId)
+    const member = this.codex?.session(sessionId)
+    if (!caller && !source.groupId && !this.sessions.foreground(sessionId) && !member) return // ordinary shell
+    if (!caller || (source.groupId && !member) || (member && (!agent || !source.groupId ||
+        !this.sessions.managedCodex(sessionId) || !this.owns(caller, sessionId) ||
+        !matchesGroup(caller.conversationId, source.groupId))))
+      throw new Error('Verify the calling conversation before controlling a terminal.')
+    if (sessionId === targetId) return
+    const target = this.sessions.info(targetId)
+    if (!taskId || !target.taskId || target.processStatus !== 'running')
+      throw new Error('Select a live terminal assigned to this plan.')
+    if (this.tasks.get(taskId).parentTaskId === target.taskId)
+      throw new Error('Use munni inbox send to report to a parent Task.')
+    if (this.tasks.get(target.taskId).parentTaskId !== taskId)
+      throw new Error('An agent can only control its own assigned workers.')
+    const other = this.codex?.session(targetId)
+    if (!member && !other && !this.sessions.managedCodex(targetId)) return
+    const recipient = this.caller(targetId)
+    if (!member || !other || !recipient || member.groupId !== other.groupId ||
+        member.generation !== other.generation || this.codex?.task(member) !== taskId ||
+        !this.owns(recipient, targetId) || !this.sessions.managedCodex(targetId) ||
+        this.store.get(conversationKey(recipient))?.taskId !== target.taskId)
+      throw new Error('The worker conversation or execution group changed.')
+    return { member, worker: other }
   }
 
   checkTarget(agent: AgentIdentity, target: string | null) {

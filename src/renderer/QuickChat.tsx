@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { TerminalSession } from '../shared/types'
-import { afterSend } from '../shared/quick'
+import { afterSend, uncertainDelivery } from '../shared/quick'
 import type { ChatEdit, ChatSnapshot, ChatView, Editor, QuickMessage } from '../shared/quick'
 import { Icon } from './icons'
 
@@ -13,7 +13,7 @@ const { quick } = window.munni
 type ReadingPosition = { top: number; anchor?: { key: string; offset: number } }
 const positions = new Map<string, ReadingPosition>()
 
-function rememberPosition(token: string, el: HTMLElement) {
+export function rememberPosition(token: string, el: HTMLElement) {
   if (!el.clientHeight) return
   const position: ReadingPosition = { top: el.scrollTop }
   // Older messages can drop out of the bounded history while the tab is away.
@@ -30,6 +30,16 @@ function rememberPosition(token: string, el: HTMLElement) {
   positions.delete(token)
   positions.set(token, position)
   if (positions.size > 128) positions.delete(positions.keys().next().value!)
+}
+
+export function restorePosition(positionKey: string, el: HTMLElement) {
+  const saved = positions.get(positionKey)
+  const anchor = saved?.anchor
+  const item = anchor && el.querySelector(`[data-chat-item="${CSS.escape(anchor.key)}"]`)
+  el.scrollTop = item
+    ? el.scrollTop + item.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset
+    : saved?.top ?? el.scrollHeight
+  rememberPosition(positionKey, el)
 }
 
 function itemKey(message: QuickMessage) {
@@ -182,6 +192,8 @@ export function QuickChat({
         const snapshot = await quick.read(view, recover)
         if (disposed || seq !== n) return
         setError('')
+        if (!snapshot.pending && !snapshot.unsentText)
+          setSendError(error => error === uncertainDelivery ? '' : error)
         const prev = current.current
         if (prev?.conversation !== snapshot.conversation) {
           setUndo(undefined)
@@ -215,6 +227,7 @@ export function QuickChat({
 
   const version = chat?.complete?.version
   const token = chat?.conversation
+  const positionKey = chat?.conversationRef ? sessionId + '/' + chat.conversationRef : token
   useEffect(() => {
     if (terminal && active && version) refreshFrame?.(version)
   }, [version, active, terminal, refreshFrame])
@@ -263,6 +276,7 @@ export function QuickChat({
   // The IME's current syllable is already visible text. Guard Enter during
   // composition, but let a pointer click commit the syllable and send it.
   const canSend = editable && ready && !chat?.pending && !!text.trim()
+  const canSteer = editable && chat?.steerVersion !== undefined && !chat.pending && !!text.trim()
   const running = chat?.state === 'running' || (ready && chat?.pending)
   const stopping = stopRequested !== undefined && (chat?.stopVersion === undefined || stopRequested === chat.stopVersion)
   const canStop = editable && chat?.stopVersion !== undefined && !stopping
@@ -291,15 +305,9 @@ export function QuickChat({
   const hasHistory = !!(chat?.messages.length || chat?.pendingText)
   useLayoutEffect(() => {
     const el = history.current
-    if (!el || !token || !hasHistory) return
-    const saved = positions.get(token)
-    const anchor = saved?.anchor
-    const item = anchor && el.querySelector(`[data-chat-item="${CSS.escape(anchor.key)}"]`)
-    el.scrollTop = item
-      ? el.scrollTop + item.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset
-      : saved?.top ?? el.scrollHeight
-    rememberPosition(token, el)
-  }, [token, terminal, hasHistory])
+    if (!el || !positionKey || !hasHistory) return
+    restorePosition(positionKey, el)
+  }, [positionKey, terminal, hasHistory])
   useLayoutEffect(() => {
     if (!showSent.current) return
     showSent.current = false
@@ -375,7 +383,8 @@ export function QuickChat({
   }
   async function stop() {
     const c = current.current
-    if (!canStop || c?.stopVersion === undefined || busy.current) return
+    if (!canStop || c?.stopVersion === undefined || busy.current ||
+        c.stopVersion !== chat?.stopVersion || c.conversation !== chat.conversation) return
     busy.current = true
     setStopRequested(c.stopVersion)
     setSendError('')
@@ -390,9 +399,10 @@ export function QuickChat({
       reload((n) => n + 1)
     }
   }
-  async function submit(hide: boolean) {
+  async function submit(hide: boolean, steerVersion?: number) {
     const c = current.current
-    if (!c || !canSend || busy.current || composing.current) return
+    if (!c || busy.current || composing.current || c.conversation !== chat?.conversation) return
+    if (steerVersion === undefined ? !canSend : !canSteer || c.steerVersion !== steerVersion) return
     busy.current = true
     setSendError('')
     setUndo(undefined)
@@ -403,13 +413,14 @@ export function QuickChat({
     }
     update(optimistic)
     try {
-      await quick.send(request(c))
+      await quick.send({ ...request(c), steerVersion })
       if (hide && quick.isWindow) window.close()
       else input.current?.focus()
     } catch (reason) {
       // Validation can fail before main advances the editor revision.
-      if (current.current === optimistic) update(c)
-      setSendError(String(reason).split('Error: ').at(-1) || '메시지를 보내지 못했어요.')
+      const message = String(reason).split('Error: ').at(-1)
+      if (current.current === optimistic && message !== uncertainDelivery) update(c)
+      setSendError(message || '메시지를 보내지 못했어요.')
     } finally {
       busy.current = false
       reload((n) => n + 1)
@@ -427,7 +438,7 @@ export function QuickChat({
         aria-label="대화"
         ref={history}
         onScroll={(event) => {
-          if (token && hasHistory) rememberPosition(token, event.currentTarget)
+          if (positionKey && hasHistory) rememberPosition(positionKey, event.currentTarget)
         }}
       >
         <div className="chat-column">
@@ -571,7 +582,11 @@ export function QuickChat({
           )}
         </div>
         <div className="chat-hints">
-          {ghost ? (
+          {chat?.steerVersion !== undefined ? (
+            <button type="button" disabled={!canSteer} onClick={event => {
+              if (event.detail < 2) void submit(false, chat.steerVersion)
+            }}>추가 지시 보내기</button>
+          ) : ghost ? (
             <>
               <button onClick={accept} title={suggestion?.intent}>
                 Tab 수락

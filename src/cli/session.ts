@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from 'node:util'
-import { activitySessionId } from './caller'
+import { agentIdentity, currentPane } from './caller'
 import { boolean, maxInput, parse, pathOption, readInput, request, string, UsageError } from './common'
 
 const usage = {
@@ -26,6 +26,19 @@ function recentOutput(history: string, lines: number, raw: boolean) {
   let start = Math.max(0, bytes.length - 64 * 1024)
   while ((bytes[start] & 0xc0) === 0x80) start++
   return bytes.toString('utf8', start)
+}
+
+// Resolve the same live conversation for reads, input and termination.
+// Keep fromSessionId for older servers' child-to-parent input guard.
+async function source() {
+  const agent = agentIdentity()
+  const { MUNNI_SESSION_ID, MUNNI_PANE_ID, MUNNI_CODEX_GROUP: groupId,
+    CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID } = process.env
+  if (!agent && (groupId || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID))
+    throw new UsageError('Cannot identify the calling agent.')
+  if (!agent && !MUNNI_SESSION_ID && !MUNNI_PANE_ID) return {}
+  const { sessionId, paneId, taskId } = await currentPane()
+  return { fromSessionId: sessionId, source: { sessionId, paneId, taskId, agent, groupId } }
 }
 
 export async function sessionCommand(command: string | undefined, rest: string[]) {
@@ -76,31 +89,31 @@ export async function sessionCommand(command: string | undefined, rest: string[]
       break
     }
     case 'rename':
-      await request('session.rename', { sessionId, name: argument })
+      await request('session.rename', { sessionId, name: argument, ...await source() })
       break
     case 'send': {
       const input = values.stdin ? await readInput() : argument
       if (Buffer.byteLength(input) > maxInput) throw new UsageError('Input exceeds 512 KiB')
       const data = values.paste ? `\x1b[200~${input}\x1b[201~` : input
-      await request('session.write', { sessionId, data: values.enter ? data + '\r' : data, fromSessionId: await activitySessionId() })
+      await request('session.write', { sessionId, data: values.enter ? data + '\r' : data, ...await source() })
       break
     }
     case 'key': {
       const data = keys.get(argument.toLowerCase())
       if (!data) throw new UsageError(`Unsupported key: ${argument}`)
-      await request('session.write', { sessionId, data, fromSessionId: await activitySessionId() })
+      await request('session.write', { sessionId, data, ...await source() })
       break
     }
     case 'read': {
       const count = (values.lines as string | undefined) ?? '100'
       const lines = Number(count)
       if (!/^\d+$/.test(count) || lines < 1 || lines > 1000) throw new UsageError('--lines must be between 1 and 1000')
-      const history = await request('session.read', { sessionId })
+      const history = await request('session.read', { sessionId, ...await source() })
       process.stdout.write(recentOutput(history, lines, values.raw === true))
       break
     }
     case 'kill':
-      await request('session.kill', { sessionId })
+      await request('session.kill', { sessionId, ...await source() })
       break
   }
 }

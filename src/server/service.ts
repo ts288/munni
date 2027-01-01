@@ -7,12 +7,14 @@ import { CodexAppError } from '../runtime/codex-app'
 import { CodexRuntime, type CodexSession } from './codex-runtime'
 import { RequestStore } from './request-store'
 import { createServer, type Socket } from 'node:net'
-import { launchWorker } from './worker-launch'
-import { constants, copyFileSync, realpathSync } from 'node:fs'
+import { cancelWorkerLaunch, launchWorker, workerOwner } from './worker-launch'
+import { constants, copyFileSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { buildVersion, readMessages, sendMessage } from '../runtime/socket'
-import { protocolVersion, type CodexInvocation, type Request, type ServerEvent } from '../shared/protocol'
+import { writeJson } from '../runtime/json-file'
+import type { CodexEvent } from '../runtime/codex-live'
+import { desktopMethods, protocolVersion, type CodexInvocation, type Request, type ServerEvent } from '../shared/protocol'
 import type { Activity } from '../shared/work'
 import type { AgentIdentity, LayoutFocus } from '../shared/types'
 import { Layout } from './layout'
@@ -20,7 +22,7 @@ import { AgentLinks } from './agent-links'
 import { Workspaces } from './workspaces'
 import { conversationKey, ConversationStore } from '../runtime/conversation-store'
 import { saveLayout } from '../runtime/layout-store'
-import { requestDevFix, requestReview, requestRevision, requestImplementation } from './plan-review'
+import { PlanRouting, requestDevFix, requestReview, requestRevision, requestImplementation } from './plan-review'
 import { PlanStore } from './plan-store'
 import { SessionManager } from './session-manager'
 import { WorkStore } from './work-store'
@@ -56,6 +58,8 @@ export async function injectContext(runtime: CodexRuntime, member: CodexSession,
 
 export function createTerminalServer(dataDirectory: string) {
   const info = { protocolVersion, buildVersion, pid: process.pid, startedAt: Date.now() }
+  const desktopKey = randomUUID()
+  const desktops = new Set<Socket>()
   const clients = new Map<Socket, Set<string>>()
   const layoutViewers = new Set<Socket>()
   let stopping = false
@@ -63,6 +67,7 @@ export function createTerminalServer(dataDirectory: string) {
   const emit = (event: ServerEvent) => {
     if (!stopping) inbox?.changed(event)
     for (const [socket, attached] of clients) {
+      if (!desktops.has(socket)) continue
       if (event.event === 'session.output' && !attached.has(event.sessionId)) continue
       if (event.event === 'session.removed') attached.delete(event.sessionId)
       sendMessage(socket, event)
@@ -107,17 +112,29 @@ export function createTerminalServer(dataDirectory: string) {
     try { requests.finish(sessionId, interrupted) }
     catch (error) { console.error('Could not save request status', error) }
   }
+  const layoutPath = join(dataDirectory, 'layout.json')
+  function layoutStamp() {
+    try {
+      const file = lstatSync(layoutPath, { bigint: true, throwIfNoEntry: false })
+      if (!file) return null
+      if (!file.isFile()) return undefined
+      // Detect atomic replacement as well as edits to the same file.
+      return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(':')
+    } catch { return undefined }
+  }
+  let savedLayout = layoutStamp()
   let recoveryCopy: string | undefined
   function persistLayout() {
     try {
       // Never replace a partially loaded layout unless the original is recoverable.
       if (layout.incompleteRestore && !recoveryCopy) {
         const copy = join(dataDirectory, 'layout-recovery-' + randomUUID() + '.json')
-        copyFileSync(join(dataDirectory, 'layout.json'), copy, constants.COPYFILE_EXCL)
+        copyFileSync(layoutPath, copy, constants.COPYFILE_EXCL)
         recoveryCopy = copy
         console.warn('Saved the original workspace layout at', copy)
       }
       saveLayout(dataDirectory, layout.snapshot(), (id, taskId) => agents.capture(id, taskId))
+      savedLayout = layoutStamp()
     } catch (error) { console.error('Could not save workspace layout', error) }
   }
   function layoutEvent(event: ServerEvent) {
@@ -127,7 +144,7 @@ export function createTerminalServer(dataDirectory: string) {
         quick.remove(event.sessionId)
         endRequest(event.sessionId, true)
       }
-      if (event.event === 'agent.state' && (event.state === 'done' || event.state === 'error')) {
+      if (event.event === 'agent.state' && !sessions.managedCodex(event.sessionId) && (event.state === 'done' || event.state === 'error')) {
         endRequest(event.sessionId, event.state === 'error')
       }
     }
@@ -166,7 +183,28 @@ export function createTerminalServer(dataDirectory: string) {
     quick.remove(id)
     agents.prune()
     endRequest(id, true)
-  })
+  }, { hasParent: hasManagedParent, review: sendManagedReview })
+
+  function hasManagedParent(workerId: string): boolean {
+    const parent = tasks.get(workerId).parentTaskId
+    return !!parent && sessions.list().some(session => {
+      if (session.taskId !== parent || sessions.codexSuspended(session.id)) return false
+      const member = codex.session(session.id)
+      return member && codex.task(member) === parent
+    })
+  }
+
+  async function sendManagedReview(id: string, taskId: string, prompt: string) {
+    const plan = plans.show(taskId)
+    const member = plan && routing.main(plan, id)
+    if (!member) throw new Error('Check the original plan conversation.')
+    const reply = await codex.request(member, 'turn/start', {
+      input: [{ type: 'text', text: prompt }],
+    }, AbortSignal.timeout(3500)) as { turn?: { id?: string } }
+    if (!reply?.turn?.id || routing.main(plan, id) !== member)
+      throw new Error('Check delivery in the original conversation.')
+  }
+
   let agentTimer: NodeJS.Timeout | undefined
   function watchLayout(socket: Socket, watch: boolean) {
     if (watch) layoutViewers.add(socket)
@@ -217,8 +255,10 @@ export function createTerminalServer(dataDirectory: string) {
     for (const id of requests.activeSessions()) if (!sessions.foreground(id)) endRequest(id, true)
     layoutEvent({ event: 'layout.changed' })
   }, codex)
-  const quick = new QuickChat(sessions, layout, agents, sessionId => emit({ event: 'quick.changed', sessionId }))
-  inbox = new Inbox(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), tasks, sessions, agents)
+  const routing = new PlanRouting(plans, work, sessions, agents, codex)
+  const services = { layout, agents, sessions, tasks, plans, choices, routing }
+  const quick = new QuickChat(sessions, layout, agents, sessionId => emit({ event: 'quick.changed', sessionId }), codex)
+  inbox = new Inbox(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), tasks, sessions, agents, { plans, routing })
   const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations, requests)
   async function codexRequest(params: RequestCaller, start: RequestStart | undefined,
     agent: AgentIdentity, taskId: string | null) {
@@ -291,19 +331,13 @@ export function createTerminalServer(dataDirectory: string) {
     return requests.register(input.link.tabId, input.link.sessionId, { ...commit, ...owner })
   }
 
-  function workerOwner(taskId?: string) {
-    const parent = taskId && tasks.get(taskId).parentTaskId
-    const plan = parent && plans.show(parent)
-    const worker = plan && plan.status === 'confirmed' && plan.workers.find(w => w.taskId === taskId)
-    if (!parent || !worker || worker.dependsOn.some(id => tasks.get(id).status !== 'completed'))
-      throw new Error('Worker assignment is no longer available.')
-    const root = work.show(parent).nodes.find(node => node.id === parent)
-    const ref = root?.mainRef
-    const main = ref && sessions.list().find(s => s.taskId === parent && agents.reference(s.id, 'codex') === ref)
-    const owner = main && codex.session(main.id)
-    if (!owner || !owner.threadId) throw new Error('Open the original plan author’s Codex terminal first.')
-    codex.bindTask(owner, parent)
-    return owner
+  function liveEvent(member: CodexSession, event: CodexEvent) {
+    if (event.id === undefined && !['turn/started', 'turn/completed', 'serverRequest/resolved'].includes(event.method)) return
+    const { sessionId, threadId } = member
+    if (stopping || !threadId || codex.session(sessionId) !== member || codex.owner(threadId) !== member ||
+        sessions.codexSuspended(sessionId) || agents.caller(sessionId)?.conversationId !== threadId) return
+    const ended = sessions.codexEvent(sessionId, event)
+    if (ended && !requests.stale(sessionId, ended.turnId)) endRequest(sessionId, ended.interrupted)
   }
 
   async function launchCodex(socket: Socket, input: CodexInvocation) {
@@ -311,7 +345,9 @@ export function createTerminalServer(dataDirectory: string) {
     const { taskId, tabId } = layout.current(sessionId)
     if (!tabId || (mode !== 'start' && (!threadId || !/^[a-f0-9-]{36}$/i.test(threadId))))
       throw new Error('Select a conversation and an open Munni terminal.')
+    const inherited = (purpose === 'direct' || purpose === 'quick') && layout.inheritsTask(sessionId)
     const lease = sessions.reserveCodex(input)
+    let bound = false
     let member: CodexSession | undefined
     const close = () => {
       socket.off('close', close)
@@ -333,16 +369,25 @@ export function createTerminalServer(dataDirectory: string) {
       else delete env.CODEX_HOME
       delete env.MUNNI_CODEX_LAUNCH
       delete env.MUNNI_CODEX_PURPOSE
-      member = purpose === 'worker' ? codex.join(sessionId, workerOwner(taskId ?? undefined))
+      if (purpose === 'worker' && !taskId) throw new Error('Missing worker assignment.')
+      const parent = purpose === 'worker' && taskId ? workerOwner(services, taskId, sessionId) : undefined
+      member = parent ? codex.join(sessionId, parent)
         : codex.start(sessionId, { executable, cwd, env }, group)
       if (!hookGroups.has(member.generation)) hookGroups.set(member.generation, marker)
+      // A resume can replay outstanding requests before the open response.
+      const opening = member
+      const early: CodexEvent[] = []
+      codex.subscribe(opening, event => {
+        if (bound) liveEvent(opening, event)
+        else early.push(event)
+      })
       const remote = await member.ready
       const restore = sessions.restoring(sessionId)
       const saved = mode === 'resume' && threadId
         ? conversations.get(conversationKey({ provider: 'codex', conversationId: threadId })) : undefined
       const restored = saved && tasks.has(saved.taskId) ? saved.taskId : undefined
       if (restore && restored !== restore.taskId) throw new Error('The saved Task changed. Check the original terminal.')
-      const independent = purpose !== 'worker' && (mode === 'fork' ||
+      const independent = purpose !== 'worker' && (inherited || mode === 'fork' ||
         (mode === 'start' && taskId && conversations.forTask(taskId).length > 0))
       const params = codexThreadParams(input, tabId, restored ?? (independent ? undefined : taskId ?? undefined),
         hookGroups.get(member.generation))
@@ -366,14 +411,31 @@ export function createTerminalServer(dataDirectory: string) {
       if (socket.destroyed || codex.session(sessionId) !== member || current.taskId !== taskId ||
           current.paneId !== paneId || current.tabId !== tabId || sessions.restoring(sessionId) !== restore)
         throw new Error('The calling terminal changed during launch.')
+      if (parent && (!taskId || workerOwner(services, taskId, sessionId) !== parent))
+        throw new Error('Worker assignment changed during launch.')
+      if (saved?.mainConversationId && restored) {
+        const root = layout.rootTask(restored)
+        if (!root || conversations.codexGroup(id) !== member.groupId)
+          throw new Error('The saved worker group changed.')
+        codex.bindTask(member, root)
+      }
       lease.activate()
       if (independent && taskId) layout.assignTask(sessionId, undefined, taskId)
       agents.fromRuntime(member, agent)
+      bound = true
       if (include || mode === 'fork') conversations.includeSkills(agent, hash, false)
       quick.bind(agent)
+      const turns = (opened.thread as { turns?: { id: string; status: string }[] }).turns
+      const active = turns?.at(-1)
+      if (active?.status === 'inProgress')
+        liveEvent(member, { method: 'turn/started', params: { threadId: id, turn: active } })
+      for (const event of early) liveEvent(member, event)
+      early.length = 0
       return { remote, threadId: id }
     } catch (error) {
       close()
+      if (!bound && purpose === 'worker' && taskId && !stopping)
+        cancelWorkerLaunch(services, taskId, sessionId)
       throw error
     }
   }
@@ -390,9 +452,12 @@ export function createTerminalServer(dataDirectory: string) {
     socket.on('error', () => socket.destroy())
     socket.on('close', () => {
       composing.forEach(endComposition)
+      desktops.delete(socket)
       clients.delete(socket)
       watchLayout(socket, false)
     })
+    let initialized = false
+    let launcher = false
     readMessages(socket, message => {
       const request = message as Request
       if (!request || !Number.isSafeInteger(request.id)) {
@@ -400,10 +465,35 @@ export function createTerminalServer(dataDirectory: string) {
         return
       }
       const respond = (result?: unknown) => sendMessage(socket, { id: request.id, ok: true, result })
+      const fail = (error: unknown) => sendMessage(socket, {
+        id: request.id, ok: false, error: error instanceof Error ? error.message : String(error),
+      })
+      const complete = (result: unknown) => { void Promise.resolve(result).then(respond, fail) }
       try {
         if (stopping) throw new Error('Terminal server is stopping')
+        if (request.method === 'server.info' && request.params !== undefined) {
+          if (initialized || request.params?.desktop !== desktopKey) throw new Error('Invalid desktop connection.')
+          desktops.add(socket)
+        }
+        initialized = true
+        const desktop = desktops.has(socket)
+        if (launcher || (desktop && (request.method === 'codex.launch' || request.method === 'server.stop')) ||
+            (!desktop && (desktopMethods.has(request.method) ||
+              (request.method === 'layout.snapshot' && request.params.watch))))
+          throw new Error('Command unavailable on this connection.')
+        let worker: CodexSession | undefined
+        if (request.method === 'session.read' || request.method === 'session.write' ||
+            request.method === 'session.rename' || request.method === 'session.kill') {
+          const { sessionId, source, fromSessionId } = request.params
+          if (!desktop || source !== undefined || fromSessionId !== undefined) {
+            if (!source || !fromSessionId || fromSessionId !== source.sessionId)
+              throw new Error('Verify the calling terminal before controlling a session.')
+            worker = agents.checkControl(source, sessionId, matchesGroup)?.worker
+          }
+        }
         switch (request.method) {
           case 'codex.launch':
+            launcher = true
             return void launchCodex(socket, request.params).then(respond, error => sendMessage(socket, {
               id: request.id, ok: false, error: error instanceof Error && !(error instanceof CodexAppError)
                 ? error.message : 'Could not open the Codex conversation. Check its original terminal.',
@@ -445,19 +535,16 @@ export function createTerminalServer(dataDirectory: string) {
             return respond(quick.show(request.params, request.params.main === true, request.params.recover))
           case 'chat.send':
             sessions.refreshAgents(request.params.sessionId)
-            quick.send(request.params, request.params.main === true)
-            return respond()
+            return complete(quick.send(request.params, request.params.main === true))
           case 'chat.stop':
             sessions.refreshAgents(request.params.sessionId)
-            quick.stop(request.params, request.params.main === true)
-            return respond()
+            return complete(quick.stop(request.params, request.params.main === true))
           case 'quick.show':
             if (sessions.refreshAgents(request.params.sessionId)) emit({ event: 'layout.changed' })
             return respond(quick.show(request.params))
           case 'quick.send':
             sessions.refreshAgents(request.params.sessionId)
-            quick.send(request.params)
-            return respond()
+            return complete(quick.send(request.params))
           case 'agent.lookup': {
             const { groupId, provider, conversationId } = request.params
             if (groupId !== undefined && (provider !== 'codex' || !matchesGroup(conversationId, groupId)))
@@ -472,8 +559,12 @@ export function createTerminalServer(dataDirectory: string) {
             return respond(sessions.seen(request.params.sessionId, request.params.version))
           case 'agent.signal': {
             const { sessionId, paneId, signal } = request.params
-            if (sessions.managedCodex(sessionId) && !matchesGroup(request.params.conversationId, request.params.groupId))
+            if (sessions.managedCodex(sessionId)) {
+              // The runtime owns managed turn completion, including interrupts.
+              if (matchesGroup(request.params.conversationId, request.params.groupId) &&
+                  agents.lookup(request.params)?.sessionId === sessionId) quick.signal(request.params)
               return respond()
+            }
             if (signal === 'submit' && request.params.provider !== 'claude') return respond()
             const link = agents.lookup(request.params)
             if (link?.sessionId === sessionId && link.paneId === paneId &&
@@ -668,24 +759,33 @@ export function createTerminalServer(dataDirectory: string) {
           case 'test.record':
             return respond(observeActivity(work.record(request.params)))
           case 'plan.devFix':
-            return respond(requestDevFix(request.params, plans, tasks, sessions, dataDirectory))
+            return complete(requestDevFix(request.params, plans, tasks, sessions, dataDirectory))
           case 'plan.review':
-            return respond(requestReview(request.params, plans, tasks, sessions))
+            return complete(requestReview(request.params, plans, tasks, sessions))
           case 'plan.revise':
-            return respond(requestRevision(request.params, plans, tasks, sessions))
+            return complete(requestRevision(request.params, plans, tasks, sessions))
           case 'plan.implement':
-          case 'plan.implementAssigned':
-            requestImplementation(request.params, plans, tasks, sessions)
-            {
-              const agent = agents.caller(request.params.sessionId)
-              work.delivered(request.params, agent && createHash('sha256').update(conversationKey(agent)).digest('hex'))
-            }
-            return respond()
+          case 'plan.implementAssigned': {
+            const target = request.params
+            const member = codex.session(target.sessionId)
+            const ref = agents.reference(target.sessionId, sessions.foreground(target.sessionId))
+            const accepted = requestImplementation(target, plans, tasks, sessions, routing)
+            return complete(Promise.resolve(accepted).then(() => {
+              if (stopping || codex.session(target.sessionId) !== member ||
+                  agents.reference(target.sessionId, sessions.foreground(target.sessionId)) !== ref)
+                throw new Error('The implementation recipient changed.')
+              work.delivered(target, ref)
+            }))
+          }
           case 'plan.show':
             return respond(plans.show(request.params.taskId))
           case 'plan.dispatch':
-          case 'plan.launch':
-            return respond(launchWorker(request, { layout, agents, sessions, tasks, plans, choices }))
+          case 'plan.launch': {
+            const { link } = request.params
+            if (sessions.managedCodex(link.sessionId) && !link.agent)
+              throw new Error('Verify the calling plan author.')
+            return complete(launchWorker(request, services))
+          }
           case 'plan.tests':
             return respond(plans.show(request.params.taskId)?.tests ?? [])
           case 'plan.update': {
@@ -836,14 +936,18 @@ export function createTerminalServer(dataDirectory: string) {
             return respond()
           }
           case 'session.write': {
-            const { sessionId, data, fromSessionId } = request.params
-            if (fromSessionId && fromSessionId !== sessionId) {
-              const target = sessions.info(sessionId).taskId
-              let source = sessions.info(fromSessionId).taskId
-              while (source && target) {
-                source = tasks.get(source).parentTaskId ?? undefined
-                if (source === target) throw new Error('Use munni inbox send to report to a parent Task. Do not type into its terminal.')
-              }
+            const { sessionId, data } = request.params
+            if (worker) {
+              // Only an explicitly submitted message may steer a worker.
+              // Raw keys could answer a permission dialog or hit the next turn.
+              const pane = layout.current(sessionId)
+              if (!pane.tabId || typeof data !== 'string' || !data.endsWith('\r'))
+                throw new Error('Submit one complete follow-up or open the original terminal.')
+              const target = { sessionId, paneId: pane.paneId, tabId: pane.tabId }
+              const { conversation, state, steerVersion } = quick.show(target, true)
+              if (state === 'running' && steerVersion === undefined) throw new Error('Check the current worker turn.')
+              const text = data.slice(0, -1).replace(/^\x1b\[200~([\s\S]*)\x1b\[201~$/, '$1')
+              return complete(quick.send({ ...target, text, conversation, steerVersion }, true))
             }
             sessions.write(sessionId, data)
             return respond()
@@ -864,25 +968,39 @@ export function createTerminalServer(dataDirectory: string) {
             throw new Error('Unknown terminal server method')
         }
       } catch (error) {
-        sendMessage(socket, {
-          id: request.id, ok: false, error: error instanceof Error ? error.message : String(error),
-        })
+        fail(error)
       }
     })
   })
 
-  server.once('listening', () => quick.start())
+  server.once('listening', () => {
+    // A separate capability for Electron, never sent to renderers or copied
+    // into shell environments. Same-account file access is outside this boundary.
+    const address = server.address()
+    if (typeof address === 'string') {
+      const path = address + '.desktop'
+      writeJson(path, desktopKey)
+      server.once('close', () => {
+        try {
+          if (JSON.parse(readFileSync(path, 'utf8')) === desktopKey) unlinkSync(path)
+        } catch { /* runtime directory already removed */ }
+      })
+    }
+    quick.start()
+  })
 
   function shutdown(requester?: Socket) {
     if (stopping) return
-    // Recheck foreground agents before terminating PTYs, including when
-    // the desktop client has disconnected and its polling timer is off.
-    agents.prune()
+    // Pruning can emit layout.changed. Only the final snapshot below may
+    // save during shutdown, before the sessions and subscriptions go away.
     stopping = true
+    agents.prune()
+    if (savedLayout !== undefined && savedLayout === layoutStamp() &&
+        (!layout.incompleteRestore || recoveryCopy)) persistLayout()
     clearInterval(agentTimer)
-    void codex.stop()
     quick.dispose()
     inbox.stop()
+    void codex.stop()
     server.close()
     for (const socket of clients.keys()) {
       if (socket === requester) socket.end()

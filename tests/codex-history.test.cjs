@@ -67,20 +67,17 @@ function turn(id, text) {
   ] }
 }
 
-test('the listening terminal server owns the history process until shutdown', async t => {
+test('u-history: listening alone does not start a separate history server', async t => {
   const { children, dir } = fixture(t)
   const service = createTerminalServer(dir)
   t.after(() => service.shutdown())
   service.server.emit('listening')
-  assert.equal(children.length, 1)
-  await children[0].initialize()
-  assert.equal(children[0].cwd, dir)
-  assert.equal(children[0].stdin.destroyed, false)
+  assert.equal(children.length, 0)
   service.shutdown()
-  assert.equal(children[0].stdin.destroyed, true)
+  assert.equal(children.length, 0)
 })
 
-test('ordinary and quick windows share one connection, including paged, out-of-order and Unicode replies', async t => {
+test('u-history: ordinary and quick windows share one connection, including paged, out-of-order and Unicode replies', async t => {
   const { children } = fixture(t)
   const target = sessionId => ({ sessionId, paneId: sessionId, tabId: 'tab' })
   const caller = sessionId => ({
@@ -254,4 +251,85 @@ test('an exited server is replaced once on demand and shutdown prevents late rel
   await assert.rejects(other, e => e.diagnostic.reason === 'cancelled')
   await assert.rejects(readHistory(first, signal(), client))
   assert.equal(children.length, 2)
+})
+
+test('u-history: both views share live items through delayed pages, tab switches and replacement', async t => {
+  const { children } = fixture(t)
+  const pane = { sessionId: 's', tabId: 'tab', paneId: 'p' }
+  const agent = { ...pane, provider: 'codex', conversationId: first, source: 'resume' }
+  const sessions = {
+    info: () => ({ quick: true, processStatus: 'running' }), foreground: () => 'codex',
+    quickStart() {}, quickState: () => 'ready', codexSuspended: () => false,
+  }
+  let member = { ...pane, generation: 1, threadId: first }
+  const reads = [], listeners = [], released = []
+  const runtime = {
+    session: () => member,
+    subscribe(owner, fn) {
+      listeners.push(fn)
+      return () => released.push(owner.generation)
+    },
+    request(owner, method, params) {
+      assert.equal(method, 'thread/turns/list')
+      assert.equal(params.threadId, owner.threadId)
+      const page = Promise.withResolvers()
+      reads.push(page)
+      return page.promise
+    },
+  }
+  const chat = new QuickChat(sessions, { current: () => pane }, { caller: () => agent }, () => {}, runtime)
+  t.after(() => chat.dispose())
+  const show = main => chat.show(pane, main, true)
+  chat.bind(agent)
+  const token = show(true).conversation
+  assert.equal(show(false).conversation, token)
+  const event = (method, params, threadId = first) => listeners[0]({ method, params: { threadId, ...params } })
+  const notice = turn('notice', '내부 답변')
+  notice.items[0].content[0].text = '<munni inbox>내부 알림'
+  event('turn/completed', { turn: notice })
+  event('turn/completed', { turn: turn('elsewhere', '다른 작업자') }, second)
+  const done = turn('latest', '최종 답변')
+  const start = { ...done, status: 'inProgress', items: done.items.slice(0, 1) }
+  event('turn/started', { turn: start })
+  const item = done.items.at(-1)
+  event('item/started', { turnId: done.id, item: { ...item, text: '' } })
+  event('item/agentMessage/delta', { turnId: done.id, itemId: item.id, delta: '조각' })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  const anchor = show(false).messages.at(-1)
+  assert.equal(anchor.text, '조각')
+  assert.equal(await chat.recordingTurn('s', first), done.id)
+  event('item/completed', { turnId: done.id, item })
+  event('turn/completed', { turn: { ...done, items: [] } })
+  const version = show(true).complete.version
+  const internal = turn('hidden', '계획 답변')
+  internal.items[0].content[0].text = 'Munni 구현 위임 · test'
+  reads[0].resolve({ data: [start, notice, internal, turn('older', '이전 답변')] })
+  await flush()
+  chat.bind(agent)
+  event('turn/started', { turn: start })
+  event('item/agentMessage/delta', { turnId: done.id, itemId: item.id, delta: '중복' })
+  event('turn/completed', { turn: done })
+  chat.input('s')
+  chat.signal({ ...agent, signal: 'interrupt', turnId: 'older' })
+  for (const main of [true, false, true]) {
+    const result = show(main)
+    assert.equal(result.conversation, token)
+    assert.deepEqual(result.messages.map(m => m.text), ['질문', '이전 답변', '질문', '최종 답변'])
+    assert.equal(result.complete.version, version)
+    assert.equal(result.messages.find(m => m.turnId === anchor.turnId && m.itemId === anchor.itemId).confirmed, true)
+  }
+  assert.equal(await chat.recordingTurn('s', first), undefined)
+  assert.equal(reads.length, 1)
+  assert.equal(listeners.length, 1)
+  member = { ...member, generation: 2 }
+  chat.bind(agent)
+  assert.notEqual(show(true).conversation, token)
+  assert.deepEqual(released, [1])
+  event('turn/completed', { turn: turn('late', '늦은 이전 세대') })
+  reads[1].resolve({ data: [turn('new', '복구한 답변')] })
+  await flush()
+  assert.deepEqual(show(false).messages.map(m => m.text), ['질문', '복구한 답변'])
+  assert.equal(children.length, 0)
+  chat.dispose()
+  assert.deepEqual(released, [1, 2])
 })

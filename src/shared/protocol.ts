@@ -5,7 +5,7 @@ import type { InboxCaller, InboxPage, Report } from './inbox'
 import type { Plan, TestPlan } from './plan'
 import type { WorkerExecution } from './worker-execution'
 import type {
-  Attachment, TerminalOutput, TerminalSession, TaskCreate, TaskPatch, TaskView, TaskStatus,
+  SessionControl, Attachment, TerminalOutput, TerminalSession, TaskCreate, TaskPatch, TaskView, TaskStatus,
   LayoutSnapshot, LayoutFocus, PaneInfo, PaneLink, CurrentPane, PageTarget, PaneSplit, TabCreate, TabInfo, TerminalOptions,
   AgentSignal, AgentState, AgentIdentity, AgentStart, AgentResume, PairRequest, TaskChoice, WorkspaceResult,
 } from './types'
@@ -64,7 +64,7 @@ export interface Methods {
   'plan.implementAssigned': [import('./plan').PlanTarget, undefined]
   'plan.show': [{ taskId: string }, Plan | null]
   'plan.launch': [{ taskId: string; workerId: string; revision: number; link: PaneLink }, PaneInfo & WorkerExecution]
-  'plan.dispatch': [{ taskId: string; workerId: string; revision: number; link: PaneLink; sessionId: string }, { sessionId: string; revision: number }]
+  'plan.dispatch': [{ taskId: string; workerId: string; revision: number; link: PaneLink; sessionId: string }, { sessionId: string; revision: number; turnId?: string }]
   'plan.tests': [{ taskId: string }, TestPlan[]]
   'plan.update': [{ taskId: string; plan: unknown; reason?: string; link?: PaneLink }, Plan]
   'plan.confirm': [{ taskId: string; revision: number }, Plan]
@@ -73,14 +73,14 @@ export interface Methods {
   'plan.commitStatus': [{ taskId: string; commitId: string; status: TaskStatus; revision: number }, Plan]
   'session.list': [undefined, TerminalSession[]]
   'session.create': [TerminalOptions & { taskId?: string; openInGui?: boolean }, TerminalSession]
-  'session.rename': [{ sessionId: string; name: string }, undefined]
-  'session.read': [{ sessionId: string }, string]
+  'session.rename': [SessionControl & { name: string }, undefined]
+  'session.read': [SessionControl, string]
   'session.attach': [{ sessionId: string }, Attachment]
   'session.detach': [{ sessionId: string }, undefined]
   'session.composition': [{ sessionId: string; active: boolean }, undefined]
-  'session.write': [{ sessionId: string; data: string; fromSessionId?: string }, undefined]
+  'session.write': [SessionControl & { data: string }, undefined]
   'session.resize': [{ sessionId: string; cols: number; rows: number; width: number; height: number }, undefined]
-  'session.kill': [{ sessionId: string }, undefined]
+  'session.kill': [SessionControl, undefined]
   'layout.snapshot': [{ watch?: boolean }, LayoutSnapshot]
   'layout.openSession': [{ sessionId: string; tabId?: string }, PaneInfo]
   'layout.reconnectTask': [{ taskId: string; tabId: string }, PaneInfo]
@@ -126,9 +126,18 @@ export interface Methods {
   'task.delete': [{ taskId: string }, undefined]
   'task.attach': [{ taskId: string; sessionId: string; link?: PaneLink }, undefined]
   'task.detach': [{ taskId: string; sessionId: string }, undefined]
-  'server.info': [undefined, ServerInfo]
+  'server.info': [{ desktop: string } | undefined, ServerInfo]
   'server.stop': [undefined, undefined]
 }
+
+// The desktop authenticates its connection once. CLI methods never gain
+// desktop privileges by selecting a pane or subscribing to layout changes.
+export const desktopMethods = new Set<keyof Methods>([
+  'session.attach', 'session.detach', 'session.resize', 'session.composition',
+  'chat.read', 'chat.send', 'chat.stop', 'quick.show', 'quick.send', 'quick.create',
+  'plan.review', 'plan.revise', 'plan.devFix', 'plan.implement', 'plan.implementAssigned',
+  'agent.accept', 'agent.seen', 'page.close', 'page.rename',
+])
 
 export type Request = {
   [M in keyof Methods]: { id: number; method: M; params: Methods[M][0] }

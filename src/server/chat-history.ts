@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
 import { dirname } from 'node:path'
 import { CodexApp, CodexAppError } from '../runtime/codex-app'
+import type { CodexEvent } from '../runtime/codex-live'
 import { runtimePaths } from '../runtime/paths'
 import { internalPrompt, type QuickMessage } from '../shared/quick'
 import { recent } from './quick-transcript'
 
-type Item = { id: string; type: string; content?: { type: string; text?: string }[]; text?: string; phase?: string }
+type Item = { id: string; clientId?: string; type: string; content?: { type: string; text?: string }[]; text?: string; phase?: string }
 type Turn = { id: string; status: string; items: Item[]; startedAt?: number; completedAt?: number | null }
 const logs = new Map([
   ['commandExecution', '명령 실행'],
@@ -34,14 +35,18 @@ export function projectTurns(data: Turn[]) {
             .join('\n') ?? '',
       }))
     if (!prompts.length || prompts.some((p) => !p.text.trim() || internalPrompt(p.text))) continue
-    const group: QuickMessage[] = prompts.map((p) => ({
-      role: 'user',
-      text: p.text.slice(0, 100000),
-      turnId: turn.id,
-      itemId: p.id,
-    }))
+    // A steer can follow a partial answer within the same turn.
+    const group: QuickMessage[] = []
+    const users = new Map(prompts.map(p => [p.id, p]))
     const counts = new Map<string, number>()
     for (const i of items) {
+      const p = users.get(i.id)
+      if (p) group.push({
+        role: 'user',
+        text: p.text.slice(0, 100000),
+        turnId: turn.id,
+        itemId: p.id,
+      })
       const label = logs.get(i.type)
       if (label) counts.set(label, (counts.get(label) ?? 0) + 1)
       if (i.type !== 'agentMessage' || !i.text?.trim() || !['partial_answer', 'final_answer'].includes(i.phase ?? ''))
@@ -90,10 +95,6 @@ export class HistoryClient {
     return this.app
   }
 
-  async start() {
-    await this.connect().ready
-  }
-
   list(params: object, signal: AbortSignal) {
     signal.throwIfAborted()
     return this.connect().request('thread/turns/list', params, signal)
@@ -108,29 +109,138 @@ export class HistoryClient {
 export async function readHistory(threadId: string, signal: AbortSignal, client: HistoryClient, latestOnly = false) {
   if (!/^[a-f0-9-]{36}$/i.test(threadId)) throw new CodexAppError({ stage: 'validate', reason: 'invalid-thread' })
 
+  const turns = await readTurns(threadId, signal, client.list.bind(client), latestOnly)
+  try {
+    return projectTurns(turns)
+  } catch {
+    throw new CodexAppError({ stage: 'project', reason: 'invalid-turns', turns: turns.length })
+  }
+}
+
+export async function readTurns(threadId: string, signal: AbortSignal,
+  list: (params: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>, latestOnly = false) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(12000)])
   const turns: Turn[] = []
   let cursor: string | undefined
   const seen = new Set<string>()
   do {
     // Summary drops partial answers and the items counted in the activity log.
-    const page = await client.list({
+    const page = await list({
       threadId,
       limit: latestOnly ? 1 : 20,
       sortDirection: 'desc',
       itemsView: 'full',
       deferImages: true,
       cursor,
-    }, deadline)
+    }, deadline) as { data: Turn[]; nextCursor?: string }
     if (!Array.isArray(page?.data)) throw new CodexAppError({ stage: 'thread/turns/list', reason: 'invalid-page' })
     turns.push(...page.data)
     cursor = page.nextCursor
     if (latestOnly || !cursor || seen.has(cursor)) break
     seen.add(cursor)
   } while (turns.length < 120)
-  try {
-    return projectTurns(turns)
-  } catch {
-    throw new CodexAppError({ stage: 'project', reason: 'invalid-turns', turns: turns.length })
+  return turns
+}
+
+// Retain only the data used for chat. Tool payloads, question forms and
+// attachments must not be kept in the live cache.
+function visibleItem(item: Item): Item {
+  const { id, type } = item
+  if (type === 'userMessage') {
+    const text = item.content?.filter(c => c.type === 'text').map(c => c.text).join('\n') ?? ''
+    return { id, type, clientId: item.clientId, content: [{ type: 'text', text: text.slice(0, 100000) }] }
+  }
+  if (type === 'agentMessage') return { id, type, phase: item.phase, text: item.text?.slice(0, 100000) }
+  return { id, type }
+}
+
+// One instance per verified runtime binding. Pages are newest first, events
+// arrive in wire order. Only an unseen turn can advance the head of the list.
+export class LiveHistory {
+  private turns: Turn[] = []
+  private final = new WeakSet<Item>()
+
+  constructor(private threadId: string) {}
+
+  snapshot() {
+    const history = projectTurns(this.turns)
+    const received = this.turns.flatMap(turn => turn.items.flatMap(item =>
+      item.type === 'userMessage' && item.clientId ? [item.clientId] : []))
+    return { ...history, received }
+  }
+
+  ended(id: string) {
+    return this.turns.some(turn => turn.id === id && turn.status !== 'inProgress')
+  }
+
+  private merge(turn: Turn, items: Item[], source: 'page' | 'started' | 'completed') {
+    const merged = new Map(turn.items.map(i => [i.id, i]))
+    const ordered = new Map<string, Item>()
+    for (const raw of items) {
+      if (!raw?.id || !(logs.has(raw.type) || raw.type === 'userMessage' || raw.type === 'agentMessage')) continue
+      const old = merged.get(raw.id)
+      let item = visibleItem(raw)
+      if (old && (this.final.has(old) || source === 'started' ||
+          (source === 'page' && turn.status === 'inProgress' && old.text))) item = old
+      if (source === 'completed' || (source === 'page' && turn.status !== 'inProgress')) this.final.add(item)
+      merged.set(item.id, item)
+      ordered.set(item.id, item)
+    }
+    // A page can supply an earlier user item missing from the stream.
+    turn.items = [...(source === 'page' ? new Map([...ordered, ...merged]) : merged).values()]
+  }
+
+  // A lost start reply may be recovered between an older baseline and a
+  // newer TUI turn. Insert it at the send boundary without moving either.
+  fill(data: Turn[], before?: string) {
+    for (const page of data) {
+      if (!page?.id || !Array.isArray(page.items)) continue
+      let turn = this.turns.find(t => t.id === page.id)
+      if (!turn) {
+        turn = { id: page.id, status: page.status, startedAt: page.startedAt, items: [] }
+        const index = before === undefined ? -1 : this.turns.findIndex(t => t.id === before)
+        if (index < 0) this.turns.push(turn)
+        else this.turns.splice(index, 0, turn)
+      } else if (turn.status === 'inProgress' && page.status !== 'inProgress') {
+        turn.status = page.status
+      }
+      this.merge(turn, page.items, 'page')
+    }
+    this.turns.length = Math.min(this.turns.length, 120)
+  }
+
+  receive({ id, method, params }: CodexEvent) {
+    if (id !== undefined || params.threadId !== this.threadId) return false
+    const lifecycle = method === 'turn/started' || method === 'turn/completed'
+    const delta = method === 'item/agentMessage/delta'
+    if (!lifecycle && !delta && method !== 'item/started' && method !== 'item/completed') return false
+    const update = lifecycle ? params.turn as Turn : undefined
+    const turnId = lifecycle ? update?.id : params.turnId
+    if (typeof turnId !== 'string' || !turnId) return false
+    let turn = this.turns.find(t => t.id === turnId)
+    if (!turn) {
+      turn = { id: turnId, status: 'inProgress', items: [] }
+      this.turns.unshift(turn)
+      if (this.turns.length > 120) this.turns.pop()
+    }
+    if (update) {
+      if (turn.status === 'inProgress') {
+        turn.status = update.status
+        turn.startedAt = update.startedAt
+      }
+      this.merge(turn, update.items ?? [], method === 'turn/completed' ? 'completed' : 'started')
+    } else if (delta) {
+      if (turn.status !== 'inProgress' || typeof params.itemId !== 'string' || typeof params.delta !== 'string') return false
+      let item = turn.items.find(i => i.id === params.itemId)
+      if (!item) {
+        item = { type: 'agentMessage', id: params.itemId }
+        turn.items.push(item)
+      }
+      if (this.final.has(item) || item.type !== 'agentMessage') return false
+      item.text = ((item.text ?? '') + params.delta).slice(0, 100000)
+    } else {
+      this.merge(turn, [params.item as Item], method === 'item/completed' ? 'completed' : 'started')
+    }
+    return true
   }
 }
