@@ -1,0 +1,731 @@
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { projectTurns } = require('../dist/runtime/server/chat-history')
+const turn = (id, q = '질문', a = '답') => ({
+  id,
+  status: 'completed',
+  items: [
+    { id: '1', type: 'userMessage', content: [{ type: 'text', text: q }] },
+    { id: '2', type: 'reasoning', text: 'secret' },
+    { id: '3', type: 'commandExecution', command: 'secret' },
+    { id: '4', type: 'agentMessage', phase: 'commentary', text: 'secret' },
+    { id: '5', type: 'agentMessage', phase: 'final_answer', text: 'old' },
+    { id: '5', type: 'agentMessage', phase: 'final_answer', text: a },
+  ],
+})
+test('thread history preserves identical text across turns but not duplicate pages, tools or delegation', () => {
+  const history = projectTurns([turn('b'), turn('b'), turn('x', 'Munni 구현 위임 · test'), turn('a')])
+  assert.deepEqual(
+    history.messages.map((m) => m.text),
+    ['질문', '답', '질문', '답']
+  )
+  assert.equal(history.complete.turnId, 'b')
+  assert.doesNotMatch(JSON.stringify(history), /secret|old/)
+  for (const t of [
+    turn('x', '<munni something>'),
+    turn('x', '<subagent_notification id="1">done</subagent_notification>'),
+    { ...turn('x'), status: 'interrupted' },
+    { ...turn('x'), status: 'inProgress' },
+  ]) {
+    assert.equal(projectTurns([t, turn('a')]).complete, undefined)
+  }
+})
+
+const { Chat } = require('../dist/runtime/main/chat')
+const { runFork, draftMode, suggestion, withPrediction } = require('../dist/runtime/main/draft-predictor')
+const { codexEnvironment } = require('../dist/runtime/runtime/codex-app')
+const { workStage, validateResume } = require('../dist/runtime/shared/context-recovery')
+const { setTimeout: delay } = require('node:timers/promises')
+const view = { tabId: 'w', paneId: 'p', sessionId: 's', mode: 'chat' }
+const other = { ...view, sessionId: 'other' }
+const resume = { focus: '질문', summary: '답', remaining: null, sourceIds: ['t1'] }
+const completed = projectTurns([turn('actual')])
+function fixture(t, runner) {
+  const calls = [],
+    predictions = [],
+    writes = []
+  const source = {
+    conversation: 'gen',
+    state: 'ready',
+    threadId: 'thread',
+    connected: true,
+    taskId: 'root',
+    ...completed,
+  }
+  const work = { rootId: 'root', nodes: [{ id: 'root', planTaskId: 'root' }], events: [], open: [], checks: [] }
+  const plan = {
+    id: 'plan',
+    taskId: 'root',
+    status: 'draft',
+    history: [{ revision: 1 }],
+    workers: [],
+    phases: [{ title: 'feature', status: 'pending' }],
+    prs: [],
+  }
+  const settings = { prediction: true, shareDraft: true }
+  let focused = 'main'
+  const chat = new Chat(
+    {
+      request: async (method, params) => {
+        if (method === 'chat.read') return structuredClone(source)
+        if (method === 'work.show') return work
+        if (method === 'plan.show') return plan
+        if (method === 'chat.send' || method === 'chat.stop') {
+          writes.push(params)
+          return
+        }
+        assert.fail(method)
+      },
+    },
+    () => settings,
+    (name) => name === focused,
+    () => {},
+    running => predictions.push(running),
+    async (job, signal) => {
+      calls.push(job)
+      if (runner) return runner(job, signal)
+      return {
+        resume,
+        prediction: { intent: '질문', ...(job.draft ? { suffix: ' 이어서' } : { nextMessage: '다음 질문' }) },
+      }
+    },
+    5
+  )
+  t.after(() => chat.dispose())
+  const read = () => chat.read('main', view)
+  const enter = async () => {
+    focused = 'main'
+    chat.view('main', view)
+    return read()
+  }
+  const seen = () => chat.presented('main', view, source.conversation, source.complete?.version)
+  const leave = async (external = false) => {
+    if (external) {
+      focused = null
+      chat.blur('main')
+      chat.blur('main')
+    } else {
+      chat.view('main', other)
+      chat.view('main', other)
+    }
+    await delay(18)
+  }
+  const edit = (snapshot, text, action) => ({
+    ...view,
+    lease: snapshot.lease,
+    conversation: 'gen',
+    action,
+    editor: {
+      ...snapshot.editor,
+      text,
+      start: text.length,
+      end: text.length,
+    },
+  })
+  return {
+    calls,
+    predictions,
+    writes,
+    source,
+    work,
+    plan,
+    settings,
+    chat,
+    enter,
+    seen,
+    leave,
+    read,
+    edit,
+    focus: (d) => {
+      focused = d
+      chat.focus(d)
+    },
+  }
+}
+test('prediction indicator follows actual generation, including rejection and cancellation', async t => {
+  const pending = Promise.withResolvers()
+  const f = fixture(t, () => pending.promise)
+  await f.enter()
+  await f.leave()
+  assert.deepEqual(f.predictions, [])
+  await f.enter()
+  f.seen()
+  await f.leave(true)
+  assert.equal(f.chat.predicting, true)
+  pending.reject(new Error('generation failed'))
+  await delay(0)
+  assert.deepEqual(f.predictions, [true, false])
+  assert.equal(f.chat.predicting, false)
+
+  const two = Promise.withResolvers()
+  const g = fixture(t, () => two.promise)
+  await g.enter()
+  g.seen()
+  await g.leave()
+  g.chat.revoke()
+  assert.equal(g.chat.predicting, false)
+  two.resolve({})
+  await delay(0)
+  assert.deepEqual(g.predictions, [true, false])
+})
+
+test('overlapping predictions keep a single indicator until the last one finishes', async t => {
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  const jobs = [first, second]
+  const f = fixture(t, () => jobs.shift().promise)
+  await f.enter()
+  f.seen()
+  await f.leave()
+  const next = await f.chat.read('main', other)
+  f.chat.presented('main', other, next.conversation, next.complete.version)
+  await f.enter()
+  await delay(0)
+  assert.equal(f.calls.length, 2)
+  first.resolve({})
+  await delay(0)
+  assert.equal(f.chat.predicting, true)
+  assert.deepEqual(f.predictions, [true])
+  second.resolve({})
+  await delay(0)
+  assert.deepEqual(f.predictions, [true, false])
+})
+
+for (const external of [false, true])
+  test('no deferred departure, cumulative 0 0 0 0 1 ' + (external ? 'external' : 'other tab'), async (t) => {
+    const f = fixture(t),
+      counts = []
+    delete f.source.complete
+    await f.enter()
+    await f.leave(external)
+    counts.push(f.calls.length)
+    Object.assign(f.source, completed)
+    await f.read()
+    counts.push(f.calls.length)
+    await f.enter()
+    counts.push(f.calls.length)
+    f.seen()
+    counts.push(f.calls.length)
+    await f.leave(external)
+    counts.push(f.calls.length)
+    assert.deepEqual(counts, [0, 0, 0, 0, 1])
+    assert.equal(f.calls[0].lastTurnId, 'actual')
+    assert.equal(f.calls[0].threadId, 'thread')
+    assert.equal(f.calls[0].draft, undefined)
+    assert.ok(f.calls[0].instruction)
+    assert.deepEqual((await f.chat.summary({ ...view, taskId: 'root' })).resume, resume)
+    const snapshot = await f.enter()
+    assert.equal(snapshot.suggestion.text, '다음 질문')
+    f.chat.edit('main', f.edit(snapshot, '', 'shown'))
+    f.chat.edit('main', f.edit(snapshot, '한글'))
+    assert.equal((await f.read()).previous, '다음 질문')
+    await f.leave(external)
+    assert.equal(f.calls.length, 2)
+    assert.equal(f.calls[1].draft, '한글')
+    assert.equal(f.calls[1].instruction, undefined)
+    assert.equal((await f.enter()).suggestion.text, ' 이어서')
+    f.settings.prediction = false
+    f.chat.revoke()
+    await f.leave(external)
+    assert.equal(f.calls.length, 2)
+    assert.equal((await f.enter()).suggestion, undefined)
+  })
+test('window and terminal handoff shares original editor but not stale edit leases or sends', async (t) => {
+  const f = fixture(t)
+  const a = await f.enter()
+  f.seen()
+  f.chat.edit('main', f.edit(a, 'ㄱㄱㄱ'))
+  f.chat.view('main', { ...view, mode: 'terminal' })
+  f.chat.view('main', view)
+  f.chat.blur('main')
+  f.chat.view('quick', view)
+  f.focus('quick')
+  const b = await f.chat.read('quick', view)
+  assert.equal(b.editor.text, 'ㄱㄱㄱ')
+  assert.equal(b.editor.end, 3)
+  assert.throws(() => f.chat.edit('main', f.edit(a, 'bad')))
+  const input = f.edit(b, 'ㄱㄱㄱ')
+  await f.chat.send('quick', input)
+  await assert.rejects(f.chat.send('quick', input))
+  assert.equal(f.writes.length, 1)
+  const pending = await f.chat.read('quick', view)
+  assert.equal(pending.editor.text, '')
+  assert.equal(pending.pendingText, 'ㄱㄱㄱ')
+  assert.throws(() => f.chat.edit('quick', f.edit(b, '이전 입력')))
+  f.chat.edit('quick', f.edit(pending, '새로 작성'))
+  f.source.submitted = f.writes[0].sendId
+  assert.equal((await f.chat.read('quick', view)).editor.text, '새로 작성')
+  await delay(12)
+  assert.equal(f.calls.length, 0)
+})
+test('only the focused chat can interrupt and the next draft stays local', async (t) => {
+  const f = fixture(t)
+  Object.assign(f.source, { state: 'running', stopVersion: 7, complete: undefined })
+  const a = await f.enter()
+  f.chat.edit('main', f.edit(a, '다음 질문'))
+  const stale = f.edit(await f.read(), '다음 질문')
+  f.chat.view('quick', view)
+  f.focus('quick')
+  const b = await f.chat.read('quick', view)
+  await assert.rejects(f.chat.stop('main', stale, 7))
+  await f.chat.stop('quick', f.edit(b, '다음 질문'), b.stopVersion)
+  assert.deepEqual(f.writes, [{
+    sessionId: 's', paneId: 'p', tabId: 'w', main: false, conversation: 'gen', stopVersion: 7,
+  }])
+  assert.equal((await f.chat.read('quick', view)).editor.text, '다음 질문')
+})
+test('late draft edit keeps only validated resume, invalidated by content not unrelated cursor', async (t) => {
+  let finish
+  const f = fixture(
+    t,
+    () =>
+      new Promise((resolve) => {
+        finish = resolve
+      })
+  )
+  await f.enter()
+  f.seen()
+  await f.leave()
+  f.chat.edit('main', f.edit(await f.enter(), '바뀜'))
+  finish({ resume, prediction: { intent: 'a', nextMessage: 'old' } })
+  await delay(5)
+  assert.equal((await f.read()).suggestion, undefined)
+  const summary = async () => (await f.chat.summary({ ...view, taskId: 'root' })).resume
+  f.work.cursor = 777
+  f.work.events.push({ taskId: 'other', kind: 'progress', seq: 777 })
+  assert.deepEqual(await summary(), resume)
+  f.plan.history.push({ revision: 2 })
+  assert.equal(await summary(), undefined)
+})
+test('only planning includes resume, no fabricated task, no partial error coupling', async (t) => {
+  const f = fixture(t)
+  for (const status of ['pending', 'completed', null]) {
+    f.plan.status = 'confirmed'
+    f.plan.phases[0].status = status
+    if (status === null) delete f.source.taskId
+    await f.enter()
+    f.seen()
+    await f.leave()
+  }
+  assert.deepEqual(
+    f.calls.map((j) => j.stage),
+    ['implementing', 'done', 'discussion']
+  )
+  assert.ok(f.calls.every((j) => !j.instruction))
+  assert.equal(validateResume({ ...resume, summary: '초안에만 있는 결정' }, f.calls[0].facts), undefined)
+  assert.equal(validateResume({ ...resume, sourceIds: ['no'] }, f.calls[0].facts), undefined)
+  assert.equal(suggestion({ intent: 'i', suffix: ' 공백', nextMessage: null }, 'a').text, ' 공백')
+  assert.equal(suggestion({ intent: 'i', suffix: 'x', nextMessage: 'mixed' }, 'a'), undefined)
+  const editor = { text: 'draft', start: 5, end: 5 }
+  for (const [x, terminal, allow] of [
+    [editor, true, true],
+    [editor, false, false],
+    [{ ...editor, start: 0 }, false, true],
+    [{ ...editor, composing: true }, false, true],
+    [{ text: 'password=123', start: 12, end: 12 }, false, true],
+  ]) {
+    assert.deepEqual(draftMode(x, terminal, allow), { draft: undefined, reference: true })
+  }
+  f.plan.workers = [{ taskId: 'w', role: 'worker' }]
+  f.plan.phases = []
+  assert.equal(workStage(f.work, f.plan), 'implementing')
+})
+test('unseen, replaced or new pending turn cancels eligibility, abort before late application', async (t) => {
+  let aborted = false
+  const f = fixture(
+    t,
+    (_, signal) =>
+      new Promise((resolve) =>
+        signal.addEventListener('abort', () => {
+          aborted = true
+          resolve({ resume })
+        })
+      )
+  )
+  await f.enter()
+  await f.leave()
+  await f.enter()
+  f.seen()
+  f.source.complete = undefined
+  await f.leave()
+  assert.equal(f.calls.length, 0)
+  Object.assign(f.source, completed)
+  await f.enter()
+  f.seen()
+  await f.leave()
+  f.chat.revoke()
+  assert.ok(aborted)
+  assert.equal((await f.enter()).suggestion, undefined)
+})
+test('prediction uses an isolated fork at the confirmed turn without returning its history', async () => {
+  assert.deepEqual(
+    codexEnvironment({ PATH: 'abc', MUNNI_SESSION_ID: 'bad', CODEX_THREAD_ID: 'bad', MUNNI_PANE_ID: 'bad' }),
+    { PATH: 'abc' }
+  )
+  const calls = []
+  const rpc = {
+    cwd: '/private/tmp',
+    async request(method, p) {
+      calls.push([method, p])
+      if (method === 'config/read')
+        return { config: { agents:{max_depth:0}, features: new Proxy({}, { get: () => false }), web_search: 'disabled' } }
+      if (method === 'mcpServerStatus/list') return { data: [] }
+      if (method === 'thread/turns/list') return { data: [turn('actual')] }
+      if (method === 'thread/fork')
+        return {
+          thread: {
+            id: 'fork',
+            ephemeral: true,
+            forkedFromId: 'thread',
+            status: { type: 'idle' },
+            turns: [],
+          },
+          approvalPolicy: 'never',
+          sandbox: { type: 'readOnly', networkAccess: false },
+        }
+      if (method === 'turn/start') {
+        this.onEvent('turn/completed', {
+          threadId: 'fork',
+          turn: turn('child', 'question', JSON.stringify({ resume })),
+        })
+        return { turn: { id: 'child' } }
+      }
+      assert.fail(method)
+    },
+  }
+  const job = { threadId: 'thread', lastTurnId: 'actual', facts: [], stage: 'done' }
+  assert.deepEqual((await runFork(rpc, job)).resume, resume)
+  await assert.rejects(runFork(rpc, { ...job, lastTurnId: 'wrong' }), /Turn changed/)
+  const forks = calls.filter(([m]) => m === 'thread/fork')
+  assert.equal(forks.length, 1)
+  const fork = forks[0][1]
+  assert.equal(fork.threadId, job.threadId)
+  assert.equal(fork.lastTurnId, job.lastTurnId)
+  assert.equal(fork.ephemeral, true)
+  assert.equal(fork.excludeTurns, true)
+  const start = calls.filter(([m]) => m === 'turn/start')
+  assert.equal(start.length, 1)
+  assert.equal(start[0][1].threadId, 'fork')
+  assert.deepEqual(start[0][1].environments, [])
+  assert.equal(
+    calls.some(([m]) => m === 'thread/resume'),
+    false
+  )
+})
+
+test('history logs identify the failed request and retry without exposing CLI or RPC contents', async (t) => {
+  const { mkdtempSync, writeFileSync, rmSync } = require('node:fs')
+  const { tmpdir } = require('node:os')
+  const { join } = require('node:path')
+  const { QuickChat } = require('../dist/runtime/server/quick-chat')
+  const dir = mkdtempSync(join(tmpdir(), 'codex-history-'))
+  const previous = process.env.PATH
+  const agent = { provider: 'codex', conversationId: '09f38fb1-7a90-4f09-8124-67366c3c566b', sessionId: 'abcd1234-private' }
+  const output = []
+  t.mock.method(console, 'warn', (...args) => output.push(args))
+  const target = { ...view, sessionId: agent.sessionId }
+  const sessions = {
+    info: () => ({ processStatus: 'running' }), foreground: () => 'codex',
+    quickStart: () => undefined, quickState: () => 'ready',
+  }
+  const chat = new QuickChat(sessions, { current: () => target }, { caller: () => agent }, () => {})
+  t.after(() => {
+    chat.dispose()
+    process.env.PATH = previous
+    rmSync(dir, { recursive: true, force: true })
+  })
+  // The child prints untrusted text on both streams. The third attempt succeeds.
+  writeFileSync(join(dir, 'codex'), `#!/bin/sh
+read init
+if [ ! -f "${dir}/first" ]; then
+  : > "${dir}/first"
+  echo 'Error: Operation not permitted (os error 1) private-token' >&2
+  exit 7
+fi
+echo '{"id":1,"result":{}}'
+read initialized
+read request
+if [ ! -f "${dir}/second" ]; then
+  : > "${dir}/second"
+  echo '{"id":2,"error":{"code":-32602,"message":"Invalid params: private-prompt","data":{"token":"private-key"}}}'
+else
+  echo '{"id":2,"result":{"data":[${JSON.stringify(turn('ok'))}]}}'
+fi
+`, { mode: 0o700 })
+  process.env.PATH = dir
+  chat.bind(agent)
+  for (let i = 0; i < 100 && !chat.show(target, true).messages.length; i++) await delay(40)
+  const state = chat.show(target, true)
+  assert.equal(state.historyError, false)
+  assert.deepEqual(state.messages.map(m => m.text), ['질문', '답'])
+  assert.doesNotMatch(JSON.stringify(output), /private|09f38fb1|질문|답|secret/)
+  const logs = output.map(([tag, record]) => {
+    assert.equal(tag, '[codex-history]')
+    const { at, elapsedMs, session, ...details } = JSON.parse(record)
+    assert.ok(Date.parse(at) && elapsedMs >= 0)
+    assert.equal(session, 'abcd1234')
+    return details
+  })
+  assert.deepEqual(logs, [
+    { attempt: 1, stage: 'initialize', reason: 'exit', exitCode: 7, stderr: 'os-error-1' },
+    { attempt: 2, stage: 'thread/turns/list', reason: 'rpc', rpcCode: -32602, hint: 'invalid-params' },
+  ])
+})
+
+test('generation timeout and cancellation reap the private stdio transport', async (t) => {
+  const { mkdtempSync, writeFileSync, rmSync, existsSync } = require('node:fs')
+  const { tmpdir } = require('node:os')
+  const { join } = require('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'codex-timeout-'))
+  const previous = process.env.PATH
+  t.after(() => {
+    process.env.PATH = previous
+    rmSync(dir, { recursive: true, force: true })
+  })
+  writeFileSync(
+    join(dir, 'codex'),
+    `#!/bin/sh
+read line
+printf '%s\n' '{"id":1,"result":{}}'
+while read line; do :; done
+`,
+    { mode: 0o700 }
+  )
+  process.env.PATH = dir
+  for (const cancel of [true, false]) {
+    const controller = new AbortController()
+    let cwd
+    await assert.rejects(
+      withPrediction(
+        async (rpc) => {
+          cwd = rpc.cwd
+          if (cancel) setTimeout(() => controller.abort(), 5)
+          return rpc.request('wait', {})
+        },
+        controller.signal,
+        // Cold process startup can exceed 300 ms during the parallel test suite.
+        cancel ? 2000 : 1000
+      ),
+      { diagnostic: { stage: 'wait', reason: cancel ? 'cancelled' : 'timeout' } }
+    )
+    assert.ok(cwd)
+    assert.equal(existsSync(cwd), false)
+  }
+})
+test('blur captured before completion cannot borrow a late presentation; disconnected generations restore only their own draft', async (t) => {
+  const f = fixture(t)
+  f.source.conversationRef = 'first'
+  const first = await f.enter()
+  f.chat.edit('main', f.edit(first, '기존'))
+  f.chat.blur('main')
+  f.seen()
+  f.focus('main')
+  await delay(10)
+  assert.equal(f.calls.length, 0)
+  f.source.conversationRef = 'another'
+  f.source.conversation = 'other'
+  assert.equal((await f.read()).editor.text, '')
+  f.source.conversationRef = 'first'
+  f.source.conversation = 'new-connection'
+  assert.equal((await f.read()).editor.text, '기존')
+  await f.leave()
+  assert.equal(f.calls.length, 0)
+})
+test('malformed prediction leaves the validated resume intact and reference-only terminal requests omit text', async (t) => {
+  const f = fixture(t, async () => ({ resume, prediction: { suffix: 'two', nextMessage: 'unexpected', intent: 'i' } }))
+  const c = await f.enter()
+  f.chat.edit('main', f.edit(c, 'private'))
+  const terminal = { ...view, mode: 'terminal' }
+  f.chat.view('main', terminal)
+  f.chat.presented('main', terminal, 'gen', completed.complete.version)
+  await f.leave()
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls[0].draft, undefined)
+  assert.deepEqual((await f.chat.summary({ ...view, taskId: 'root' })).resume, resume)
+  assert.equal((await f.read()).suggestion, undefined)
+})
+
+test('a rejected send restores the text unless a newer draft already exists', async t => {
+  for (const typing of [false, true]) {
+    const f = fixture(t)
+    const result = Promise.withResolvers()
+    const original = f.chat.client.request
+    f.chat.client.request = (method, params) => method === 'chat.send' ? result.promise : original(method, params)
+    const edit = f.edit(await f.enter(), '한글\n질문')
+    edit.editor.memo = '복귀 메모'
+    f.chat.edit('main', edit)
+    const send = f.chat.send('main', f.edit(await f.read(), edit.editor.text))
+    const pending = await f.read()
+    assert.equal(pending.editor.text, '')
+    assert.equal(pending.editor.memo, edit.editor.memo)
+    assert.equal(pending.pendingText, edit.editor.text)
+    if (typing) f.chat.edit('main', f.edit(pending, '다음 초안'))
+    result.reject(new Error('write failed'))
+    await assert.rejects(send, /write failed/)
+    const after = await f.read()
+    assert.equal(after.pendingText, undefined)
+    assert.equal(after.editor.text, typing ? '다음 초안' : edit.editor.text)
+    assert.equal(after.unsentText, typing ? edit.editor.text : undefined)
+    assert.equal(after.editor.memo, edit.editor.memo)
+  }
+})
+
+test('losing the IPC reply does not offer the sent text for immediate resubmission', async t => {
+  const { LostServerReply } = require('../dist/runtime/main/server-client')
+  const f = fixture(t)
+  const original = f.chat.client.request
+  f.chat.client.request = async (method, params) => {
+    const result = await original(method, params)
+    if (method === 'chat.send') throw new LostServerReply('disconnected')
+    return result
+  }
+  f.chat.edit('main', f.edit(await f.enter(), '접수 확인'))
+  await assert.rejects(f.chat.send('main', f.edit(await f.read(), '접수 확인')), /터미널/)
+  const lost = await f.read()
+  assert.equal(lost.editor.text, '')
+  assert.equal(lost.unsentText, '접수 확인')
+  f.source.submitted = f.writes[0].sendId
+  assert.equal((await f.read()).unsentText, undefined)
+  assert.equal(f.writes.length, 1)
+})
+
+test('late delivery confirmation clears only the saved message, never the next draft', async t => {
+  const f = fixture(t)
+  f.chat.edit('main', f.edit(await f.enter(), '전송'))
+  await f.chat.send('main', f.edit(await f.read(), '전송'))
+  f.chat.edit('main', f.edit(await f.read(), '다음 초안'))
+  f.source.unconfirmed = f.writes[0].sendId
+  const uncertain = await f.read()
+  assert.equal(uncertain.unsentText, '전송')
+  assert.throws(() => f.chat.edit('main', f.edit(uncertain, '전송', 'restore')))
+  f.source.submitted = f.source.unconfirmed
+  f.source.unconfirmed = undefined
+  const confirmed = await f.read()
+  assert.equal(confirmed.unsentText, undefined)
+  assert.equal(confirmed.editor.text, '다음 초안')
+  assert.equal(f.writes.length, 1)
+})
+
+test('an unrelated submit or reconnect preserves an unconfirmed draft without resending', async (t) => {
+  const f = fixture(t)
+  f.source.conversationRef = 'same'
+  f.chat.edit('main', f.edit(await f.enter(), '채팅 초안'))
+  await f.chat.send('main', f.edit(await f.read(), '채팅 초안'))
+  f.source.unconfirmed = f.writes[0].sendId
+  const snapshot = await f.read()
+  assert.equal(snapshot.pending, false)
+  assert.equal(snapshot.deliveryUncertain, true)
+  assert.equal(snapshot.editor.text, '')
+  assert.equal(snapshot.unsentText, '채팅 초안')
+  f.chat.edit('main', f.edit(snapshot, snapshot.unsentText, 'restore'))
+  const draft = await f.read()
+  assert.equal(draft.editor.text, '채팅 초안')
+  assert.equal(draft.unsentText, undefined)
+  assert.equal(f.writes.length, 1)
+  await f.chat.send('main', f.edit(draft, '채팅 초안'))
+  f.source.conversation = 'reconnected'
+  const restored = await f.read()
+  assert.equal(restored.editor.text, '')
+  assert.equal(restored.unsentText, '채팅 초안')
+  assert.equal(restored.pending, false)
+  assert.equal(f.writes.length, 2)
+})
+
+test('a history notification during a read cannot strand a pending send or restore an older conversation', async (t) => {
+  const f = fixture(t)
+  f.chat.edit('main', f.edit(await f.enter(), '첫 전송'))
+  await f.chat.send('main', f.edit(await f.read(), '첫 전송'))
+  const delayed = Promise.withResolvers()
+  const old = structuredClone(f.source)
+  const original = f.chat.client.request
+  let first = true
+  f.chat.client.request = (method, params) => {
+    if (method === 'chat.read' && first) {
+      first = false
+      return delayed.promise
+    }
+    return original(method, params)
+  }
+  const pending = f.read()
+  f.source.submitted = f.writes[0].sendId
+  f.chat.historyChanged(view.sessionId)
+  const updated = f.read()
+  delayed.resolve(old)
+  assert.equal((await updated).pending, false)
+  await pending
+  assert.equal((await f.read()).editor.text, '')
+
+  const late = Promise.withResolvers()
+  f.chat.client.request = (method, params) =>
+    method === 'chat.read' && params.recover ? late.promise : original(method, params)
+  const opening = f.chat.read('main', view, true)
+  f.source.conversation = 'new'
+  const fresh = await f.read()
+  f.chat.edit('main', { ...f.edit(fresh, '새 대화 초안'), conversation: 'new' })
+  late.resolve(old)
+  await opening
+  assert.equal((await f.read()).editor.text, '새 대화 초안')
+})
+
+test('a temporarily unavailable task cannot lock a draft or keep an unverified suggestion', async t => {
+  const f = fixture(t)
+  f.chat.edit('main', f.edit(await f.enter(), '한글 초안'))
+  f.seen()
+  await f.leave()
+  const request = f.chat.client.request
+  f.chat.client.request = async (method, params) => {
+    if (method === 'work.show') throw Error('Task unavailable')
+    return request(method, params)
+  }
+  const snapshot = await f.enter()
+  assert.equal(snapshot.editor.text, '한글 초안')
+  assert.equal(snapshot.suggestion, undefined)
+  f.chat.edit('main', f.edit(snapshot, '한글 초안 유지'))
+  assert.equal((await f.read()).editor.text, '한글 초안 유지')
+})
+
+test('a revoked suggestion cannot be accepted from an old rendered snapshot', async t => {
+  const f = fixture(t)
+  await f.enter()
+  f.seen()
+  await f.leave()
+  const snapshot = await f.enter()
+  const accept = f.edit(snapshot, snapshot.suggestion.text, 'accept')
+  f.settings.prediction = false
+  f.chat.revoke()
+  assert.throws(() => f.chat.edit('main', accept))
+  assert.equal((await f.read()).editor.text, '')
+})
+
+test('losing the terminal connection revokes the old editor lease and preserves the draft', async (t) => {
+  const f = fixture(t)
+  f.chat.edit('main', f.edit(await f.enter(), '보존할 초안'))
+  const old = await f.read()
+  f.source.conversation = ''
+  f.source.connected = false
+  assert.equal((await f.read()).lease, undefined)
+  assert.throws(() => f.chat.edit('main', f.edit(old, '늦게 도착한 변경')))
+  f.source.conversation = 'gen'
+  f.source.connected = true
+  const restored = await f.read()
+  assert.notEqual(restored.lease, old.lease)
+  assert.equal(restored.editor.text, '보존할 초안')
+})
+
+test('a failed background validation cannot invalidate a newer visible answer', async (t) => {
+  const f = fixture(t)
+  await f.enter()
+  f.seen()
+  const old = Promise.withResolvers()
+  const request = f.chat.client.request
+  f.chat.client.request = () => old.promise
+  f.chat.historyChanged(view.sessionId)
+  f.chat.client.request = request
+  Object.assign(f.source, projectTurns([turn('new-turn')]))
+  await f.read()
+  f.seen()
+  old.reject(Error('Previous request failed'))
+  await delay(1)
+  await f.leave()
+  assert.equal(f.calls[0]?.lastTurnId, 'new-turn')
+})

@@ -1,134 +1,591 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { TerminalSession } from '../shared/types'
-import type { QuickSnapshot } from '../shared/quick'
+import { afterSend } from '../shared/quick'
+import type { ChatEdit, ChatSnapshot, ChatView, Editor, QuickMessage } from '../shared/quick'
 import { Icon } from './icons'
 
 const { quick } = window.munni
-const Answer = memo(function Answer({ text }: { text: string }) {
-  return <article className="quick-answer">
-    <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
-      img: () => null,
-      a: ({ children }) => <span>{children}</span>,
-    }}>{text}</Markdown>
-  </article>
+
+// Tabs unmount the chat. Keep each window's reading position separate, including
+// a top of zero when the conversation didn't need a scrollbar yet.
+type ReadingPosition = { top: number; anchor?: { key: string; offset: number } }
+const positions = new Map<string, ReadingPosition>()
+
+function rememberPosition(token: string, el: HTMLElement) {
+  if (!el.clientHeight) return
+  const position: ReadingPosition = { top: el.scrollTop }
+  // Older messages can drop out of the bounded history while the tab is away.
+  const top = el.getBoundingClientRect().top
+  const column = el.querySelector('.chat-column')
+  for (const item of column?.children ?? []) {
+    const key = item.getAttribute('data-chat-item')
+    if (!key) continue
+    const rect = item.getBoundingClientRect()
+    if (rect.bottom <= top) continue
+    position.anchor = { key, offset: rect.top - top }
+    break
+  }
+  positions.delete(token)
+  positions.set(token, position)
+  if (positions.size > 128) positions.delete(positions.keys().next().value!)
+}
+
+function itemKey(message: QuickMessage) {
+  return message.turnId ? [message.turnId, message.itemId].join('/') : undefined
+}
+
+const Answer = memo(function Answer({ message, name }: { message: QuickMessage; name: string }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <div className="answer-block" data-chat-item={itemKey(message)}>
+      <div className="answer-by">
+        <Icon name="terminal" size={14} />
+        {name}
+        {message.logs && (
+          <details>
+            <summary>작업 기록</summary>
+            {message.logs.join(' · ')}
+          </details>
+        )}
+      </div>
+      <article className="quick-answer" data-confirmed={message.confirmed}>
+        <Markdown
+          skipHtml
+          remarkPlugins={[remarkGfm]}
+          components={{
+            img: () => null,
+            a: ({ children }) => <span>{children}</span>,
+          }}
+        >
+          {message.text}
+        </Markdown>
+      </article>
+      <button
+        className="chat-copy"
+        onClick={() =>
+          void navigator.clipboard
+            .writeText(message.text)
+            .then(() => {
+              setCopied(true)
+              setTimeout(() => setCopied(false), 1200)
+            })
+            .catch(() => {})
+        }
+      >
+        {copied ? '복사했어요' : '답변 복사'}
+      </button>
+    </div>
+  )
 })
 
 const status = {
-  ready: '', starting: '에이전트 연결 중', running: '작업 중', waiting: '승인 또는 입력 대기 중',
-  unavailable: '본창에서 터미널을 확인해 주세요.', done: '작업 완료', error: '작업이 중단됐어요.',
+  ready: '',
+  starting: '에이전트 연결 중',
+  running: '작업 중',
+  waiting: '승인 또는 입력 대기 중',
+  unavailable: '터미널 연결과 미전송 입력을 확인해 주세요.',
+  done: '작업 완료',
+  error: '작업이 중단됐어요.',
 }
 
-export function QuickChat({ session, tabId, focus, reveal }: {
-  session: TerminalSession; tabId: string; focus: number; reveal: () => void
+// A new active pane registers synchronously before the old pane's cleanup.
+// Switching modes or moving a split must not generate a transient departure.
+let registered: ChatView | undefined
+export function QuickChat({
+  session,
+  tabId,
+  focus,
+  reveal,
+  active = true,
+  terminal = false,
+  frame,
+  refreshFrame,
+}: {
+  session: TerminalSession
+  tabId: string
+  focus: number
+  reveal: () => void
+  active?: boolean
+  terminal?: boolean
+  frame?: { bottom: boolean; version?: string }
+  refreshFrame?: (version: string) => void
 }) {
   const { id: sessionId, paneId, agentState, agent } = session
-  const [chat, setChat] = useState<QuickSnapshot>()
+  const view = useMemo<ChatView>(
+    () => ({ sessionId, paneId, tabId, mode: terminal ? 'terminal' : 'chat' }),
+    [sessionId, paneId, tabId, terminal]
+  )
+  const [chat, setChat] = useState<ChatSnapshot>()
+  const current = useRef<ChatSnapshot | undefined>(undefined)
+  const [sendError, setSendError] = useState('')
+  const [stopRequested, setStopRequested] = useState<number>()
   const [error, setError] = useState('')
-  const [draft, setDraft] = useState('')
-  const [draftOwner, setDraftOwner] = useState('')
-  const [sending, setSending] = useState(false)
-  const [revision, refresh] = useState(0)
-  const busy = useRef(false)
+  const [undo, setUndo] = useState<Editor>()
+  const [note, setNote] = useState(false)
+  const [refresh, reload] = useState(0)
+  const [settingsClosed, recheckPresentation] = useState(0)
+  const [focused, setFocused] = useState(document.hasFocus())
   const input = useRef<HTMLTextAreaElement>(null)
   const history = useRef<HTMLDivElement>(null)
-  const bottom = useRef(true)
+  const showSent = useRef(false)
+  const composing = useRef(false)
+  const accepting = useRef(false)
+  const busy = useRef(false)
+  const mirror = useRef<HTMLDivElement>(null)
+  function update(next?: ChatSnapshot) {
+    if (next?.state !== 'running' || next.conversation !== current.current?.conversation) setStopRequested(undefined)
+    current.current = next
+    setChat(next)
+  }
 
+  useLayoutEffect(() => {
+    if (!active) return
+    registered = view
+    void quick.view(view)
+    const enter = () => {
+      setFocused(true)
+      void quick.view(view)
+      reload((n) => n + 1)
+    }
+    const leave = () => setFocused(false)
+    // Changing prediction settings revokes the previous presentation. Closing
+    // a dialog need not move focus or change the answer's intersection.
+    const closed = (event: Event) => {
+      if (event.target instanceof HTMLDialogElement && event.target.matches('.settings-dialog'))
+        recheckPresentation(n => n + 1)
+    }
+    window.addEventListener('focus', enter)
+    window.addEventListener('blur', leave)
+    document.addEventListener('close', closed, true)
+    setFocused(document.hasFocus())
+    return () => {
+      window.removeEventListener('focus', enter)
+      window.removeEventListener('blur', leave)
+      document.removeEventListener('close', closed, true)
+      registered = undefined
+      queueMicrotask(() => {
+        if (!registered) void quick.view()
+      })
+    }
+  }, [active, view])
   useEffect(() => {
-    let disposed = false
-    let seq = 0
-    let timer: number
-    async function read() {
+    if (!active && terminal) return
+    let disposed = false,
+      seq = 0,
+      timer = 0
+    async function read(recover = false) {
       const n = ++seq
       clearTimeout(timer)
       try {
-        const snapshot = await quick.show({ sessionId, paneId, tabId })
+        const snapshot = await quick.read(view, recover)
         if (disposed || seq !== n) return
-        setChat(snapshot)
-        // A new prompt can become ready without a change in agent state.
+        setError('')
+        const prev = current.current
+        if (prev?.conversation !== snapshot.conversation) {
+          setUndo(undefined)
+        } else if (prev.editor.revision > snapshot.editor.revision && prev.lease === snapshot.lease) return
+        else if (prev.lease !== snapshot.lease || prev.editor.revision !== snapshot.editor.revision) {
+          // An undo from this window must not replace a newer draft from the other window.
+          setUndo(undefined)
+        }
+        update(snapshot)
         if (['starting', 'unavailable', 'running', 'waiting'].includes(snapshot.state)) {
-          timer = window.setTimeout(read, snapshot.state === 'starting' ? 400 : 2000)
+          timer = window.setTimeout(() => void read(), snapshot.state === 'starting' ? 400 : 2000)
         }
       } catch {
-        if (!disposed && seq === n) setChat({ state: 'unavailable', messages: [], conversation: '' })
+        if (!disposed && n === seq) {
+          if (current.current)
+            update({ ...current.current, state: 'unavailable', lease: undefined, complete: undefined })
+          setError('대화 연결을 확인할 수 없어요. 터미널에서 다시 연결해 주세요.')
+        }
       }
     }
-    const unsubscribe = quick.onChanged(id => { if (id === sessionId) void read() })
-    void read()
-    return () => { disposed = true; clearTimeout(timer); unsubscribe() }
-  }, [sessionId, paneId, tabId, agentState, agent, revision, focus])
+    const unsubscribe = quick.onChanged((id) => {
+      if (id === sessionId) void read()
+    })
+    void read(true)
+    return () => {
+      disposed = true
+      clearTimeout(timer)
+      unsubscribe()
+    }
+  }, [view, active, agentState, agent, session.taskId, refresh, focus])
 
+  const version = chat?.complete?.version
+  const token = chat?.conversation
+  useEffect(() => {
+    if (terminal && active && version) refreshFrame?.(version)
+  }, [version, active, terminal, refreshFrame])
+  useEffect(() => {
+    if (!active || !focused || !token || !version || agentState === 'error') return
+    let raf = 0
+    function present() {
+      if (document.hasFocus() && document.visibilityState === 'visible' && !document.querySelector('dialog[open]')) {
+        void quick.presented(view, token!, version!)
+      }
+    }
+    if (terminal) {
+      if (frame?.version === version && frame.bottom && chat?.terminalConfirmed) {
+        raf = requestAnimationFrame(() => {
+          raf = requestAnimationFrame(present)
+        })
+      }
+      return () => cancelAnimationFrame(raf)
+    }
+    const answer = history.current?.querySelectorAll<HTMLElement>('.quick-answer[data-confirmed=true]')
+    const el = answer?.[answer.length - 1]
+    if (!el || !el.innerText.trim()) return
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting && e.intersectionRect.height > 0)) present()
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [
+    terminal,
+    frame?.version,
+    frame?.bottom,
+    active,
+    focused,
+    settingsClosed,
+    token,
+    version,
+    agentState,
+    view,
+    chat?.terminalConfirmed,
+  ])
+
+  const editor = chat?.editor
+  const text = editor?.text ?? ''
+  const editable = active && focused && chat?.lease !== undefined
+  const ready = chat && ['ready', 'done', 'error'].includes(chat.state)
+  // The IME's current syllable is already visible text. Guard Enter during
+  // composition, but let a pointer click commit the syllable and send it.
+  const canSend = editable && ready && !chat?.pending && !!text.trim()
+  const running = chat?.state === 'running' || (ready && chat?.pending)
+  const stopping = stopRequested !== undefined && (chat?.stopVersion === undefined || stopRequested === chat.stopVersion)
+  const canStop = editable && chat?.stopVersion !== undefined && !stopping
+  const suggestion = chat?.suggestion
+  const ghost =
+    !suggestion?.reference &&
+    editable &&
+    ready &&
+    !editor?.composing &&
+    editor?.end === text.length &&
+    editor.start === editor.end
+      ? suggestion?.text
+      : undefined
+  const label = agent === 'claude' ? 'Claude Code' : 'Codex'
   useLayoutEffect(() => {
-    const el = history.current
-    if (el && bottom.current) el.scrollTop = el.scrollHeight
-  }, [chat, sending, error])
-  useLayoutEffect(() => { input.current?.focus() }, [focus])
+    if (active && !terminal) input.current?.focus()
+  }, [focus, active, terminal, token])
   useLayoutEffect(() => {
     const el = input.current
-    if (!el) return
+    if (!el || !editor || composing.current) return
     el.style.height = 'auto'
-    el.style.height = el.scrollHeight + 'px'
-  }, [draft])
-
-  const state = chat?.state ?? 'starting'
-  const blocked = state === 'waiting' || state === 'unavailable'
-  const ready = !!chat?.conversation && ['ready', 'done', 'error'].includes(state)
-  const changed = ready && !!draftOwner && draftOwner !== chat?.conversation
-  const canSend = ready && !changed && !sending && !!draft.trim()
-  const label = agent === 'codex' ? 'Codex' : agent === 'claude' ? 'Claude Code' : '에이전트'
-  async function submit(hide: boolean) {
-    if (!canSend || !chat || busy.current) return
-    busy.current = true
-    setSending(true)
-    setError('')
+    el.style.height = Math.max(el.scrollHeight, mirror.current?.scrollHeight ?? 0) + 'px'
+    if (el.selectionStart !== editor.start || el.selectionEnd !== editor.end)
+      el.setSelectionRange(editor.start, editor.end)
+  }, [editor, terminal, ghost])
+  const hasHistory = !!(chat?.messages.length || chat?.pendingText)
+  useLayoutEffect(() => {
+    const el = history.current
+    if (!el || !token || !hasHistory) return
+    const saved = positions.get(token)
+    const anchor = saved?.anchor
+    const item = anchor && el.querySelector(`[data-chat-item="${CSS.escape(anchor.key)}"]`)
+    el.scrollTop = item
+      ? el.scrollTop + item.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset
+      : saved?.top ?? el.scrollHeight
+    rememberPosition(token, el)
+  }, [token, terminal, hasHistory])
+  useLayoutEffect(() => {
+    if (!showSent.current) return
+    showSent.current = false
+    const el = history.current
+    if (el && chat?.pendingText) el.scrollTop = el.scrollHeight
+  }, [chat])
+  function request(c: ChatSnapshot): ChatEdit {
+    return { ...view, editor: c.editor, conversation: c.conversation, lease: c.lease! }
+  }
+  useEffect(() => {
+    if (editable && chat && (ghost || suggestion?.reference))
+      void quick.edit({ ...request(chat), action: 'shown' }).catch(() => {})
+  }, [ghost, suggestion?.reference, editable, token])
+  function change(patch: Partial<Editor>, action?: ChatEdit['action']) {
+    const c = current.current
+    if (!c || c.lease === undefined) return
+    const next = { ...c.editor, ...patch }
+    if (!action && Object.keys(patch).every((k) => next[k as keyof Editor] === c.editor[k as keyof Editor])) return
+    const keep = patch.memo !== undefined
+    if (!keep) {
+      setUndo(undefined)
+      setSendError('')
+    }
+    update({
+      ...c,
+      editor: { ...next, revision: c.editor.revision + 1 },
+      unsentText: action === 'restore' ? undefined : c.unsentText,
+      suggestion: keep ? c.suggestion : undefined,
+      previous:
+        action || !next.text
+          ? undefined
+          : c.suggestion && !keep
+            ? (c.suggestion.reference ? '' : c.editor.text) + c.suggestion.text
+            : c.previous,
+    })
+    void quick.edit({ ...request(c), editor: next, action }).catch(() => {
+      current.current = undefined
+      reload((n) => n + 1)
+    })
+  }
+  function sync(el: HTMLTextAreaElement) {
+    change(
+      { text: el.value, start: el.selectionStart, end: el.selectionEnd, composing: composing.current },
+      accepting.current ? 'accept' : undefined
+    )
+  }
+  useEffect(() => {
+    const el = input.current
+    if (!editable || terminal || !el) return
+    function selection() {
+      if (el && document.activeElement === el && !composing.current && current.current?.editor.text === el.value)
+        sync(el)
+    }
+    // Chromium can emit selectionchange without a React select event for a
+    // programmatic selection or a drag ending outside the textarea.
+    el.addEventListener('selectionchange', selection)
+    return () => el.removeEventListener('selectionchange', selection)
+  }, [terminal, editable, token])
+  function accept() {
+    if (!ghost || !editor || composing.current || text.length + ghost.length > 32000) return
+    const next = text + ghost
+    input.current?.focus()
+    accepting.current = true
+    // Let Chromium own the undo boundary, including Edit > Undo on macOS.
     try {
-      await quick.send({ sessionId, paneId, tabId, conversation: chat.conversation, text: draft })
-      bottom.current = true
-      setDraft('')
-      setDraftOwner('')
-      if (hide) window.close()
-      else input.current?.focus()
+      if (!document.execCommand('insertText', false, ghost)) {
+        change({ text: next, start: next.length, end: next.length }, 'accept')
+      }
+      setUndo(editor)
+    } finally {
+      accepting.current = false
+    }
+  }
+  async function stop() {
+    const c = current.current
+    if (!canStop || c?.stopVersion === undefined || busy.current) return
+    busy.current = true
+    setStopRequested(c.stopVersion)
+    setSendError('')
+    try {
+      await quick.stop(request(c), c.stopVersion)
+      input.current?.focus()
     } catch (reason) {
-      setError(String(reason).split('Error: ').at(-1) || '메시지를 보내지 못했어요.')
+      setStopRequested(undefined)
+      setSendError(String(reason).split('Error: ').at(-1) || '작업을 정지하지 못했어요.')
     } finally {
       busy.current = false
-      setSending(false)
-      refresh(n => n + 1)
+      reload((n) => n + 1)
+    }
+  }
+  async function submit(hide: boolean) {
+    const c = current.current
+    if (!c || !canSend || busy.current || composing.current) return
+    busy.current = true
+    setSendError('')
+    setUndo(undefined)
+    showSent.current = true
+    const optimistic = {
+      ...c, editor: afterSend(c.editor), pending: true, pendingText: c.editor.text,
+      complete: undefined, suggestion: undefined, previous: undefined,
+    }
+    update(optimistic)
+    try {
+      await quick.send(request(c))
+      if (hide && quick.isWindow) window.close()
+      else input.current?.focus()
+    } catch (reason) {
+      // Validation can fail before main advances the editor revision.
+      if (current.current === optimistic) update(c)
+      setSendError(String(reason).split('Error: ').at(-1) || '메시지를 보내지 못했어요.')
+    } finally {
+      busy.current = false
+      reload((n) => n + 1)
     }
   }
 
-  return <section className="quick-chat" data-pane-id={paneId}>
-    <div className="quick-history" role="log" aria-label="대화" ref={history} onScroll={event => {
-      const el = event.currentTarget
-      bottom.current = el.scrollHeight - el.clientHeight - el.scrollTop < 48
-    }}>
-      {chat?.messages.map((message, index) => message.role === 'user'
-        ? <div className="quick-user" key={index}>{message.text}</div>
-        : <Answer key={index} text={message.text} />)}
-      {status[state] && <div role="status" className={'quick-status ' + state}>
-        {status[state]}
-        {blocked && <button type="button" onClick={reveal}>본창 열기 <Icon name="expand" size={14} /></button>}
-      </div>}
-    </div>
-    {changed && <p className="quick-error" role="alert">본창에서 대화가 바뀌었어요. <button
-      onClick={() => setDraftOwner(chat?.conversation ?? '')}>이 대화에서 초안 사용</button></p>}
-    {error && <p className="quick-error" role="alert">{error}</p>}
-    <div className="quick-composer">
-      <textarea ref={input} aria-label="메시지" placeholder={label + '에게 메시지 보내기'} rows={1} maxLength={32000}
-        value={draft} readOnly={sending} onChange={event => {
-          setDraft(event.target.value)
-          if (!event.target.value) setDraftOwner('')
-          else if (!draftOwner && chat?.conversation) setDraftOwner(chat.conversation)
+  if (terminal) return null
+  const state = chat?.state ?? 'starting'
+  const blocked = state === 'waiting' || state === 'unavailable' || chat?.historyError || chat?.deliveryUncertain
+  return (
+    <section className="quick-chat" data-pane-id={paneId}>
+      <div
+        className="quick-history"
+        role="log"
+        aria-label="대화"
+        ref={history}
+        onScroll={(event) => {
+          if (token && hasHistory) rememberPosition(token, event.currentTarget)
         }}
-        onKeyDown={event => {
-          if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return
-          event.preventDefault()
-          if (!event.repeat) void submit(event.metaKey || event.ctrlKey)
-        }} />
-      <button type="button" disabled={!canSend} title="전송" aria-label="전송" onClick={() => void submit(false)}>
-        <Icon name="send" size={19} />
-      </button>
-    </div>
-  </section>
+      >
+        <div className="chat-column">
+          {chat?.messages.map((message, index) => {
+            const key = itemKey(message)
+            return message.role === 'user' ? (
+              <div className="quick-user" key={key ?? index} data-chat-item={key}>
+                {message.text}
+              </div>
+            ) : (
+              <Answer key={key ?? index} message={message} name={label} />
+            )
+          })}
+          {chat?.pendingText && <div className="quick-user pending">{chat.pendingText}</div>}
+          {(status[state] || blocked) && (
+            <div role="status" className={'quick-status ' + state}>
+              {chat?.deliveryUncertain
+                ? '전송을 확인하지 못했어요. 다시 보내기 전에 터미널을 확인해 주세요.'
+                : chat?.historyError ? 'Codex 이력을 불러오지 못했어요.' : status[state]}
+              {blocked && (
+                <button type="button" onClick={reveal}>
+                  {quick.isWindow ? '본창 열기' : '터미널 열기'} <Icon name="expand" size={14} />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+      {(error || sendError) && (
+        <p className="quick-error" role="alert">
+          {error || sendError}
+        </p>
+      )}
+      <div className="chat-dock">
+        {chat?.unsentText && (
+          <details className="chat-previous">
+            <summary>전송을 확인하지 못한 메시지</summary>
+            {chat.unsentText}
+            <button disabled={!editable || !!text || !!editor?.composing} onClick={() => {
+              const original = chat.unsentText!
+              change({ text: original, start: original.length, end: original.length }, 'restore')
+              input.current?.focus()
+            }}>입력창에 복원</button>
+          </details>
+        )}
+        {!note && !editor?.memo && suggestion && <div className="chat-intent">{suggestion.intent}</div>}
+        {(note || editor?.memo) && (
+          <input
+            className="chat-note"
+            aria-label="복귀 메모"
+            placeholder="돌아와서 기억할 내용"
+            maxLength={500}
+            readOnly={!editable}
+            value={editor?.memo ?? ''}
+            onChange={(e) => change({ memo: e.target.value })}
+          />
+        )}
+        {chat?.previous && (
+          <details className="chat-previous">
+            <summary>이전 제안</summary>
+            {chat.previous}
+            <button onClick={() => change({}, 'delete')}>삭제</button>
+          </details>
+        )}
+        {suggestion?.reference && (
+          <div className="chat-previous">
+            참고 제안 · {suggestion.text} <button onClick={() => change({}, 'dismiss')}>무시</button>
+          </div>
+        )}
+        <div className="quick-composer">
+          <div className="chat-editor">
+            {ghost && (
+              <div ref={mirror} className="chat-ghost" aria-hidden>
+                <span>{text}</span>
+                {ghost}
+              </div>
+            )}
+            <textarea
+              ref={input}
+              aria-label="메시지"
+              placeholder={ghost ? '' : label + '에게 메시지 보내기'}
+              rows={1}
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={32000}
+              value={text}
+              readOnly={!editable}
+              onCompositionStart={() => {
+                composing.current = true
+                change({ composing: true })
+              }}
+              onCompositionEnd={(event) => {
+                composing.current = false
+                sync(event.currentTarget)
+              }}
+              onBlur={(event) => {
+                if (!composing.current) return
+                composing.current = false
+                sync(event.currentTarget)
+              }}
+              onScroll={(e) => {
+                if (mirror.current) mirror.current.scrollTop = e.currentTarget.scrollTop
+              }}
+              onSelect={(event) => {
+                if (editable && !composing.current && current.current?.editor.text === event.currentTarget.value)
+                  sync(event.currentTarget)
+              }}
+              onChange={(event) => sync(event.currentTarget)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229 || composing.current) return
+                if (undo && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
+                  event.preventDefault()
+                  change({ text: undo.text, start: undo.start, end: undo.end })
+                  return
+                }
+                if (ghost && !event.shiftKey && ['Tab', 'Escape'].includes(event.key)) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  if (event.key === 'Tab') accept()
+                  else change({}, 'dismiss')
+                } else if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  if (!event.repeat) void submit(event.metaKey || event.ctrlKey)
+                }
+              }}
+            />
+          </div>
+          {running ? (
+            <button key="stop" type="button" disabled={!canStop} title="작업 정지 (Ctrl+C)" aria-label="정지"
+              onClick={(event) => { if (event.detail < 2) void stop() }}>
+              <span className="chat-stop" aria-hidden="true" />
+            </button>
+          ) : (
+            <button key="send" type="button" disabled={!canSend} title="전송" aria-label="전송" onClick={(event) => {
+              if (event.detail >= 2) return
+              if (composing.current) input.current?.blur()
+              void submit(false)
+            }}>
+              <Icon name="send" size={19} />
+            </button>
+          )}
+        </div>
+        <div className="chat-hints">
+          {ghost ? (
+            <>
+              <button onClick={accept} title={suggestion?.intent}>
+                Tab 수락
+              </button>
+              <button onClick={() => change({}, 'dismiss')}>Esc 무시</button>
+            </>
+          ) : undo ? (
+            <button onClick={() => change({ text: undo.text, start: undo.start, end: undo.end })}>수락 취소</button>
+          ) : (
+            <button onClick={() => setNote(!note)}>{note ? '메모 닫기' : '복귀 메모'}</button>
+          )}
+          <span>{stopping ? '정지 요청 중' : chat?.pending ? '제출 확인 중' : 'Shift + Enter 줄바꿈'}</span>
+        </div>
+      </div>
+    </section>
+  )
 }

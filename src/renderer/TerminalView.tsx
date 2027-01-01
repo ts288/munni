@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { SplitDirection, TerminalFrame, TerminalInput, TerminalMouse, TerminalSession, TextRun } from '../shared/types'
+import { QuickChat } from './QuickChat'
 import { Icon } from './icons'
 import { cellHeight, cellWidth, terminalFontSize } from '../shared/terminal-metrics'
 import { inputSurface, isInputBackground, terminalColor as color } from './terminal-colors'
@@ -8,10 +9,12 @@ import { showContextMenu } from './workspace'
 
 interface Props {
   id: string
+  modeRequest?: {terminal:boolean}
+  tabId: string
   paneId: string
   session?: TerminalSession
   splitLabel?: string
-  onSplit: (direction: SplitDirection) => void
+  onSplit?: (direction: SplitDirection) => void
   connected: boolean
   active: boolean
   visible: boolean
@@ -19,7 +22,8 @@ interface Props {
   onFirstFrame?: () => void
   onFocused: (stamp: number) => void
   onSelect: () => void
-  onClose: () => void
+  onClose?: () => void
+  onBackground?: () => void
   report: (error: unknown) => void
 }
 
@@ -64,7 +68,7 @@ const Line = memo(function Line({ runs }: { runs: TextRun[] }) {
   return run.text === b.text && run.width === b.width && run.fg === b.fg && run.bg === b.bg && run.flags === b.flags && run.href === b.href
 }))
 
-export function TerminalView({ id, paneId, session, splitLabel, onSplit, active, visible, connected, focusRequest, onFirstFrame, onFocused, onSelect, onClose, report }: Props) {
+export function TerminalView({ modeRequest, id, tabId, paneId, session, splitLabel, onSplit, active, visible, connected, focusRequest, onFirstFrame, onFocused, onSelect, onClose, onBackground, report }: Props) {
   const host = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const menu = useRef<HTMLDivElement>(null)
@@ -77,7 +81,15 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
   const pressed = useRef<{ pointerId: number; input: TerminalMouse } | null>(null)
   const exists = !!session
   const running = session?.processStatus === 'running'
-  const interactive = connected && ready && running
+  const supportsChat = !!session && running && (session.agent === 'codex' || !!session.quick)
+  const [mode, setMode] = useState<'terminal' | 'chat'> (session?.quick ? 'chat' : 'terminal')
+  useLayoutEffect(() => {
+    if (modeRequest) setMode(modeRequest.terminal ? 'terminal' : 'chat')
+  },[modeRequest])
+  const chat = supportsChat && mode === 'chat'
+  const [requested, requestVersion] = useState<string>()
+  const [painted, setPainted] = useState<string>()
+  const interactive = connected && ready && running && !chat
   const tracking = interactive && visible ? frame?.mouseTracking : undefined
 
   const [container] = useState(() => {
@@ -90,7 +102,7 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
     const slot = document.getElementById(`pane-slot-${paneId}`)
     if (slot && container.parentNode !== slot) {
       slot.appendChild(container)
-      if (hadFocus && active && visible && ready) input.current?.focus()
+      if (hadFocus && active && visible && ready && !chat) input.current?.focus()
     }
   })
   useLayoutEffect(() => () => container.remove(), [container])
@@ -130,7 +142,7 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
         dirty = false
         pending = true
         void remote.frame(id).then(next => {
-          if (!disposed) setFrame(next)
+          if (!disposed) { setFrame(next); setPainted(requested) }
         }).catch(fail).finally(() => {
           pending = false
           if (dirty) requestFrame()
@@ -174,16 +186,19 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
       unsubscribe()
       element.removeEventListener('wheel', wheel)
       observer.disconnect()
+      if (cols && rows) void remote.resize(id, 0, 0, 0, 0).catch(() => {})
       cancelAnimationFrame(raf)
     }
-  }, [id, visible, ready, running, connected])
+  }, [id, visible, ready, running, connected, requested, chat])
 
   useEffect(() => {
-    if (focusRequest !== undefined && active && visible && ready) {
+    if (focusRequest !== undefined && active && visible && ready && chat) {
+      onFocused(focusRequest)
+    } else if (focusRequest !== undefined && active && visible && ready) {
       if (focusRequest !== 0 || document.activeElement === document.body) input.current?.focus()
       onFocused(focusRequest)
     }
-  }, [active, visible, ready, focusRequest, onFocused])
+  }, [active, visible, ready, chat, focusRequest, onFocused])
 
   useEffect(() => {
     if (visible && active && ((ready && frame) || error)) onFirstFrame?.()
@@ -194,11 +209,12 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
     void remote.input(id, event).catch(error => setError(String(error)))
   }, [id, interactive])
 
-  // Decide who owns the gesture on press. Holding Shift or starting on a
-  // link keeps the browser's text selection and Munni's link handling.
+  // Keep secondary clicks local so opening the pane menu never clicks in the PTY.
   function pointerDown(event: React.PointerEvent<HTMLDivElement>) {
     if (!tracking || event.pointerType !== 'mouse' || pressed.current) return
     const button = event.button
+    if (button !== 0 && button !== 1) return
+    if (button === 0 && event.ctrlKey && navigator.platform.startsWith('Mac')) return
     if (event.shiftKey) {
       // Start selection at the pointer. Clearing ranges while the textarea
       // is focused would also remove the caret macOS needs for composition.
@@ -210,7 +226,6 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
       return
     }
     if (button === 0 && isLink(event.target)) return
-    if (button !== 0 && button !== 1 && button !== 2) return
     event.preventDefault()
     event.currentTarget.setPointerCapture(event.pointerId)
     // Focus clears a prior drag selection and preserves an existing IME caret.
@@ -255,14 +270,6 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
     return () => window.clearTimeout(timeout)
   }, [copied])
 
-  function contextMenu(event: React.MouseEvent) {
-    if (tracking && event.button === 2 && !event.shiftKey && host.current?.contains(event.target as Node)) {
-      event.preventDefault()
-      return
-    }
-    showContextMenu(event, menu.current!)
-  }
-
   function copy() {
     const selection = window.getSelection()
     if (!selection || !host.current?.contains(selection.anchorNode) || selection.isCollapsed) return
@@ -297,6 +304,15 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
     }
     if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) return
     if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229 || event.key === 'Dead') return
+    if (onBackground && event.key === 'Enter' && (navigator.platform.startsWith('Mac') ? event.metaKey : event.ctrlKey)
+        && !event.altKey && !event.shiftKey) {
+      event.preventDefault()
+      if (interactive && !event.repeat) {
+        void remote.input(id, { kind: 'key', code: 'Enter', text: '', mods: 0 })
+          .then(onBackground).catch(error => setError(String(error)))
+      }
+      return
+    }
     const name = event.key.toLowerCase()
     if (event.metaKey || (event.ctrlKey && event.shiftKey)) {
       if (name === 'c' || name === 'v') {
@@ -319,6 +335,17 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
     element.value = ''
   }
 
+  function finishComposition(element: HTMLTextAreaElement) {
+    if (!composing.current) return
+    composing.current = false
+    element.classList.remove('composing')
+    queueMicrotask(() => {
+      if (composing.current || !element.isConnected) return
+      commitText(element)
+      send({ kind: 'composition', active: false })
+    })
+  }
+
   const cursor = { left: Math.max(0, frame?.x ?? 0) * cellWidth, top: Math.max(0, frame?.y ?? 0) * cellHeight }
   const composingBackground = frame && isInputBackground(frame.lines[frame.y]?.[0]?.bg) ? inputSurface : undefined
   return createPortal(<section className={`terminal-pane ${active && visible ? 'is-active' : ''}`}
@@ -331,13 +358,24 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
       <button type="button" onClick={copy} disabled={!ready}>Copy selection</button>
       <button type="button" onClick={() => void clipboard.read().then(paste).catch(error => setError(String(error)))}
         disabled={!interactive}>Paste</button>
-      <hr />
-      <button type="button" onClick={() => onSplit('right')} disabled={!connected}>Split Right</button>
-      <button type="button" onClick={() => onSplit('down')} disabled={!connected}>Split Down</button>
-      <hr />
-      <button type="button" className="delete-item" onClick={onClose} disabled={!connected}>End session</button>
+      {onSplit && <>
+        <hr />
+        <button type="button" onClick={() => onSplit('right')} disabled={!connected}>Split Right</button>
+        <button type="button" onClick={() => onSplit('down')} disabled={!connected}>Split Down</button>
+      </>}
+      {onClose && <>
+        <hr />
+        <button type="button" className="delete-item" onClick={onClose} disabled={!connected}>End session</button>
+      </>}
     </div>
-    <div className="terminal-body" onContextMenu={contextMenu}>
+    {supportsChat && <div className="chat-modes" role="group" aria-label="대화 보기">
+      <button aria-pressed={!chat} onClick={() => { setMode('terminal'); requestAnimationFrame(() => input.current?.focus()) }}>터미널</button>
+      <button aria-pressed={chat} onClick={() => setMode('chat')}>채팅</button>
+    </div>}
+    {supportsChat && visible && connected && <QuickChat session={session} tabId={tabId} focus={focusRequest ?? 0}
+      reveal={() => setMode('terminal')} active={active} terminal={!chat} refreshFrame={requestVersion}
+      frame={{ version:painted, bottom:!!frame && frame.offset + frame.lines.length >= frame.total }} />}
+    <div className="terminal-body" hidden={chat} inert={chat} onContextMenu={event => showContextMenu(event, menu.current!)}>
       <div className="terminal-surface" ref={host} style={{ ...terminalStyle, backgroundColor: frame && color(frame.background, 'background') }}
         onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={release}
         onPointerCancel={release} onLostPointerCapture={release}
@@ -361,18 +399,14 @@ export function TerminalView({ id, paneId, session, splitLabel, onSplit, active,
             event.currentTarget.classList.add('composing')
           }}
           onInput={event => {
-            if (!composing.current && !(event.nativeEvent as InputEvent).isComposing) commitText(event.currentTarget)
-          }}
-          onCompositionEnd={event => {
+            const { isComposing, inputType } = event.nativeEvent as InputEvent
+            if (isComposing) return
             const element = event.currentTarget
-            composing.current = false
-            element.classList.remove('composing')
-            queueMicrotask(() => {
-              if (composing.current || !element.isConnected) return
-              commitText(element)
-              send({ kind: 'composition', active: false })
-            })
-          }} />
+            if (!composing.current) return commitText(element)
+            // Chromium can erase the last Hangul jamo without firing compositionend.
+            if (inputType === 'deleteContentBackward' && !element.value) finishComposition(element)
+          }}
+          onCompositionEnd={event => finishComposition(event.currentTarget)} />
         {frame && frame.total > frame.lines.length && frame.offset + frame.lines.length < frame.total &&
           <div className="vt-scroll" style={{ top: `${100 * frame.offset / frame.total}%`, height: `${100 * frame.lines.length / frame.total}%` }} />}
       </div>

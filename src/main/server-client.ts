@@ -14,6 +14,10 @@ interface Pending {
   timeout: NodeJS.Timeout
 }
 
+// The request left the client, but its outcome is unknown. Callers must not
+// treat a lost reply as evidence that a non-idempotent write failed.
+export class LostServerReply extends Error {}
+
 export class ServerClient {
   private socket?: Socket
   private connecting?: Promise<void>
@@ -71,7 +75,7 @@ export class ServerClient {
           this.socket = undefined
           for (const { reject, timeout } of this.pending.values()) {
             clearTimeout(timeout)
-            reject(new Error('Terminal server disconnected'))
+            reject(new LostServerReply('Terminal server disconnected'))
           }
           this.pending.clear()
           if (established && !this.disposed) {
@@ -173,7 +177,7 @@ export class ServerClient {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`Terminal server timed out: ${method}`))
+        reject(new LostServerReply(`Terminal server timed out: ${method}`))
         if (method !== 'task.get') socket.destroy()
       }, 5000)
       this.pending.set(id, { resolve: result => resolve(result as Methods[M][1]), reject, timeout })

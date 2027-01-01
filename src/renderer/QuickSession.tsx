@@ -91,6 +91,7 @@ export function QuickSession() {
     function key(event: KeyboardEvent) {
       if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return
       if (event.key === 'Escape') {
+        if (document.querySelector('.chat-ghost')) return
         event.preventDefault()
         event.stopPropagation()
         if (!creating.current) hide()
@@ -124,15 +125,15 @@ export function QuickSession() {
     }
   }
 
-  function reveal() {
-    void quick.reveal(session?.paneId).then(hide).catch(report)
+  function reveal(terminal = false) {
+    void quick.reveal(session?.paneId, terminal).then(hide).catch(report)
   }
   return <main className="quick-session">
     <header>
       <IconButton icon="close" label="창 숨기기 · Esc" onClick={hide} disabled={busy} />
       <strong>{showChat ? tab?.name : '빠른 세션'}</strong>
       <div>
-        <IconButton icon="expand" label="본창에서 열기" onClick={reveal} disabled={busy} />
+        <IconButton icon="expand" label="본창에서 열기" onClick={() => reveal()} disabled={busy} />
         {showChat && <IconButton icon="compose" label={'새 세션 · ' + cmd + 'N'} onClick={() => setPicking(true)} />}
       </div>
     </header>
@@ -151,7 +152,7 @@ export function QuickSession() {
             else void server.reconnect().catch(report)
           }}>다시 연결</button> : '워크스페이스를 불러오는 중…'}
     </div> : showChat ?
-      <QuickChat key={session.id} session={session} tabId={target.tabId} focus={focus} reveal={reveal} /> :
+      <QuickChat key={session.id} session={session} tabId={target.tabId} focus={focus} reveal={() => reveal(true)} /> :
       <WorkspaceList snapshot={snapshot} selected={target.tabId} busy={busy} create={create} reveal={reveal} />}
   </main>
 }

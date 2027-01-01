@@ -24,22 +24,22 @@ export function selectedChecks(work: Work, plan: Plan, node: WorkNode, integrati
     (integration ? c.level === 'integration' : node.id === plan.taskId || c.taskId === node.id))
 }
 
-export function resumeNotes(work: Work, node: WorkNode, plan?: Plan, scoped = false) {
+export function resumeNotes(work: Work, node: WorkNode, plan?: Plan, scoped = false, visible: (e: Work['events'][number]) => boolean = () => true) {
   const root = node.id === work.rootId
   const ids = new Set(scoped ? plan?.phases?.map(p => p.taskId).filter(Boolean) :
     root ? work.nodes.map(n => n.id) : [node.id])
   // Don't substitute a sibling's history for an unassigned phase.
   const scope = work.nodes.filter(n => ids.has(n.id))
-  const recent = work.events.filter(e => ids.has(e.taskId))
+  const recent = work.events.filter(e => ids.has(e.taskId) && visible(e))
   const decisions = recent.filter(e => e.kind === 'decision')
   const updates = recent.filter(e => e.kind === 'progress' || e.kind === 'change' || e.kind === 'deviation')
   for (const task of scope) {
-    if (task.lastDecision) decisions.push(task.lastDecision)
-    if (task.lastUpdate) updates.push(task.lastUpdate)
+    if (task.lastDecision && visible(task.lastDecision)) decisions.push(task.lastDecision)
+    if (task.lastUpdate && visible(task.lastUpdate)) updates.push(task.lastUpdate)
   }
   const newest = (events: Work['events']) => events.sort((a, b) => b.seq - a.seq)[0]
   const turns = (work.conversations ?? work.events)
-    .filter(e => ids.has(e.taskId) && (e.kind === 'turn' || e.kind === 'discussion'))
+    .filter(e => ids.has(e.taskId) && visible(e) && (e.kind === 'turn' || e.kind === 'discussion'))
   const decision = newest(decisions) ?? recent.findLast(e => e.kind === 'resolution')
   return { turns, recent, decision, update: newest(updates) }
 }

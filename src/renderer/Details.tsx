@@ -1,3 +1,4 @@
+import { workStage } from '../shared/context-recovery'
 import { useLayoutEffect, useState, type ReactNode } from 'react'
 import type { Plan, PlanGroup } from '../shared/plan'
 import { planSections, type PlanSection } from '../shared/plan-sections'
@@ -74,8 +75,9 @@ export function Tests({ work, plan, node, integration, sessions = [], open, fail
   </section>
 }
 
-export function StageSummary({ work, node, plan, integration, phase, showFailures }: {
+export function StageSummary({ work, node, plan, fullPlan = plan, integration, phase, showFailures }: {
   work: Work; node: WorkNode; plan?: Plan | null; integration: boolean; phase?: PlanSection
+  fullPlan?: Plan | null
   showFailures?: () => void
 }) {
   const steps = plan ? progressSteps(work, plan, node) : []
@@ -104,7 +106,7 @@ export function StageSummary({ work, node, plan, integration, phase, showFailure
     current = '선행 작업 대기'
     next = waiting.join(', ') + ' 완료 후 시작'
   } else if (plan) {
-    const complete = steps.length ? !pending.length : node.status === 'completed'
+    const complete = fullPlan?.taskId && fullPlan.status ? workStage(work,fullPlan) === 'done' : steps.length ? !pending.length : node.status === 'completed'
     if (integration || (complete && checks.length && (failed.length || stale.length || unchecked))) {
       inspectFailures = failed.length > 0
       current = checks.every(c => c.level === 'integration') ? '통합 테스트' : '테스트 검증'
@@ -150,6 +152,7 @@ interface Props {
   node?: WorkNode
   integration: boolean
   sessions: TerminalSession[]
+  workspaceSessions?: TerminalSession[]
   activeSession?: TerminalSession
   workspaceId?: string
   visible?: boolean
@@ -178,7 +181,7 @@ export function DetailSidebar({ collapse, centered, ...props }: Props) {
   </aside>
 }
 
-function DetailContent({ work, node, integration, sessions, activeSession, connected, tree, open, preference, openDev,
+function DetailContent({ work, node, integration, sessions, workspaceSessions = sessions, activeSession, connected, tree, open, preference, openDev,
   workspaceId, visible = true, picker, treePlan, phase, group, planNavigation, centered }: Omit<Props, 'collapse'>) {
   const treeChild = tree && !integration && !!(group || phase || (node && node.id !== work?.rootId))
   const initial: Detail = integration ? 'Tests' : node?.worker || phase ? 'Plan' : 'Context'
@@ -214,7 +217,7 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
   const source = sharedPlan ? treePlan : localPlan
   const plan = source?.plan && node && (group ? groupPlan(source.plan, group) : phase ? phasePlan(source.plan, phase) : assignedPlan(source.plan, node.id))
   const progress = work && connected ? treeProgress(work, sessions, plan) : work
-  const terminals = node ? sessionsFor(node.id, sessions) : []
+  const terminals = node ? sessionsFor(node.id, workspaceSessions) : []
   const live = terminals.filter(s => s.processStatus === 'running')
   const session = activeSession?.processStatus === 'running' && activeSession.taskId === node?.id
     ? activeSession : live.find(s => s.agent) ?? live[0]
@@ -235,7 +238,7 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
     </nav>}
   </>
   return <>
-    {node && progress && <StageSummary node={node} work={progress} plan={plan} integration={integration} phase={phase}
+    {node && progress && work && <StageSummary node={node} work={work} plan={plan} fullPlan={source?.plan} integration={integration} phase={phase}
       showFailures={detail === 'Tests' ? undefined : () => select('Tests', true)} />}
     {(!picker || unlinked) && <nav aria-label={unlinked ? 'Terminal details' : 'Task detail views'} className="detail-nav">
       {details.filter(name => !unlinked || name === 'Context' || name === 'Git').map(name =>
@@ -260,7 +263,9 @@ function DetailContent({ work, node, integration, sessions, activeSession, conne
       <div className="plan-content" key={detail}>
         {detail !== 'Context' && controls}
         {detail === 'Context' ? <>
-          <ContextPanel plan={plan || undefined} node={node} work={progress ?? work} sessions={sessions} open={open}
+          <ContextPanel key={[workspaceId,node.id,session?.id,session?.conversationRef,phase?.id,group?.id].join('/')}
+            fullPlan={source?.plan ?? undefined} selected={session} original={work}
+            plan={plan || undefined} node={node} work={progress ?? work} sessions={workspaceSessions} open={open}
             workspaceId={workspaceId} integration={integration} scopeTitle={phase?.title ?? group?.title}
             tests={failed => select('Tests', failed)} git={() => select('Git')} dev={node.id === work.rootId && !group && !phase ? openDev : undefined} />
           {controls}

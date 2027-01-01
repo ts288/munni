@@ -1,5 +1,6 @@
 import { QuickPlacement, QuickPreferences } from './quick-settings'
-import type { QuickSend, QuickSettings, QuickTarget } from '../shared/quick'
+import { Chat } from './chat'
+import type { ChatView, ChatEdit, QuickSettings, QuickTarget } from '../shared/quick'
 import { Screens, type Display } from './screens'
 import type { PageTarget, PaneLink, PaneSplit, TerminalInput } from '../shared/types'
 import { createLinkedTask, linkTask } from '../shared/task-link'
@@ -89,7 +90,7 @@ function focusNotificationPane() {
 
 function publish(channel: string, value?: unknown) {
   if (window && !window.isDestroyed()) window.webContents.send(channel, value)
-  if (quick && !quick.isDestroyed() && (channel === 'server:status' || channel === 'terminal:changed')) {
+  if (quick && !quick.isDestroyed() && (channel === 'server:status' || channel === 'terminal:changed' || channel === 'chat:predicting')) {
     quick.webContents.send(channel, value)
   }
 }
@@ -108,6 +109,7 @@ let builds: DevBuilds | undefined
 const client = new ServerClient(
   status => {
     if (status.status === 'disconnected') {
+      chat.revoke(false)
       watchingLayout.clear()
       screens.clear()
     }
@@ -115,15 +117,26 @@ const client = new ServerClient(
     publish('server:status', status)
   },
   event => {
-    if (event.event === 'quick.changed') quick?.webContents.send('quick:changed', event.sessionId)
+    if (event.event === 'quick.changed') chat.historyChanged(event.sessionId)
     else if (event.event === 'session.output') screens.output(event)
     else {
       if (['task.changed', 'work.changed', 'plan.changed'].includes(event.event)) builds?.schedule()
+      if (event.event === 'session.removed' || event.event === 'session.exited') chat.remove(event.sessionId)
+      if (event.event === 'task.changed' || event.event === 'work.changed' || event.event === 'plan.changed') {
+        chat.workChanged(event.event === 'task.changed' ? undefined : event.taskId)
+      }
       notifications.receive(event)
       if (event.event !== 'shell.state') publish('terminal:changed', event)
     }
   },
 )
+
+function chatWindow(display: Display) { return display === 'main' ? window : quick }
+const chat = new Chat(client, () => quickPreferences.value,
+  display => !!chatWindow(display)?.isFocused(), (display,id) => {
+    const target = chatWindow(display)
+    if (target && !target.isDestroyed()) target.webContents.send('quick:changed',id)
+  }, running => publish('chat:predicting', running))
 
 const screens = new Screens(client, id => publish('terminal:dirty', id))
 
@@ -201,9 +214,11 @@ const preferences = {
 function bindWindow(target: BrowserWindow, display: Display) {
   target.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   target.webContents.on('will-navigate', event => event.preventDefault())
-  target.on('focus', () => screens.focus(display))
+  target.on('focus', () => { screens.focus(display); chat.focus(display,true) })
+  target.on('blur', () => chat.blur(display))
   const release = () => {
     if (display === 'main') rendererReady = false
+    chat.release(display)
     screens.clear(display)
     if (watchingLayout.delete(display) && !watchingLayout.size && client.status.status === 'connected') {
       void client.request('layout.snapshot', { watch: false }).catch(() => {})
@@ -346,7 +361,7 @@ function start(launchInfo?: unknown) {
   app.on('second-instance', (_event, _argv, _cwd, info) => {
     if (!notifications.openLaunch(info)) activateWindow()
   })
-  app.on('before-quit', () => client.dispose())
+  app.on('before-quit', () => { chat.dispose(); client.dispose() })
   app.on('window-all-closed', () => { if (!isMac) app.quit() })
   void app.whenReady().then(() => {
     protocol.handle('munni', request => {
@@ -369,8 +384,13 @@ function start(launchInfo?: unknown) {
     }))
     handle('quick:open', openQuick)
     shared('quick:shortcut', () => quickShortcut)
-    shared('quick:reveal', (display, paneId?: string) => {
+    shared('quick:reveal', async (display, paneId?: string, terminal?: boolean) => {
       if (display !== 'quick' || (paneId !== undefined && typeof paneId !== 'string')) throw new Error('Invalid quick session')
+      if (paneId) {
+        const snapshot = await client.request('layout.snapshot', {})
+        if (!snapshot.sessions.some(s => s.paneId === paneId && s.quick)) throw new Error('Invalid quick target')
+        window?.webContents.send('chat:reveal',{ paneId, terminal: terminal === true })
+      }
       endQuickFocus(false)
       pendingPane = paneId
       activateWindow()
@@ -383,6 +403,10 @@ function start(launchInfo?: unknown) {
     handle<[QuickSettings]>('settings:quick', input => {
       const previous = quickPreferences.value
       const settings = quickPreferences.save(input)
+      if (settings.prediction !== previous.prediction || settings.shareDraft !== previous.shareDraft) {
+        chat.revoke()
+        if (settings.position === previous.position) return settings
+      }
       // An agent-only change leaves the window alone. Re-selecting the
       // current position intentionally snaps a dragged window back to it.
       if (settings.agent !== previous.agent && settings.position === previous.position) return settings
@@ -418,14 +442,14 @@ function start(launchInfo?: unknown) {
     handle<[PaneLink, string]>('layout:pair', (link, code) => client.request('agent.accept', { link, code }))
     handle<[string?]>('layout:create-tab', taskId => client.request('tab.create', { taskId }))
     handle<[string]>('layout:add-page', tabId => client.request('tab.addPage', { tabId }))
-    shared<[QuickTarget]>('quick:show', (display, target) => {
-      if (display !== 'quick') throw new Error('Invalid quick window')
-      return client.request('quick.show', target)
-    })
-    shared<[QuickSend]>('quick:send', (display, input) => {
-      if (display !== 'quick') throw new Error('Invalid quick window')
-      return client.request('quick.send', input)
-    })
+    shared<[ChatView?]>('chat:view', (display, view) => chat.view(display,view))
+    shared('chat:predicting', () => chat.predicting)
+    shared<[ChatView,boolean?]>('chat:read', (display, view, recover) => chat.read(display,view,recover))
+    shared<[ChatEdit]>('chat:edit', (display, edit) => chat.edit(display,edit))
+    shared<[ChatEdit]>('chat:send', (display, edit) => chat.send(display,edit))
+    shared<[ChatEdit,number]>('chat:stop', (display, edit, version) => chat.stop(display,edit,version))
+    shared<[ChatView,string,string]>('chat:presented', (display,view,token,version) => chat.presented(display,view,token,version))
+    handle<[QuickTarget & {taskId:string}]>('chat:summary', input => chat.summary(input).catch(() => null))
     shared<[string]>('quick:create', (display, tabId) => {
       if (display !== 'quick') throw new Error('Invalid quick window')
       // layout.changed adds the tab in the background. Only quick:reveal

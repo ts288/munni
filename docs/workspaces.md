@@ -20,7 +20,9 @@ The first time, choose an open workspace with the arrow keys and **Enter**. Munn
 
 The quick window starts at 460 × 510 on the display under the pointer. Drag its header or resize it to keep that position and size until you quit Munni. Selecting a bottom-left, center or bottom-right preset in **Settings…** repositions the window and keeps your current size. Restarting Munni restores the default size at your saved preset.
 
-The quick window shows your messages, final Markdown answers and progress. Creating a quick session adds a terminal tab in the background. Your main window keeps its current workspace and tab. Select **본창에서 열기** to switch to the session in the main window and see logs, approve a request, finish a draft or sign in. Install and approve the [agent hooks](agent-integration.md#restore-tasks-with-codex-or-claude-code) to receive answers.
+In an ordinary terminal running Codex, select **채팅** to send the first message directly. Munni checks the foreground process and the ready input prompt before writing. Pending restores, approval prompts, unsubmitted terminal text and active composition block sending. A saved Codex turn confirms delivery. An unconfirmed message stays in the editor without automatic retries.
+
+The quick window shows your messages, final Markdown answers and progress. Creating a quick session adds a terminal tab in the background. Your main window keeps its current workspace and tab. Select **본창에서 열기** to switch to the session in the main window and see logs, approve a request, finish a draft or sign in. Install and approve the [agent hooks](agent-integration.md#restore-tasks-with-codex-or-claude-code) to receive answers. The agent follows the workspace’s [request history settings](agent-integration.md#workspace-request-history).
 
 - **Enter** sends the message. **Shift Enter** inserts a line break. **⌘ Enter** sends the message once and hides the window.
 - **Esc** closes only the quick window. The session continues, and any unsent text is discarded. On macOS, opening it over another app leaves that app active when you close it.
@@ -30,7 +32,7 @@ After updating from an older terminal server, save active work before following 
 
 ## Selecting text and opening links
 
-Drag to select and copy text in a regular shell. Programs that enable mouse tracking receive clicks and any drag or hover events they request. In those programs, use **Shift + drag** to select and copy with Munni or **Shift + right-click** to open the terminal menu. A brief **복사했어요** toast confirms a successful copy.
+**Right-click** opens Munni’s terminal menu even while Codex or another program is tracking the mouse. Those programs receive left and middle clicks and any drag or hover events they request. To select and copy text, drag in a regular shell or use **Shift + drag** while a program is tracking the mouse. A brief **복사했어요** toast confirms a successful copy.
 
 Click an underlined terminal link to open a web address in your browser or a supported local document in its default app. Hover to see the target of a labeled link (OSC 8). Dragging selects and copies text without opening the link. Relative file paths use the agent or terminal working directory. Line and column suffixes are stripped when opening a file. Executables and arbitrary app URL schemes are blocked.
 

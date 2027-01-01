@@ -7,7 +7,8 @@ export function validateQuickSettings(value: QuickSettings): QuickSettings {
     !['bottom-left', 'bottom-center', 'bottom-right'].includes(value.position)) {
     throw new Error('빠른 세션 설정을 확인해 주세요.')
   }
-  return { agent: value.agent, position: value.position }
+  return { agent: value.agent, position: value.position,
+    ...(value.prediction === true ? { prediction: true, shareDraft: value.shareDraft === true } : {}) }
 }
 
 export class QuickPreferences {

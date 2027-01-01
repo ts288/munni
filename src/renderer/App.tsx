@@ -99,6 +99,8 @@ export function App() {
   }, [])
   const [{ status: connection, error: connectionError }, setConnection] = useConnection(reset, report)
   const connected = connection === 'connected'
+  const [modeRequest,setModeRequest] = useState<{paneId:string; terminal:boolean}>()
+  useEffect(() => window.munni.quick?.onReveal?.(setModeRequest),[])
   const [quickKey, setQuickKey] = useState<string>()
   // A packaged renderer can be refreshed while the previous desktop process
   // is still running. Only offer the button once its IPC endpoint is live.
@@ -189,7 +191,12 @@ export function App() {
   const title = phase?.title ?? selectedTask?.title ?? activeTab?.name
   const attention = activeTab && connected && loaded && <WorkspaceActions works={plans}
     sessions={workspaceSessions} all={sessions} plan={treePlan?.plan}
-    open={id => { setBrowsing(false); void selectSession(id, treeContext) }}
+    open={id => {
+      const session = sessionById.get(id)
+      if (session) setModeRequest({ paneId:session.paneId,terminal:true })
+      setBrowsing(false)
+      void selectSession(id, treeContext)
+    }}
     review={id => {
       switchView('tree')
       setPlanTarget({ tabId: activeTab.id, id })
@@ -502,7 +509,7 @@ export function App() {
               if (!visible && !hasFrame) return []
               return Array.from(terminalPanes(page), ({ id, sessionId }) => {
                 const session = sessionById.get(sessionId)
-                return <TerminalView key={sessionId} paneId={id} id={sessionId} session={session}
+                return <TerminalView modeRequest={modeRequest?.paneId === id ? modeRequest : undefined} tabId={tab.id} key={sessionId} paneId={id} id={sessionId} session={session}
                   report={report}
                   splitLabel={page.kind === 'split' && session ? agentLabel(session, families) : undefined}
                   onSplit={direction => void createSession({ paneId: id, direction })}

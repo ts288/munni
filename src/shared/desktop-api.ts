@@ -1,4 +1,4 @@
-import type { QuickSettings, QuickSnapshot, QuickTarget, QuickSend } from './quick'
+import type { QuickSettings, QuickTarget, ChatSnapshot, ChatEdit, ChatView } from './quick'
 import type { WorktreeApi } from './git'
 import type { Work, Evidence } from './work'
 import type { Plan, PlanReview, PlanTarget, TestRemoval } from './plan'
@@ -16,12 +16,19 @@ export interface MunniApi {
   quick: {
     isWindow: boolean
     create(tabId: string): Promise<PaneInfo>
-    show(target: QuickTarget): Promise<QuickSnapshot>
-    send(input: QuickSend): Promise<void>
+    view(view?: ChatView): Promise<void>
+    read(view: ChatView, recover?: boolean): Promise<ChatSnapshot>
+    edit(input: ChatEdit): Promise<void>
+    send(input: ChatEdit): Promise<void>
+    stop(input: ChatEdit, stopVersion: number): Promise<void>
+    presented(view: ChatView, token: string, version: string): Promise<void>
+    summary(input: QuickTarget & { taskId: string }): Promise<{ conversationRef?: string; resume?: import('./context-recovery').Resume } | null>
     onChanged(listener: (id: string) => void): () => void
+    onPredicting(listener: (running: boolean) => void): () => void
     open(): Promise<void>
     shortcut(): Promise<string>
-    reveal(paneId?: string): Promise<void>
+    reveal(paneId?: string, terminal?: boolean): Promise<void>
+    onReveal(listener: (target: {paneId: string; terminal: boolean}) => void): () => void
     onOpen(listener: () => void): () => void
   }
   settings: {
@@ -35,7 +42,7 @@ export interface MunniApi {
   git: WorktreeApi
   ready(): Promise<string | undefined>
   work: {
-    show(taskId: string): Promise<Work>
+    show(taskId: string, before?: number): Promise<Work>
     evidence(taskId: string, seq: number): Promise<Evidence>
   }
   plans: {

@@ -38,6 +38,45 @@ function mouseClient() {
   })
 }
 
+async function checkTerminalIme(page, read, until, reports) {
+  const field = "document.querySelector('.vt-input')"
+  const compose = text => page.debugger.sendCommand('Input.imeSetComposition', {
+    text, selectionStart: text.length, selectionEnd: text.length,
+  })
+  const backspace = () => {
+    for (const type of ['keyDown', 'keyUp']) page.sendInputEvent({ type, keyCode: 'Backspace' })
+  }
+  const start = reports().length
+  page.debugger.attach()
+  try {
+    await page.insertText('a메')
+    await compose('ㅁ')
+    await until(field + ".value === 'ㅁ'")
+    // Chromium can delete the preedit without dispatching compositionend.
+    backspace()
+    await until(field + ".value === ''")
+    assert.equal(await read(field + ".classList.contains('composing')"), false, 'deleting the last jamo ends composition')
+    backspace()
+    backspace()
+
+    await compose('ㅎ')
+    await compose('한')
+    await page.debugger.sendCommand('Input.insertText', { text: '한' })
+    await compose('ㄱ')
+    await compose('')
+    await compose('글')
+    await read(field + '.blur(); ' + field + '.focus()')
+    backspace()
+    await page.insertText('!')
+    for (let i = 0; i < 40 && !reports().slice(start).includes('!'); i++) await delay(25)
+    // The raw-mode client also receives mouse motion reports.
+    const keys = reports().slice(start).replace(/\x1b\[<[\d;]+[Mm]/g, '')
+    assert.equal(keys, 'a메\x7f\x7f한글\x7f!', 'only committed text and subsequent Backspaces reach the PTY')
+  } finally {
+    page.debugger.detach()
+  }
+}
+
 async function checkMouse(page, read, until, sessionId) {
   const script = join(dir, 'mouse.cjs')
   writeFileSync(script, '(' + mouseClient.toString() + ')()')
@@ -51,9 +90,16 @@ async function checkMouse(page, read, until, sessionId) {
   await until(surface + ".textContent.includes('▸ Ran npm test')")
   const { x, y } = await read('(' + surface + ').getBoundingClientRect().toJSON()')
   const { cellWidth, cellHeight } = require('../dist/runtime/shared/terminal-metrics')
-  function mouse(type, col, row, modifiers = []) {
+  function mouse(type, col, row, modifiers = [], button = 'left') {
     page.sendInputEvent({ type, x: Math.round(x + cellWidth * col + 1), y: Math.round(y + cellHeight * row + 5),
-      button: 'left', clickCount: 1, modifiers })
+      button, clickCount: 1, modifiers })
+  }
+  async function checkMenu(modifiers = [], button = 'right') {
+    const menu = "document.querySelector('.terminal-pane.is-active .pane-actions:popover-open')"
+    mouse('mouseDown', 2, 1, modifiers, button)
+    mouse('mouseUp', 2, 1, modifiers, button)
+    await until(menu + "?.textContent.includes('Split Right')")
+    await read(menu + '.hidePopover()')
   }
   function drag(row, shift = false) {
     const mods = shift ? ['shift'] : []
@@ -65,12 +111,16 @@ async function checkMouse(page, read, until, sessionId) {
   const hasCaret = "document.activeElement.matches('.vt-input') && getSelection().type === 'Caret'"
   await read("document.querySelector('.vt-input').focus()")
   assert.equal(await read(hasCaret), true, 'terminal starts with an insertion point')
+  await checkMenu()
+  await checkMenu(['shift'])
+  if (process.platform === 'darwin') await checkMenu(['control'], 'left')
   mouse('mouseDown', 0, 0)
   mouse('mouseUp', 0, 0)
   await until(surface + ".textContent.includes('Expanded')")
   assert.equal(await read(hasCaret), true, 'a reported click preserves the IME insertion point')
   drag(1)
   const reports = () => readFileSync(script + '.log', 'utf8')
+  assert.doesNotMatch(reports(), /\x1b\[<\d+;3;2[Mm]/, 'menu clicks must not reach the PTY')
   for (let i = 0; i < 40 && !reports().includes('\x1b[<0;5;2m'); i++) await delay(25)
   assert.ok(reports().includes('\x1b[<0;1;2M\x1b[<32;5;2M\x1b[<0;5;2m'), JSON.stringify(reports()))
   assert.deepEqual(copies, [])
@@ -84,8 +134,10 @@ async function checkMouse(page, read, until, sessionId) {
   mouse('mouseUp', 2, 1)
   await until(hasCaret)
   assert.deepEqual(copies, ['copy'])
+  await checkTerminalIme(page, read, until, reports)
   await input('\x03')
   await until(surface + ".textContent.includes('plain text')")
+  await checkMenu()
   drag(0)
   await until(toast + "?.textContent.includes('복사했어요')")
   await until('!' + toast)
@@ -121,9 +173,35 @@ async function smoke() {
   assert.equal(prompts[0].cancelId, 1)
   assert.equal(existsSync(rule), false)
   const settings = Menu.getApplicationMenu().items[0].submenu.items.find(item => item.label === 'Settings…')
+  const tab = id => `document.querySelector('#settings-${id}')`
+  const selected = id => `${tab(id)}?.getAttribute('aria-selected') === 'true' &&
+    document.querySelector('.settings-dialog h3')?.textContent === ${tab(id)}.textContent`
+  const key = (keyCode, modifiers = []) => {
+    for (const type of ['keyDown', 'keyUp']) page.sendInputEvent({ type, keyCode, modifiers })
+  }
   settings.click()
+  await until(selected('theme'))
+  assert.equal(await read('document.activeElement === ' + tab('theme')), true)
+  await read("document.querySelector('.theme-setting button').click()")
+  await until("document.documentElement.dataset.theme === 'light'")
+  await read(tab('theme') + '.focus()')
+  key('Up')
+  await until(selected('server'))
+  assert.equal(await read("document.querySelector('.server-setting').innerText.includes('Terminal server')"), true)
+  key('Down')
+  await until(selected('theme'))
+  key('Down')
+  await until(selected('quick'))
+  key('Tab')
+  await until('document.activeElement.matches(".quick-setting select")')
+  assert.equal(await read('document.querySelectorAll(".quick-setting input")[1].disabled'), true)
+  await read(tab('notification') + '.click()')
+  await until(selected('notification'))
+  assert.equal(await read("document.querySelectorAll('.notification-setting button').length"), 2)
+  await read(tab('codex') + '.click()')
+  await until(selected('codex'))
   const toggle = `document.querySelector('.codex-setting [role="switch"]')`
-  await until(`${toggle}?.getAttribute('aria-checked') === 'false'`)
+  await until(`${toggle}?.checkVisibility() && ${toggle}.getAttribute('aria-checked') === 'false'`)
   await read(`${toggle}.click()`)
   await until(`${toggle}.getAttribute('aria-checked') === 'true'`)
   assert.equal(prompts.length, 2)
@@ -131,8 +209,12 @@ async function smoke() {
   await read(`${toggle}.click()`)
   await until(`${toggle}.getAttribute('aria-checked') === 'false'`)
   assert.equal(existsSync(rule), false)
-  await read("document.querySelector('.settings-dialog').close()")
-  await read("document.querySelector('.workspace-empty .primary-button').click()")
+  await read("document.querySelector('.settings-dialog .icon-button').click()")
+  await until("!document.querySelector('.settings-dialog')")
+  const pty = require('node-pty')
+  const spawn = pty.spawn
+  let primary
+  pty.spawn = (...args) => primary = spawn(...args)
   const ready = "!!document.querySelector('.vt-input:not([readonly])')"
   await until(ready)
   const before = await read('window.munni.layout.snapshot()')

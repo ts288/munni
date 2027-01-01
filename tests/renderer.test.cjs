@@ -578,7 +578,7 @@ test('attention dot clears on resolution, task details retain context and fold d
   assert.match(detail, /메인 에이전트와 대화/)
 })
 
-test('Context preserves conversation order and read-only phases below the recap, while the workspace shows current actions', () => {
+test('Context shows newest exchanges first and read-only phases below the recap, while the workspace shows current actions', () => {
   const { ContextPanel } = require('../src/renderer/Activity')
   const { work, sessions } = fixture()
   work.open = []
@@ -597,7 +597,7 @@ test('Context preserves conversation order and read-only phases below the recap,
   const { workspaceActions } = require('../src/renderer/WorkspaceActions')
   const reminders = () => workspaceActions([work], sessions, sessions).map(r => r.event.action)
   assert.deepEqual(reminders(), ['Pick a color'])
-  assert.match(html, /최근 결정.*Internal decision.*Because this is safer.*Old discussion.*How\?.*First answer.*Why\?.*Second answer/s)
+  assert.match(html, /최근 결정.*Internal decision.*Because this is safer.*Why\?.*Second answer.*How\?.*First answer.*Old discussion/s)
   assert.doesNotMatch(html, /#7|Added · Example|Passed tests|Obsolete|Pick a color|메인 에이전트와 대화/)
   assert.match(html, /1\. Reproduce.*2\. Fix/s)
   assert.equal(html.match(/type="checkbox"/g).length, 2)
@@ -606,7 +606,7 @@ test('Context preserves conversation order and read-only phases below the recap,
   assert.doesNotMatch(render(ContextPanel, { ...props, node: work.nodes[1] }), /Second answer|Pick a color|Reproduce/)
   work.events.push({ taskId: 'api', kind: 'turn', seq: 13, question: 'Another task?', summary: 'Worker answer' })
   assert.deepEqual(reminders(), ['Pick a color'])
-  assert.match(render(ContextPanel, props), /Worker answer/s)
+  assert.doesNotMatch(render(ContextPanel, props), /Worker answer/s)
 })
 
 test('sidebar selection is independent from the agent state and workspace priority', () => {

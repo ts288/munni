@@ -55,6 +55,13 @@ module.exports = async function checkQuick(win, read, until) {
   }
   assert.equal(!!await read('window.munni.quick.shortcut()'), globalShortcut.isRegistered('CommandOrControl+Shift+Space'))
   const spawn = pty.spawn
+  const history = require('../../dist/runtime/server/chat-history')
+  const stored = []
+  history.readHistory = async () => history.projectTurns(stored)
+  const save = (question,answer) => stored.unshift({ id:'api'+stored.length, status:'completed', items:[
+    {type:'userMessage',id:'u',content:[{type:'text',text:question}]},
+    {type:'agentMessage',id:'a',phase:'final_answer',text:answer}
+  ]})
   const launches = []
   // No live model or shell commands from the composer. Keep real PTYs and
   // send known hook events through the same isolated server as the workbench.
@@ -66,7 +73,13 @@ module.exports = async function checkQuick(win, read, until) {
     Object.defineProperty(terminal, 'process', { get: () => provider })
     const writes = []
     terminal.write = data => writes.push(data)
-    launches.push({ provider, writes })
+    const onData = terminal.onData.bind(terminal)
+    const launch = { provider, writes }
+    Object.defineProperty(terminal, 'onData', { value: fn => {
+      launch.output = fn
+      return onData(fn)
+    } })
+    launches.push(launch)
     return terminal
   }
   try {
@@ -136,7 +149,8 @@ module.exports = async function checkQuick(win, read, until) {
     assert.equal(launches[0].provider, 'codex')
     const link = { tabId: main.tabId, sessionId: paneA.sessionId, paneId: paneA.id }
     const agent = { ...link, provider: 'codex', conversationId: 'quick-check' }
-    await request('agent.bind', { ...agent, source: 'startup', cwd: process.env.MUNNI_RUNTIME_DIR })
+    const board = () => request('requests.show', { tabId: link.tabId })
+    assert.equal((await board()).enabled, true)
     await view.wait('!document.querySelector(".quick-status")')
     assert.equal(await view.query('!!document.querySelector(".vt-input")'), false)
     await assert.rejects(view.query('window.munni.terminal.attach(' + JSON.stringify(link.sessionId) + ')'))
@@ -151,28 +165,60 @@ module.exports = async function checkQuick(win, read, until) {
     await view.panel.webContents.insertText('테스트')
     view.key('Enter')
     await view.wait('!!document.querySelector(".quick-user")')
+    for (let i=0; i<80 && !launches[0].writes.length; i++) await delay(15)
     assert.deepEqual(launches[0].writes, ['\x1b[200~한글\n테스트\x1b[201~\r'])
-    await request('agent.signal', { ...agent, signal: 'submit', quickText: '한글\n테스트' })
+    stored.push({ id: 'api0', status: 'inProgress', startedAt: Math.floor(Date.now()/1000),
+      items: [{type:'userMessage',id:'u',content:[{type:'text',text:'한글\n테스트'}]}] })
+    await request('agent.bind', { ...agent, source: 'startup', cwd: process.env.MUNNI_RUNTIME_DIR })
+    launches[0].output('\x1b[2J\x1b[H• Working (1s • esc to interrupt)')
+    await view.wait('!!document.querySelector(".quick-composer button[aria-label=정지]:enabled")')
+    const { revision } = await request('requests.list', { link })
+    const { id } = await request('requests.start', { link, revision, kind: 'operation',
+      title: '출력 확인', newGroup: '터미널' })
+    assert.equal((await board()).items[0].turns[0].status, 'in_progress')
+    launches[0].output('\x1b[2J\x1b[H› ')
     await request('agent.signal', { ...agent, signal: 'permission' })
     await view.wait('!!document.querySelector(".quick-status.waiting button")')
+    assert.equal(await view.query('!!document.querySelector(".quick-composer button[aria-label=정지]")'), false)
+    await request('requests.update', { link, id, summary: '출력 확인 완료', status: 'completed' })
+    stored.length = 0
+    save('한글\n테스트','**완료**\n\n![secret](https://example.invalid/secret)')
     await request('agent.signal', { ...agent, signal: 'stop', quickText: '**완료**\n\n![secret](https://example.invalid/secret)' })
     await view.wait('!!document.querySelector(".quick-answer strong")')
     assert.equal(await view.query('document.querySelectorAll(".quick-user").length'), 1)
     assert.equal(await view.query('!!document.querySelector(".quick-answer img")'), false)
     assert.equal(await view.query('document.body.innerText.includes("private-exec-log")'), false)
+    assert.equal((await board()).items[0].turns[0].status, 'completed')
     await view.panel.webContents.insertText('다음')
     await view.wait('!!document.querySelector(".quick-composer button:enabled")')
     await view.close('Enter', cmd)
     assert.equal(launches[0].writes.length, 2)
-    await request('agent.signal', { ...agent, signal: 'submit', quickText: '다음' })
-    await request('agent.signal', { ...agent, signal: 'stop', quickText: '두 번째 답변' })
+    save('다음','두 번째 답변')
+    await request('agent.signal', { ...agent, signal: 'stop', quickText: 'ignored' })
     view = await open()
     await view.wait(active(paneA.id) + ' && ' + ready)
     await view.wait('document.body.innerText.includes("두 번째 답변")')
     assert.deepEqual(view.panel.getBounds(), moved)
+    // An ordinary workbench tab never becomes a shortcut session. Both chat
+    // surfaces for the selected quick tab share the same draft and selection.
+    await view.wait('document.querySelector(".quick-composer textarea:not([readonly])") !== null')
+    await view.panel.webContents.insertText('같은 초안')
+    await view.wait('document.activeElement.value === "같은 초안"')
+    await view.query('document.activeElement.setSelectionRange(1,3)')
+    await view.wait('document.activeElement.selectionStart===1 && document.activeElement.selectionEnd===3')
+    await view.wait('window.munni.quick.read(' + JSON.stringify({...link,mode:'chat'}) + ').then(c=>c.editor.start===1 && c.editor.end===3)')
+    await read('document.querySelectorAll(".terminal-tab-select")[1].click()')
+    await until('document.querySelector(".quick-composer textarea")?.value==="같은 초안"')
+    assert.deepEqual(await read('Array.from(document.querySelectorAll(".quick-answer"),e=>e.innerText)'),
+      await view.query('Array.from(document.querySelectorAll(".quick-answer"),e=>e.innerText)'))
+    assert.deepEqual(await read('Array.from(document.querySelectorAll(".quick-composer textarea"),e=>[e.selectionStart,e.selectionEnd])'),[[1,3]])
+    await read('document.querySelectorAll(".terminal-tab-select")[0].click()')
+    await until(focus(main.paneId))
     Menu.getApplicationMenu().items[0].submenu.items.find(item => item.label === 'Settings…').click()
+    await until('document.querySelector("#settings-quick")?.checkVisibility()')
+    await read('document.querySelector("#settings-quick").click()')
     const select = 'document.querySelector(".quick-setting select")'
-    await until(select + '?.value === "codex"')
+    await until(select + '?.checkVisibility() && ' + select + '.value === "codex"')
     await read('document.querySelectorAll(".quick-setting button")[2].click()')
     await until('document.querySelectorAll(".quick-setting button")[2].getAttribute("aria-pressed") === "true"')
     assert.deepEqual(view.panel.getBounds(), quickBounds(area, 'bottom-right'))

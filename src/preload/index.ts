@@ -17,11 +17,29 @@ const api: MunniApi = {
     isWindow: process.argv.includes('--munni-quick-window'),
     open: () => ipcRenderer.invoke('quick:open'),
     create: tabId => ipcRenderer.invoke('quick:create', tabId),
-    show: target => ipcRenderer.invoke('quick:show', target),
-    send: input => ipcRenderer.invoke('quick:send', input),
+    view: view => ipcRenderer.invoke('chat:view', view),
+    read: (view,recover) => ipcRenderer.invoke('chat:read',view,recover),
+    edit: input => ipcRenderer.invoke('chat:edit',input),
+    presented: (view,token,version) => ipcRenderer.invoke('chat:presented',view,token,version),
+    summary: input => ipcRenderer.invoke('chat:summary',input),
+    send: input => ipcRenderer.invoke('chat:send', input),
+    stop: (input, version) => ipcRenderer.invoke('chat:stop', input, version),
     onChanged: listener => subscribe('quick:changed', listener),
+    onPredicting: listener => {
+      // A newly opened window can join an in-flight prediction.
+      let initial = true
+      const unsubscribe = subscribe<boolean>('chat:predicting', running => {
+        initial = false
+        listener(running)
+      })
+      void ipcRenderer.invoke('chat:predicting').then(running => {
+        if (initial) listener(running)
+      }).catch(() => {})
+      return () => { initial = false; unsubscribe() }
+    },
     shortcut: () => ipcRenderer.invoke('quick:shortcut'),
-    reveal: paneId => ipcRenderer.invoke('quick:reveal', paneId),
+    reveal: (paneId,terminal) => ipcRenderer.invoke('quick:reveal', paneId,terminal),
+    onReveal: listener => subscribe('chat:reveal',listener),
     onOpen: listener => subscribe('quick:open', listener),
   },
   settings: {
@@ -38,7 +56,7 @@ const api: MunniApi = {
   },
   ready: () => ipcRenderer.invoke('workbench:ready'),
   work: {
-    show: taskId => ipcRenderer.invoke('work:show', taskId),
+    show: (taskId,before) => ipcRenderer.invoke('work:show', taskId,before),
     evidence: (taskId, seq) => ipcRenderer.invoke('work:evidence', taskId, seq),
   },
   plans: {
