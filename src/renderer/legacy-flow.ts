@@ -2,9 +2,9 @@ import type { Change, Comparison, Graph, Pipeline } from '../shared/plan-flow'
 
 // Accept only the old skill's vertical boxes, two-way decisions and explicit
 // endpoints. An unknown connector must leave the original diagram intact.
-const marks = new Map<string, Change>([['[+]', 'added'], ['[-]', 'removed'], ['[~]', 'changed']])
+const marks = new Map<string, Change>([['[+]', 'added'], ['[~]', 'changed']])
 
-function readColumn(source: string): Graph | undefined {
+function readColumn(source: string, after = false): Graph | undefined {
   const lines = source.split('\n').map(s => s.trim())
   if (lines.some(line => line.length > 512)) return
   const nodes: Graph = new Map()
@@ -19,7 +19,7 @@ function readColumn(source: string): Graph | undefined {
       // Strip a right-hand rail only while traversing a known side path.
       if (rail) row = row.replace(/ +│$/, '')
       return row.replace(/\s*(\[[+~-]\])$/, marker => {
-        change = marks.get(marker.trim())
+        if (after) change = marks.get(marker.trim())
         return ''
       })
     }
@@ -89,7 +89,7 @@ export function legacyFlows({ asIs, toBe }: Pipeline): Comparison[] | undefined 
   if (left.length !== right.length || left.length > 12) return
   const pairs: Comparison[] = []
   for (let i = 0; i < left.length; i++) {
-    const before = readColumn(left[i]), after = readColumn(right[i])
+    const before = readColumn(left[i]), after = readColumn(right[i], true)
     if (!before || !after) return
     const title = [...before.keys()].find(name => after.has(name)) ?? '처리 흐름 ' + (i + 1)
     pairs.push({ title, asIs: before, toBe: after })

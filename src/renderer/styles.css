@@ -487,10 +487,8 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
 .plan-task .git-pr { border-color: var(--line); }
 .plan-task .git-pr summary { white-space: pre-wrap; }
 .plan-flow { margin: 8px 0 14px; cursor: auto; }
-.flow-key { display: flex; gap: 12px; flex-wrap: wrap; font-size: var(--doc-caption); margin-bottom: 6px; }
 .plan-flow .added { color: var(--green); }
 .plan-flow .changed { color: var(--accent); }
-.plan-flow .removed { color: var(--danger); }
 .flow-comparison {
   background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
   overflow: hidden; container-type: inline-size;
@@ -499,12 +497,14 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
 .flow-comparison > summary { font-size: var(--doc-subheading); padding: 8px 12px; }
 .flow-comparison > summary::marker, .flow-source > summary { color: var(--subtle); }
 .flow-comparison > summary:hover, .flow-source > summary:hover { color: var(--accent); }
-.flow-problem { color: var(--subtle); padding: 0 12px 9px; }
+.flow-problem { color: var(--subtle); padding: 0 12px 9px; word-break: keep-all; overflow-wrap: anywhere; }
 .flow-source > summary { font-size: var(--doc-caption); padding: 6px 0; }
 .flow-compare { display: flex; flex-wrap: wrap; gap: 1px; background: var(--line); border-top: 1px solid var(--line); }
-.flow-route { flex: 1 0 0; background: var(--surface); padding-bottom: 6px; }
-.flow-caption { color: var(--subtle); font-weight: 700; font-size: var(--doc-caption); padding: 9px 12px 0; }
-.flow-route + .flow-route .flow-caption { color: var(--accent); }
+.flow-compare > .flow-route {
+  flex: 1 0 0; min-width: 0; background: var(--surface); margin: 0; padding-bottom: 4px;
+}
+.flow-caption { color: var(--subtle); font-weight: 700; font-size: var(--doc-caption); padding: 9px 12px 5px; }
+.flow-route[data-side=after] .flow-caption { color: var(--accent); }
 .flow-scroll { overflow-x: auto; overscroll-behavior-x: contain; }
 .flow-scroll:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .flow-diagram { display: block; max-width: 100%; height: auto; margin-inline: auto; font-size: 13px; }
@@ -514,11 +514,213 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
 .flow-step { color: var(--border); }
 .flow-shape { stroke: currentColor; stroke-width: 1.4; stroke-linejoin: round; fill: var(--panel); }
 .flow-step > text { fill: var(--text); }
-.flow-step:is(.added,.removed,.changed) .flow-shape { fill: color-mix(in srgb, currentColor 9%, var(--panel)); }
+.flow-step > .flow-subtitle { font-size: 12px; fill: var(--subtle); }
+.flow-divider { stroke: var(--border); }
+.flow-step > .flow-field { fill: currentColor; color: var(--subtle); font-size: 12px; }
+.diagram-fields {
+  flex: 1 0 100%; margin-top: 5px; border-top: 1px solid var(--border); padding-top: 4px;
+  color: var(--subtle); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere;
+}
+.diagram-fields .diagram-tag { margin-right: 5px; }
+.flow-boundary { fill: none; stroke: var(--subtle); stroke-dasharray: 5 3; }
+.flow-boundary-title rect { fill: var(--surface); }
+.flow-boundary-title text { fill: var(--text); font-size: 12px; font-weight: 700; }
+.plan-flow [data-change=added] { color: var(--green); }
+.plan-flow [data-change=changed] { color: var(--accent); }
+.flow-link:is([data-change=added],[data-change=changed]) { stroke: currentColor; stroke-width: 1.8; }
+.flow-label:is([data-change=added],[data-change=changed]) text { fill: currentColor; font-weight: bold; }
+.flow-step:is(.added,.changed) .flow-shape { fill: color-mix(in srgb, currentColor 9%, var(--panel)); }
 .flow-mark circle { fill: currentColor; stroke: var(--surface); stroke-width: 1.5; }
 .flow-mark text { fill: var(--surface); font-size: 12px; font-weight: 700; }
+.flow-switch {
+  margin: 0 10px 10px; display: flex; gap: 2px; padding: 3px;
+  background: var(--panel); border-radius: 6px;
+}
+.flow-switch button {
+  flex: 1; height: 28px; font-size: 13px; color: var(--subtle); border-radius: 4px;
+}
+.flow-switch button:hover { background: var(--hover); }
+.flow-switch button[aria-pressed=true] { color: var(--text); background: var(--line); font-weight: 700; }
+.flow-panes { display: flex; gap: 1px; background: var(--line); border-top: 1px solid var(--line); }
+.flow-pane { flex: 1 0 0; min-width: 0; background: var(--surface); }
+.flow-key {
+  display: flex; flex-wrap: wrap; gap: 0 8px; align-items: center;
+  font-size: 12px; color: var(--subtle); padding: 9px 10px 0;
+}
+.flow-key strong { margin-right: auto; color: var(--text); font-size: 13px; }
+.flow-help { padding: 0 10px 10px; text-align: center; color: var(--subtle); font-size: 12px; }
+.flow-step[role=button] { cursor: pointer; outline: none; }
+.flow-step[role=button]:is(:hover,:focus-visible) .flow-shape {
+  stroke: var(--text); stroke-width: 2; fill: var(--hover);
+}
+.flow-info {
+  position: fixed; inset: auto; margin: 0; width: min(340px, 100vw - 16px); max-height: min(50vh, 380px);
+  overflow: auto; overscroll-behavior: contain; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--panel); color: var(--text); padding: 12px 14px; box-shadow: 0 6px 18px #0003;
+  font-size: 13px; line-height: 1.65; user-select: text; word-break: keep-all; overflow-wrap: anywhere;
+}
+.flow-info > div { margin-top: 7px; }
+.flow-info > div + div { border-top: 1px solid var(--line); padding-top: 7px; color: var(--subtle); }
+.flow-info > button { float: right; margin-left: 6px; width: 24px; font-size: 18px; line-height: 22px; }
+.flow-info > button:hover { color: var(--accent); }
 @container (max-width: 660px) {
-  .flow-route { flex-basis: 100%; }
+  .flow-compare > .flow-route { flex-basis: 100%; }
+}
+.diagram-subtitle { padding: 0 12px 6px; font-weight: bold; }
+.diagram-path {
+  --wire: var(--subtle); padding: 4px 9px 9px; font-size: 13px; line-height: 1.5;
+  text-align: left; overflow-wrap: anywhere; word-break: keep-all; white-space: normal;
+}
+.diagram-path > * + *, .diagram-row + .diagram-row { margin-top: 9px; }
+.diagram-path > :has(> :last-child > .diagram-next) + *,
+.diagram-row:has(> .diagram-next) + .diagram-row { margin-top: 0; }
+.diagram-box {
+  background: var(--panel); color: var(--text); border-radius: 6px;
+  border: 1px solid var(--border); padding: 7px 10px; min-width: 0; scroll-margin: 12px;
+}
+.diagram-box:is(.changed,.added) {
+  border-color: currentColor; background: color-mix(in srgb, currentColor 7%, var(--panel));
+}
+.diagram-name { display: flex; gap: 3px 7px; align-items: baseline; flex-wrap: wrap; }
+.diagram-name strong { flex: 1 1 6em; text-wrap: pretty; }
+.diagram-name span {
+  margin-left: auto; font-size: 11.5px; white-space: nowrap; font-weight: 700;
+  border-radius: 4px; padding: 0 4px; background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.kept .diagram-name span { color: var(--subtle); }
+.diagram-detail { color: var(--subtle); margin-top: 3px; font-size: 12px; }
+.diagram-detail + .diagram-detail { border-top: 1px solid var(--line); padding-top: 4px; }
+.diagram-group {
+  min-width: 0; padding: 6px 8px 8px; border: 1px dashed var(--border); border-radius: 8px;
+}
+.diagram-group legend { max-width: 100%; padding: 0 5px; color: var(--subtle); font-weight: bold; font-size: 12px; }
+.diagram-group:has(> :last-child > .diagram-next) { padding-bottom: 0; }
+.diagram-next {
+  position: relative; padding: 4px 4px 4px 34px; color: var(--subtle); font-size: 12px;
+  min-height: 21px; background: linear-gradient(var(--wire), var(--wire)) 20px 0 / 1px 100% no-repeat;
+}
+.diagram-next::after {
+  content: ""; position: absolute; left: 16px; bottom: 0;
+  border: 4.5px solid transparent; border-top: 6px solid var(--wire); border-bottom: 0;
+}
+.diagram-fork > .diagram-box { padding-inline: 7px; }
+.diagram-branches > div { position: relative; margin-left: 20px; padding: 5px 0 0 18px; }
+.diagram-branches > div::before {
+  content: ""; position: absolute; inset: 0 auto 0 0; border-left: 1px solid var(--wire);
+}
+.diagram-row:not(:has(> .diagram-next)) .diagram-branches > div:last-child::before { height: 15px; }
+.diagram-branch { font-size: 12px; }
+.diagram-condition {
+  display: flex; align-items: center; gap: 4px; color: var(--subtle); font-size: 12px;
+  margin-left: -18px; min-height: 20px; padding-bottom: 2px;
+}
+.diagram-condition::before { content: '⟶'; font-size: 16px; line-height: 1; }
+.diagram-branch .diagram-box { padding: 6px 8px; }
+.diagram-jump { border-bottom: 1px dashed var(--border); color: var(--text); text-align: left; }
+.diagram-jump:hover { color: var(--accent); }
+.diagram-box:focus, .diagram-entry:focus, .diagram-grid tr:focus, .diagram-jump:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+.diagram-entry, .diagram-grid tr { scroll-margin: 12px; }
+.diagram-entry { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; border-radius: 4px; }
+.diagram-item:only-child { flex: auto; }
+.diagram-relations { font-size: 12px; font-weight: 400; min-width: 0; }
+.diagram-relation { display: flex; align-items: baseline; flex-wrap: wrap; gap: 1px 4px; }
+.diagram-relation .diagram-condition { margin: 0; padding: 0; min-width: 0; }
+.diagram-relation .diagram-condition::before { content: none; }
+.diagram-relation .diagram-condition::after { content: '→'; line-height: 1; }
+.diagram-relation .diagram-jump { min-width: 0; overflow-wrap: anywhere; }
+.diagram-relation .diagram-box { flex: 1 1 14em; padding: 5px 7px; }
+.diagram-relation .diagram-name strong { flex-basis: auto; }
+.diagram-outline .diagram-relations:has(.diagram-box) { container-type: inline-size; }
+@container (max-width: 280px) {
+  .diagram-relation:has(.diagram-box) .diagram-condition::after { content: "↓"; }
+  .diagram-relation .diagram-box { flex-basis: 100%; }
+}
+.diagram-outline .diagram-relations:has(> div + div) {
+  flex-basis: 100%; margin: 2px 0 4px 10px;
+  & > div { position: relative; padding: 2px 0 4px 14px; }
+  & > div::before {
+    content: ""; position: absolute; top: 0; left: 0; height: 12px; width: 10px;
+    border-left: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  }
+  & > div:not(:last-child)::after {
+    content: ""; position: absolute; top: 12px; left: 0; bottom: 0; border-left: 1px solid var(--border);
+  }
+}
+.diagram-grid .diagram-relations { margin-top: 3px; grid-column: 1 / -1; }
+/* A single short exit fits alongside the source. Let long explanations
+   and multi-way branches use the entire measure in a narrow sidebar. */
+@container (min-width: 268px) {
+  .diagram-fork:not(:has(> .diagram-box .diagram-detail, .diagram-branches > div + div)) {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.14fr);
+    align-items: stretch;
+    & > .diagram-box { display: flex; flex-direction: column; justify-content: center; }
+    & .diagram-branches > div { margin-left: 0; padding-top: 0; }
+    & .diagram-branches > div::before { content: none; }
+    & .diagram-name { gap: 2px 5px; }
+    & .diagram-name strong { flex-basis: 4.6em; }
+  }
+}
+.diagram-review {
+  padding: 7px 10px; margin: 0 9px 9px; font-size: 13px; line-height: 1.6;
+  background: var(--panel); border-left: 2px solid var(--accent);
+  word-break: keep-all; overflow-wrap: anywhere;
+}
+.diagram-review strong { color: var(--accent); font-size: 12px; margin-right: 8px; }
+.diagram-tree-title { color: var(--subtle); font-size: 12px; margin-bottom: 4px; }
+.diagram-outline ul { list-style: none; padding: 0; margin: 0; }
+.diagram-outline ul ul { margin-left: 6px; padding-left: 14px; }
+.diagram-outline li { position: relative; margin: 0; }
+.diagram-outline li + li { margin: 0; }
+.diagram-outline ul ul > li::before, .diagram-outline ul ul > li::after {
+  content: ""; position: absolute; left: -14px; border-left: 1px solid var(--border);
+}
+.diagram-outline ul ul > li::before {
+  top: 0; height: 14px; width: 10px; border-bottom: 1px solid var(--border); border-bottom-left-radius: 4px;
+}
+.diagram-outline ul ul > li:not(:last-child)::after { top: 0; bottom: 0; }
+.diagram-item { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 6px; padding: 4px 5px; border-radius: 4px; }
+.diagram-value { color: var(--subtle); font-size: 12px; }
+.diagram-item:is(.added,.changed), .diagram-grid tr:is(.added,.changed) {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.diagram-tag {
+  font-size: 11.5px; font-weight: 700; line-height: 1.4; white-space: nowrap;
+  border-radius: 3px; padding: 0 4px; background: color-mix(in srgb, currentColor 11%, transparent);
+}
+.diagram-grid {
+  table-layout: fixed; width: 100%; border-collapse: collapse; font-size: 12px;
+  text-align: left; font-variant-numeric: tabular-nums;
+}
+.diagram-grid th, .diagram-grid td {
+  padding: 6px; text-align: inherit; vertical-align: top;
+  border-bottom: 1px solid var(--line); white-space: pre-line; overflow-wrap: anywhere;
+}
+.diagram-grid th { background: var(--panel); color: var(--subtle); font-weight: 600; }
+.diagram-grid td:first-child { font-weight: 600; }
+.diagram-grid td:not(:first-child) { color: var(--text); }
+.diagram-grid .diagram-tag { display: inline-block; margin-left: 4px; }
+.diagram-grid .kept .diagram-tag { color: var(--subtle); }
+.diagram-grid.pair:not(.diagram-time) th:first-child { width: 36%; }
+.diagram-time th:first-child { width: 25px; text-align: center; }
+.diagram-time td { border-left: 1px solid var(--line); }
+.diagram-time td:has(.diagram-idle) { background: linear-gradient(var(--border),var(--border)) 50% 0/1px 100% no-repeat; }
+.diagram-time tr:is(.added,.changed) td:not(:has(.diagram-idle)) { color: inherit; }
+/* Keep long records readable when there is no room for parallel columns. */
+.diagram-grid.stacked {
+  display: block;
+  & thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  & tbody, & tr { display: block; }
+  & tr { padding: 4px 0; border-bottom: 1px solid var(--line); }
+  & td {
+    display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 2px 6px;
+    padding: 2px 5px; border: 0;
+  }
+  & td::before { content: attr(data-column); color: var(--subtle); font-weight: 400; }
+  & .diagram-tag { grid-column: 2; width: fit-content; margin-left: 0; }
+  & th[scope=row] { display: block; padding: 2px 5px; border: 0; }
+  & td:has(.diagram-idle):not(:has(.diagram-relations)) { display: none; }
 }
 .flow-pair {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
@@ -531,6 +733,7 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
   overflow-wrap: normal; font-size: 13.3333px; line-height: 18px; font-variant-ligatures: none;
   tab-size: 4; overscroll-behavior-x: contain;
 }
+.flowchart pre.diagram-source { white-space: pre-wrap; overflow-wrap: anywhere; }
 .flowchart .flow-wide { display: inline-block; text-align: center; }
 .plan-prose {
   --gutter: 23px;

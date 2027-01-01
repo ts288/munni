@@ -2325,23 +2325,23 @@ test('agents can mark ordered phases independently of plan edits and commit veri
   assert.equal(edit.phases[0].status, 'pending')
 })
 
-test('the skill publishes named flow paths through the CLI and survives a server restart', async t => {
+test('the skill publishes diagram views through the CLI and survives a server restart', async t => {
   const { dir, last, restart } = fixture(t)
   const { id } = await request('task.create', { title: 'Example', projectId: dir })
   const skill = readFileSync(join(__dirname, '../skills/munni-terminal/SKILL.md'), 'utf8')
-  const example = skill.split("<<'PLAN'\n")[1].split('\nPLAN\n')[0]
+  const example = skill.match(/--plan-json '([^']+)'/)[1]
   const phase = JSON.parse(example).phases[0]
-  assert.ok(phase.summary && phase.pipeline.asIs.startsWith('@flow ') && phase.pipeline.toBe.includes(' -> '))
+  assert.ok(phase.summary && phase.pipeline.asIs.startsWith('@diagram ') && phase.pipeline.toBe.includes('@sequence '))
   const file = join(dir, 'example.json')
-  writeFileSync(file, example)
-  await planCommand('update', [id, '--file', file, '--json'])
+  await planCommand('update', [id, '--plan-json', example, '--json'])
   const saved = last()
   assert.deepEqual(saved.phases[0].pipeline, phase.pipeline)
   assert.equal(saved.phases[0].summary, phase.summary)
   restart()
   await planCommand('show', [id, '--json'])
   assert.deepEqual(last(), saved)
-  const pair = JSON.parse(skill.split('### Text flowcharts for changed behavior')[1].split('```json\n')[1].split('\n```')[0])
+  const pair = JSON.parse(skill.split('### Diagrams for implementation plans')[1].split('```json\n')[1].split('\n```')[0])
+  assert.match(pair.toBe, /@tree .*@table .*@end\n.* -> /s)
   const next = structuredClone(saved)
   next.phases[0].pipeline = pair
   writeFileSync(file, JSON.stringify(next))
@@ -2349,14 +2349,22 @@ test('the skill publishes named flow paths through the CLI and survives a server
   const changed = last()
   assert.deepEqual(changed.phases[0].pipeline, pair)
   assert.equal(changed.revision, saved.revision + 1)
-  const invalid = structuredClone(changed)
-  invalid.phases[0].pipeline.toBe = '@flow Other\nA -> B'
+  const graphic = JSON.parse(skill.split('### Diagrams for implementation plans')[1].split('```json\n')[2].split('\n```')[0])
+  assert.match(graphic.toBe, /@layout flow.*@decision /s)
+  const comparison = structuredClone(changed)
+  comparison.phases[0].pipeline = graphic
+  writeFileSync(file, JSON.stringify(comparison))
+  await planCommand('update', [id, '--file', file, '--json'])
+  const published = last()
+  assert.deepEqual(published.phases[0].pipeline, graphic)
+  const invalid = structuredClone(published)
+  invalid.phases[0].pipeline.toBe = '@diagram analysis | 분석\nx | 요청\nx -> missing'
   writeFileSync(file, JSON.stringify(invalid))
-  await assert.rejects(planCommand('update', [id, '--file', file, '--json']), /@flow/)
-  await assert.rejects(request('plan.update', { taskId: id, plan: invalid }), /@flow/)
+  await assert.rejects(planCommand('update', [id, '--file', file, '--json']), /Unknown node/)
+  await assert.rejects(request('plan.update', { taskId: id, plan: invalid }), /Unknown node/)
   restart()
   await planCommand('show', [id, '--json'])
-  assert.deepEqual(last(), changed)
+  assert.deepEqual(last(), published)
 })
 
 test('flowchart explanations are revisioned without resetting checked work or shifting prose', async t => {

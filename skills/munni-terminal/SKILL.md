@@ -164,10 +164,10 @@ Before returning or saving a draft or revision, read it as a developer returning
 
 ### Example plan submission
 
-This fictional service allows one refresh per token. Adapt the example to the verified behavior and agreed scope of the actual project. Use `munni plan update "$task" --file plan.json --reason "…"` for a complete file or use stdin.
+This fictional service allows one refresh per token. Adapt the example to the verified behavior and agreed scope of the actual project. Supply the JSON below as a single argument with the verified Task ID.
 
 ```sh
-munni plan update "$task" --current --stdin --reason "Initial design" <<'PLAN'
+munni plan update TASK --current --reason "Initial design" --json --plan-json '
 {
   "goal": "같은 갱신 토큰으로는 새 토큰을 한 번만 발급한다",
   "approach": "현재는 같은 갱신 토큰으로 보낸 두 요청이 겹치면 두 요청 모두 새 토큰을 받을 수 있다.\n\n저장소에서 갱신 토큰을 조회하고 삭제하는 두 단계를 하나로 합친다. 변경 후에는 한 요청만 새 토큰을 받는다. 서버는 나머지 요청을 기존의 토큰 재사용 규칙에 따라 거부한다.",
@@ -177,8 +177,8 @@ munni plan update "$task" --current --stdin --reason "Initial design" <<'PLAN'
       "tabTitle": "토큰 재사용 방지",
       "summary": "현재는 서버가 갱신 토큰을 읽은 뒤 삭제하기 전에 다른 요청도 같은 토큰을 읽을 수 있다. 이 틈을 없애기 위해 저장소에서 조회와 삭제를 한 번에 처리하고, 토큰 값을 돌려받은 요청에만 새 토큰을 발급한다.",
       "pipeline": {
-        "asIs": "@flow 갱신 토큰 사용\n! 먼저 들어온 요청이 토큰을 삭제하기 전에 다른 요청도 같은 토큰을 읽을 수 있다.\n갱신 요청 -> 토큰 조회 -> 토큰이 있는가?\n토큰이 있는가? -> 토큰 삭제 | 예\n토큰 삭제 -> 새 토큰 발급\n토큰이 있는가? -> 요청 거부 | 아니요",
-        "toBe": "@flow 갱신 토큰 사용\n갱신 요청 -> 토큰 조회와 삭제를 한 번에 처리 -> 토큰 값을 받았는가?\n토큰 값을 받았는가? -> 새 토큰 발급 | 예\n토큰 값을 받았는가? -> 요청 거부 | 아니요"
+        "asIs": "@diagram token | 같은 토큰으로 두 요청이 겹치면?\n! 조회와 삭제 사이에 두 요청이 모두 같은 값을 읽을 수 있다.\n@sequence 요청 A | 요청 B\nread | 토큰 조회 성공 | -\nsecond | - | 토큰 조회 성공\nissue | 삭제 후 발급 | -\nagain | - | 이미 읽은 값으로 발급\n@end",
+        "toBe": "@diagram token | 같은 토큰으로 두 요청이 겹치면?\n@review 토큰을 먼저 읽고 지운 요청만 성공한다. 늦은 요청은 기존 거부 응답을 받는다.\n@sequence 요청 A | 요청 B\nread changed | 조회와 삭제를 한 번에 처리 | -\nsecond changed | - | 같은 연산에서 값 없음\nissue | 새 토큰 발급 | -\nreject kept | - | 기존 방식으로 거부\n@end"
       },
       "implementation": "## 작업 배경\n갱신 토큰은 한 번만 사용할 수 있어야 한다. 예를 들어 클라이언트가 첫 응답을 기다리다가 같은 토큰으로 다시 요청해도 서버는 갱신을 두 번 허용해서는 안 된다.\n\n## 현재 동작\n현재 서버는 갱신 요청을 받으면 저장소에서 토큰을 조회한다. 토큰이 없으면 요청을 거부한다. 토큰이 유효하면 저장소를 다시 호출해 그 토큰을 삭제한 뒤 새 토큰을 발급한다.\n\n## 문제점\n### 동시 요청 두 건이 같은 토큰으로 모두 승인될 수 있다\n원인 · 첫 번째 요청의 조회가 끝나도 삭제가 실행될 때까지 토큰은 저장소에 남아 있다. 그사이에 두 번째 요청이 들어오면 서버는 같은 토큰을 다시 읽고 유효하다고 판단한다.\n\n영향 · 첫 번째 요청이 원래 토큰을 삭제한 뒤에도 두 번째 요청은 이미 읽은 값으로 새 토큰을 발급받을 수 있다.\n\n## 구현 계획\n### 한 번의 연산으로 갱신 토큰을 읽고 삭제한다\n저장소가 토큰을 읽는 동시에 삭제하면 두 요청이 같은 값을 읽을 틈이 사라진다. 변경 후 서버는 저장소에서 토큰 값을 돌려받은 요청에만 새 토큰을 발급한다. 나머지 요청에는 토큰을 찾지 못했을 때와 같은 거부 응답을 보낸다.\n\n#### 상세 구현\n- 갱신 요청을 처리하는 `src/tokens.ts`에서 조회와 삭제를 따로 호출하던 코드를 기존 저장소의 원자적 연산으로 교체한다.\n- 새 연산은 조회와 삭제를 함께 수행하고 삭제한 값을 반환한다. 갱신 처리 코드는 별도 조회 없이 이 반환값으로 발급 여부를 결정한다.\n- 반환값이 없으면 기존 거부 경로를 사용한다. 성공과 거부 응답의 형식은 그대로 유지한다.\n\n## 완료 조건\n- 유효한 토큰으로 한 번 갱신을 요청하면 새 토큰을 받는다.\n- 두 요청이 유효한 토큰 하나를 동시에 사용하면 한 건만 성공한다. 서버는 나머지 요청에 새 토큰을 발급하지 않고 기존 거부 응답을 보낸다.\n- 두 요청이 끝난 뒤 원래 토큰으로 다시 요청하면 서버가 거부한다.\n- 처음부터 저장소에 없던 토큰으로 요청해도 기존과 같은 거부 응답을 받는다.",
       "commitIds": ["c-consume"], "testIds": ["t-race"]
@@ -200,8 +200,7 @@ munni plan update "$task" --current --stdin --reason "Initial design" <<'PLAN'
     "then": "처음 두 요청 중 한 건만 새 토큰을 받는다. 나머지 한 건과 이후의 재사용 요청은 기존 거부 응답을 받는다.",
     "steps": ["같은 토큰을 넣은 두 갱신 요청을 동시에 시작한다.", "두 응답을 모두 받아 각 요청의 성공 여부와 새 토큰 발급 여부를 확인한다.", "원래 토큰으로 다시 갱신을 요청하고 응답을 확인한다."]
   }]
-}
-PLAN
+}'
 ```
 
 Array order sets commit order. The server derives commit-level `testIds`, `lastProgressRevision`, `sinceRevision`, timestamps, confirmation and history. Use `commit-status` for progress. Omitted array entries are removed. Planned files and scenarios express intent only.
@@ -275,21 +274,64 @@ Creation leaves the GUI's selected pane in place. When requested, use `munni pan
 
 - `munni task attach <task-id> <session-id>` links the existing session in place and preserves the open view and shell directory. `munni task detach <task-id> <session-id>` returns it to general terminals. `munni task delete <task-id>` requires a leaf Task with no running linked sessions.
 
-### Text flowcharts for changed behavior
+### Diagrams for implementation plans
 
-- Draw only when a reviewer can see a change of behavior more easily than in the prose. Use a data path for reads, writes and handoffs, an execution path for ordering or retries, and a user action and visible outcome for interaction changes. Omit unchanged paths and edits limited to wording, prompts, styling, local calculations or test expectations.
-- Trace the actual entry point, components, calls and outputs in the correct worktree. Use real component or function names. Include the data, job ID, trigger or condition on the link where it matters. Ensure an explicit user action, a waiting state and an automatic retry are distinguishable. Check against both the implementation paragraphs and the planned tests. If the existing route is unknown, state the gap in the prose and defer the diagram.
-- Keep the optional `pipeline.asIs` and `pipeline.toBe` fields as two multiline strings. Put **one change per @flow section**. Start each with `@flow Title`, using the identical title in both strings in the user's language. Put a one-line explanation of the current problem below the AS-IS title with `! `. Use repeated @flow sections in the same phase for independent changes, such as starting analysis and accepting its result. For a new path, show the actual prior behavior at the insertion point.
-- Write only connected step names and links. On separate lines use `A -> B -> C` for a sequence or `A -> B | condition or payload` for one labeled edge. Write the main route first. Further targets from the same step are branches. Name each outcome. Repeat a target verbatim for a join or a retry. Give distinct actions distinct names, even if they use the same service. Keep names of identical steps exactly the same on both sides, including spacing. Reserve `->`, `→` and `|` for syntax. A single step can stand alone.
-- Aim for 3–6 steps per comparison. Munni renders the nodes and arrows, aligns shared steps and marks added, removed or rerouted steps. Do not draw boxes, align spaces, insert change markers, generate images or call Archify. Encode line breaks as `\n` in JSON. The limits per phase are 12 pairs, 24 nodes per side per pair and 8 exits per node.
-- Preserve unrelated work, IDs and diagrams. Keep the implementation paragraphs authoritative and commentable. On an explicit format-only revision, preserve scope and progress and only change the requested explanations. On design changes update the prose, summary and relevant paths together. Reread `munni plan show` and verify the saved titles, paths and conditions. Never stop live terminals to apply a server update.
+Help the developer review a proposed code change before implementation. What choice might they want to question or revise, even if two implementations produce the same visible result? Use the discussion, actual code and written plan to identify that choice. Give it visual priority so the reviewer can see the proposed answer without hunting through examples or opening details. The user judges whether it matches their intent.
 
-For example, use these two strings in a single phase with two distinct changes.
+- **AS-IS** traces the relevant behavior in the target checkout. Follow the code far enough to verify what actually executes, including conditions that affect ordering or side effects. Use neutral role labels such as `부모 검증` or `블록 저장`. Keep proposed logic out of this view.
+- **TO-BE** shows what the written plan for this revision would make the system do. Keep connected choices easy to trace together. For example, a reviewer comparing two paths may need to see what selects each path, where a new operation takes over and where existing logic is reused. Distinguish runtime decisions from steps the developer takes to investigate or test the change. Leave unresolved choices open.
+
+Imagine the developer has only the first view. Could they point to the implementation choice they might want changed? Consider which relationships they would still have to reconstruct. Repeating the same operation in several rows can make cases easy to compare but leave shared execution implicit. When that connection matters, a branch leading back into a shared operation can show the reuse directly. If a caption, example or separate view adds little to that judgment, the plan text or node details may be enough.
+
+Choose the form, scope, grouping and number of views yourself. A hierarchy can clarify ownership, a sequence can expose a race, and a flow can reveal where a write is bypassed. Use examples when they reveal something about the code that the operations alone would obscure. On redraw, work from the decisions afresh. Existing diagrams can be combined, replaced or dropped when their content is better covered elsewhere. Preserve IDs for concepts that still correspond.
+
+Every view starts expanded in the Plan panel. In the narrow sidebar, preserve the relationships that matter most. Short labels and moving secondary outcomes into details can help a branching diagram fit. Use the space where the reviewer needs it.
+
+Show data where it explains behavior. For instance, an added type can change which path runs while the field containing it stays the same. An ID can explain which record gets written. Distinguish stored fields from computed values and examples from changes to the data model. Use names supported by the code or plan and describe the role when a name is undecided.
+
+If you notice a discrepancy between the plan and an earlier discussion or sketch, report it separately to the user. Keep the proposed behavior visible, even when it may be a mistake. Never silently revise the plan or redraw a path to fit an assumed intent.
+
+When creating, revising or redrawing a plan diagram, check the diagram source against the code for AS-IS and the written plan for TO-BE. Make sure the relationships and any values that drive behavior are accurate. Munni validates the syntax on submission and renders the diagrams in the Plan panel. By default, skip visual inspection and do not create or open HTML previews, even for diagram-only requests.
+
+When changing the diagram renderer or when the user requests visual verification, inspect the result at panel width. Check readability, connections and grouping. Correct display issues within scope, recheck and report any remaining gaps.
+
+On revision preserve unrelated work and stable plan IDs, then check saved content with `munni plan show`. Never stop live terminals to apply an update.
+
+#### Diagram notation
+
+The optional phase `pipeline` holds two multiline strings, `asIs` and `toBe`. Escape line breaks as `\n` in JSON. The directives below are rendering options.
+
+- `@diagram key | heading` starts a view. Matching keys pair views even if headings differ. Independent keys produce standalone views on either side.
+- `! text` captions that side. An optional `@review text` outside groups in TO-BE puts a design choice above the pair. Each supports one line per view.
+- `id | label` declares an item. Append `| detail` fields as useful. Reserve `|` for field boundaries. IDs use letters, digits, dots, underscores, colons or hyphens. Keep the same ID across a pair when the concept is the same, even if the wording changes. IDs are local to a view.
+- TO-BE supports `id added | label`, `id changed | label` and `id kept | label`. Shared IDs default to kept. Explicitly mark changed behavior. Presence on one side alone implies no status.
+- `a -> b | relationship` and `a -> b -> c` link items within a view. Links may precede declarations. Name a branch condition or the data passed when it helps distinguish paths.
+- For a graphical comparison, put `@layout flow` on a separate line under the `@diagram` header of each side that benefits from a graph. Plan draws connected nodes and lets readers switch between AS-IS and TO-BE. Readers can select a node to see its `| detail` fields. Optionally use `@decision id` to draw a specific node as a diamond. Multiple outgoing edges alone leave the node rectangular.
+- In a flow, `@label id | POST /files` adds an always-visible subtitle to a node. Use one line per annotated node. This can show an API, a lookup key or a condition next to the operation. Click details can hold supporting evidence.
+- `@field id | text` adds a visible data row to the referenced item. Repeat for more rows in reading order. It works on regular nodes, grouped nodes and tree items. A short value or mapping is often easier to follow here than a repeated explanation of the step. Tables and sequences have their own cells. In TO-BE an optional third field marks just that row, as in `@field reply | previewUrl · 조회 시 계산 | added`. Use `added`, `changed` or `kept`. Row marks are independent of node marks. Unmarked rows carry no inferred change.
+- In a TO-BE flow, the optional third field of a labeled edge marks that route, for example `a -> b | 이미지 | added`. Use `added`, `changed` or `kept`. An unmarked edge carries no inferred change.
+- Use `@group heading` through `@end` to show a boundary around related nodes, including in flows. Declare the connections explicitly. Group membership alone implies no sequence.
+- `@tree`, `@table` and `@sequence` are available in views without `@layout flow`. The two sides can use different representations.
+- `@tree` accepts an optional heading. Prefix child IDs with `>` per level, as in `> part | Part` for a child of the preceding root or `>> field changed | Field` for its child.
+- `@table Action | Result` sets column names. Supply a cell for each column after the row ID. `@sequence Client | Server` uses the same notation with ordered rows and a column per participant. A lone `-` represents an idle participant.
+- Close each group, tree, table or sequence with `@end` before starting another. Combine them in any order. An ID can refer to a graph item, tree entry, table row or sequence event. Write links outside trees, tables and sequences, for example after `@end`. A tree expresses containment through depth. A link states a separate relationship, even between two roots.
+- Existing `@flow Title` pairs support named nodes, chains and labeled edges with matching titles. They carry no reliable change identity. Use one notation per pipeline.
+
+These fictional examples answer different review questions. The first compares cache ownership and lookup rules.
 
 ```json
 {
-  "asIs": "@flow 분석 요청 시점\n! 저장이 끝나기 전에 분석을 요청할 수 있다.\nEditorCanvas -> 분석 API\n@flow 결과 확인\n! 이전 본문의 결과로 완료를 표시할 수 있다.\n서버 응답 -> 완료 표시",
-  "toBe": "@flow 분석 요청 시점\nEditorCanvas -> 저장 큐\n저장 큐 -> 분석 API | 저장 완료\n저장 큐 -> 요청 중단 | 실패 또는 편집\n@flow 결과 확인\n서버 응답 -> 본문 비교\n본문 비교 -> 완료 표시 | 일치\n본문 비교 -> 추천 잠금 및 재분석 안내 | 불일치"
+  "asIs": "@diagram cache | 응답 캐시 공유 범위\n@tree 캐시 소유권\nserver | 서버\n> cache | 응답 캐시\n> session | 세션\n@end\nquery | URL로 캐시 조회\ncache -> query | 조회 키",
+  "toBe": "@diagram cache | 응답 캐시 공유 범위\n@review 같은 URL도 세션마다 별도 응답을 보관한다. 조회 키는 유지한다.\n@tree 캐시 소유권\nserver | 서버\n> session changed | 세션\n>> cache changed | 응답 캐시\n@end\n@table 처리 | 기준\nquery | 응답 조회 | URL\nclear added | 캐시 폐기 | 세션 종료\n@end\ncache -> query | 조회\ncache -> clear | 폐기"
+}
+```
+
+In this flow the reviewer can see whether an image upload waits for the preview write. Both paths end at the existing response. The group shows which operations run only for images. Use actual source references from the checkout in a real plan.
+
+```json
+{
+  "asIs": "@diagram upload | 업로드 성공 응답 시점\n@layout flow\naccept | 파일 수신\n@label accept | POST /files\nstore | 원본 저장 | 파일 ID 반환 | storage.ts:42 · saveOriginal\nreply | 201 응답 | 파일 ID 포함\naccept -> store -> reply",
+  "toBe": "@diagram upload | 업로드 성공 응답 시점\n@layout flow\n@review 이미지 업로드는 미리보기 저장이 끝나야 성공 응답을 보낸다.\naccept | 파일 수신\n@label accept | POST /files\nstore | 원본 저장 | 파일 ID 반환 | storage.ts:42 · saveOriginal\nimage added | 이미지인가?\n@decision image\n@group 이미지 처리\nresize added | 축소본 생성\npreview added | 미리보기 저장\n@field preview | fileId = 원본 파일 ID\n@end\nreply | 201 응답 | 파일 ID 포함\naccept -> store -> image\nimage -> resize | 이미지 | added\nimage -> reply | 그 외\nresize -> preview -> reply"
 }
 ```
 

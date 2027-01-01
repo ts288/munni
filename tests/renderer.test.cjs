@@ -1131,11 +1131,11 @@ test('a selected phase shows only its own summary and aligned, escaped flowchart
   assert.equal(html.match(/aria-label="문단에 의견 추가/g).length, 2)
   assert.equal(html.match(/<details class="flowchart" open/g).length, 2)
   assert.match(html, /width:4ch">저장/)
-  assert.match(html, /class="removed">\[-\]/)
+  assert.doesNotMatch(html, /class="removed"|\[-\]/)
   assert.match(html, /class="added">\[\+\]/)
   assert.match(html, /class="changed">\[~\]/)
   const text = html.match(/<pre [^>]*>(.*?)<\/pre>/s)[1].replace(/<[^>]+>/g, '').replace('&lt;script&gt;', '<script>')
-  assert.equal(text, selected.phases[0].pipeline.asIs)
+  assert.equal(text, selected.phases[0].pipeline.asIs.replace('[-]', '   '))
   const old = render(PlanPanel, { work, sessions, plan: phasePlan(plan, legacy), taskId: 'goal', focused: true })
   assert.match(old, /Legacy phase.*Existing description.*Implementation/s)
   assert.doesNotMatch(old, /Parent approach|Task order|AS-IS|TO-BE|Save before analysis/)
@@ -1336,9 +1336,7 @@ test('pair flow sections by title, align shared steps and draw branches with ind
   const [save, result] = parseFlows(pair)
   assert.equal(save.title, '저장')
   assert.equal(save.problem, '본문 <변경>')
-  assert.equal(save.asIs.get('모의 API').change, 'removed')
-  assert.equal(save.toBe.get('편집기').change, 'changed')
-  assert.equal(save.toBe.get('POST').change, 'added')
+  assert.ok([...save.asIs.values(), ...save.toBe.values()].every(n => !n.change))
   const [left, right] = layoutFlows(save.asIs, save.toBe)
   const at = (diagram, name) => diagram.steps.find(s => s.node.name === name)
   assert.equal(at(left, '완료').y, at(right, '완료').y)
@@ -1350,7 +1348,8 @@ test('pair flow sections by title, align shared steps and draw branches with ind
   assert.equal(layoutFlows(result.asIs, result.toBe)[1].edges.find(e => e.label === '실패').back, true)
   const html = render(PlanFlowchart, pair)
   assert.equal(html.match(/<details class="flow-comparison" open/g).length, 2)
-  assert.match(html, /본문 &lt;변경&gt;.*AS-IS.*TO-BE.*저장 큐.*실패.*중단.*완료/s)
+  assert.match(html, /AS-IS.*본문 &lt;변경&gt;.*TO-BE.*저장 큐.*실패.*중단.*완료/s)
+  assert.doesNotMatch(html, /flow-mark|flow-key/)
   assert.match(html, /aria-label="되돌아감"/)
   assert.equal(html.match(/<polygon /g).length, 2)
   assert.equal(html.match(/class="flow-link"/g).length, 9)
@@ -1386,8 +1385,7 @@ test('unsupported or malformed input stays readable and never mispairs sections'
   const { parseFlows } = require('../src/shared/plan-flow')
   const { PlanFlowchart } = require('../src/renderer/PlanFlowchart')
   for (const toBe of ['something else', '@flow 다른 제목\nA', '@flow X\n', '@flow X\nA ->',
-    '@flow X\nA -> B -> C | ambiguous', '@flow X\nA\n@flow X\nB',
-    '@flow X\n' + Array.from({length: 25}, (_, i) => String(i)).join(' -> ')]) {
+    '@flow X\nA -> B -> C | ambiguous', '@flow X\nA\n@flow X\nB', '@flow X\nA | unlabeled']) {
     const pair = { asIs: '@flow X\n<script>', toBe }
     assert.throws(() => parseFlows(pair))
     const html = render(PlanFlowchart, pair)
@@ -1418,7 +1416,7 @@ test('old vertical drawings retain branches, retries, original text and an escap
   assert.equal(sections[1].toBe.get('결과').links[1].to, '중단')
   const html = render(PlanFlowchart, pair)
   assert.equal(html.match(/<details class="flow-comparison" open/g).length, 2)
-  assert.match(html, /흐름도 원문.*┌───────┐/s)
+  assert.match(html, /도식 원문.*┌───────┐/s)
   assert.deepEqual(pair, original)
   assert.equal(legacyFlows({asIs:old, toBe:retry.replace('◀', '???')}), undefined)
   assert.equal(legacyFlows({asIs:old, toBe:pair.toBe}), undefined)
@@ -1428,7 +1426,7 @@ test('the skill example renders a skimmable plan with technical details folded a
   const { PlanProse, sourceLines, paragraphStarts } = require('../src/renderer/PlanProse')
   const { implementationOutline } = require('../src/renderer/implementation-outline')
   const skill = fs.readFileSync(require.resolve('../skills/munni-terminal/SKILL.md'), 'utf8')
-  const phase = JSON.parse(skill.split("<<'PLAN'\n")[1].split('\nPLAN\n')[0]).phases[0]
+  const phase = JSON.parse(skill.match(/--plan-json '([^']+)'/)[1]).phases[0]
   const body = phase.implementation
   const parts = implementationOutline(body, sourceLines(body))
   const html = render(PlanProse, { title: phase.title, body, notes: [] })
