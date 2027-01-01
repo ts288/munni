@@ -115,9 +115,17 @@ export class WorkStore {
   }
 
   // The source mutation is already durable. Never suggest retrying it if the journal fails.
-  track(taskId: string, kind: 'plan' | 'task' | 'commit', summary: string, planRevision?: number, conversationRef?: string) {
-    try { this.append({ taskId, kind, summary: summary.slice(0, 1500), planRevision, conversationRef }) }
+  track(taskId: string, kind: 'plan' | 'task' | 'commit', summary: string, planRevision?: number, conversationRef?: string,
+    statusChanged = false) {
+    try { this.append({ taskId, kind, summary: summary.slice(0, 1500), planRevision, conversationRef,
+      statusChanged: statusChanged || undefined }) }
     catch (error) { console.error('Could not log ' + kind, error) }
+  }
+
+  // Direct implementation requests use --assign. Never claim a desktop message was delivered.
+  assigned(target: PlanTarget, conversationRef: string) {
+    this.append({ ...implementationReceipt(target), conversationRef,
+      summary: 'Rev. ' + target.revision + ' 메인 대화에서 구현을 요청했어요.' })
   }
 
   // A receipt acknowledges delivery only. Confirmation and progress come
@@ -162,6 +170,7 @@ export class WorkStore {
         throw new Error('Implementation outcome already recorded for this version')
       }
       return this.append({ ...provenance, taskId, kind, planId: plan.id, planRevision: content,
+        usage: optional(note.usage, 'hands-on verification'), remaining: optional(note.remaining, 'remaining work'),
         sessionId: note.sessionId, summary: text(note.summary, 'outcome'), reason: optional(note.reason, 'reason') }, note.evidence)
     }
     if (kind === 'turn') {
@@ -244,11 +253,12 @@ export class WorkStore {
     const plans = new Map(family.map(t => [t.id, this.plans.show(t.id)]))
     const history = this.entries.filter(e => byId.has(e.taskId))
     const resolved = new Set<number>()
-    const nextByTask = new Map<string, string>()
+    const nextByTask = new Map<string, Activity>()
+    const statusChanges = new Map<string, Activity>()
     const updates = new Map<string, Activity>()
     const decisions = new Map<string, Activity>()
     const requested = new Map<string, Activity>()
-    const changed = new Map<string, number>()
+    const changed = new Map<string, Activity>()
     const results = new Map<string, Activity>()
     const contentRevision = plans.get(root.id)?.history.at(-1)?.revision
     let mainRef: string | undefined
@@ -260,13 +270,14 @@ export class WorkStore {
         mainRef = entry.conversationRef
       }
       if (entry.kind === 'outcome' && entry.taskId === root.id) outcome = entry
-      if (entry.next) nextByTask.set(entry.taskId, entry.next)
+      if (entry.next) nextByTask.set(entry.taskId, entry)
+      if (entry.kind === 'task' && entry.statusChanged) statusChanges.set(entry.taskId, entry)
       if (entry.kind === 'implementation') requested.set(entry.taskId, entry)
       if (entry.kind === 'progress' || entry.kind === 'change' || entry.kind === 'deviation') updates.set(entry.taskId, entry)
       if (entry.kind === 'decision') decisions.set(entry.taskId, entry)
       if (entry.kind === 'change') {
         lastChange = entry.seq
-        changed.set(entry.taskId, entry.seq)
+        changed.set(entry.taskId, entry)
       }
       if (entry.run) results.set(entry.run.planTaskId + '/' + entry.run.testId, entry)
     }
@@ -285,13 +296,15 @@ export class WorkStore {
       const implementation = receipt && own && receipt.planId === own.id &&
         (receipt.planRevision ?? 0) >= (edit?.revision ?? 1) ? receipt : undefined
       return {
-        lastUpdate: updates.get(task.id), lastDecision: decisions.get(task.id),
+        lastUpdate: updates.get(task.id), lastChangeAt: changed.get(task.id)?.at, lastDecision: decisions.get(task.id),
+        lastStatusAt: statusChanges.get(task.id)?.at,
         mainRef: task.id === root.id ? mainRef : undefined,
         outcome: task.id === root.id && outcome && own?.status === 'confirmed' && outcome.planId === own.id &&
           outcome.planRevision === edit?.revision && outcome.seq > lastChange &&
           implementationComplete(own, id => byId.get(id)?.status) ? outcome : undefined,
         implementation, planBoundary: own?.confirmedAt ?? edit?.at,
-        ...task, worker, next, tabName: worker ? agentTabName(task, parent) : undefined,
+        ...task, worker, next: next?.next, nextAt: next?.at, nextWorkspaceId: next?.workspaceId,
+        tabName: worker ? agentTabName(task, parent) : undefined,
         hasOwnPlan: !!own, planTaskId: plan?.taskId ?? task.id, goal: plan?.goal,
         ownPlan: own ? { id: own.id, revision: own.revision } : undefined,
         planRevision: plan?.revision, planStatus: plan?.status,
@@ -308,7 +321,7 @@ export class WorkStore {
         const taskId = testOwner(plan, test, plan.taskId)
         const level = testLevel(test)
         const last = results.get(plan.taskId + '/' + test.id)
-        const change = level === 'integration' ? lastChange : changed.get(taskId) ?? 0
+        const change = level === 'integration' ? lastChange : changed.get(taskId)?.seq ?? 0
         const stale = last && (last.taskId !== taskId || change > last.seq ||
           last.run!.revision < (test.sinceRevision ?? plan.history.at(-1)?.revision ?? plan.revision) ||
           (last.run!.source === 'command' && !matchesDirectory(plan, byId.get(taskId)!, level, last.run!.cwd)))

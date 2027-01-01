@@ -6,6 +6,7 @@ import type { PaneInfo, PaneLink } from '../shared/types'
 import { execution, workerProfile, type WorkerExecution } from '../shared/worker-execution'
 import type { AgentLinks } from './agent-links'
 import type { CodexSession } from './codex-runtime'
+import type { DiscussionStore } from './discussion-store'
 import type { Layout } from './layout'
 import type { PlanStore } from './plan-store'
 import { contentRevision, workerPrompt, type PlanRouting } from './plan-review'
@@ -16,7 +17,7 @@ import type { WorkerChoices } from '../runtime/worker-choices'
 type WorkerRequest = Extract<Request, { method: 'plan.launch' | 'plan.dispatch' }>
 type Services = {
   layout: Layout; agents: AgentLinks; sessions: SessionManager; routing: PlanRouting
-  tasks: TaskStore; plans: PlanStore; choices: WorkerChoices
+  tasks: TaskStore; plans: PlanStore; choices: WorkerChoices; discussions: DiscussionStore
 }
 type Reservation = {
   pane: PaneInfo & WorkerExecution
@@ -46,11 +47,13 @@ function assignment(plan: Plan, workerId: string, tasks: TaskStore) {
   return { cwd, group }
 }
 
-function parent(plan: Plan, link: PaneLink, { layout, agents, sessions, routing }: Services) {
+function parent(plan: Plan, link: PaneLink, { layout, agents, sessions, routing, discussions }: Services) {
   layout.checkLink(link, plan.taskId)
   agents.caller(link.sessionId, link, plan.taskId)
   if (sessions.info(link.sessionId).taskId !== plan.taskId) throw new Error('Launch from the parent Task terminal')
   const author = routing.author(plan)
+  if (discussions.has(plan.taskId) && !author.delivered)
+    throw new Error('구현 요청 대기 중입니다. 구현을 요청받은 뒤 메인 대화에서 plan confirm --assign으로 배정해 주세요.')
   if (!author.ref && !author.sessionId && sessions.list().filter(s =>
       s.taskId === plan.taskId && sessions.foreground(s.id)).length > 1)
     throw new Error('Select the original main terminal in Tree before launching workers.')

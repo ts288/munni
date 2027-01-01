@@ -51,6 +51,7 @@ export interface CodexInvocation {
 export interface Methods {
   'codex.launch': [CodexInvocation, { remote: string; threadId: string }]
   'plan.report': [WorkerReport, { id: number; created: boolean }]
+  'work.discuss': [{ taskId: string; revision: number; link: PaneLink; groupId?: string; edit: import('./discussion').DiscussionEdit }, import('./discussion').Discussion]
   'work.show': [{ taskId: string; since?: number; before?: number; scope?: { workspaceId:string; conversationRef:string } }, Work]
   'work.add': [Note & { link?: PaneLink }, Activity]
   'work.evidence': [{ taskId: string; seq: number }, Evidence]
@@ -67,7 +68,7 @@ export interface Methods {
   'plan.tests': [{ taskId: string }, TestPlan[]]
   'plan.update': [{ taskId: string; plan: unknown; reason?: string; link?: PaneLink }, Plan]
   'plan.confirm': [{ taskId: string; revision: number }, Plan]
-  'plan.confirmAssigned': [{ taskId: string; revision: number; dependencies?: Record<string, string[]> }, Plan]
+  'plan.confirmAssigned': [{ taskId: string; revision: number; link?: PaneLink; groupId?: string; dependencies?: Record<string, string[]> }, Plan]
   'plan.phaseStatus': [{ taskId: string; phaseId: string; status: TaskStatus; revision: number }, Plan]
   'plan.commitStatus': [{ taskId: string; commitId: string; status: TaskStatus; revision: number }, Plan]
   'session.inspect': [{ source: SessionCaller }, SessionReview]

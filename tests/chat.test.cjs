@@ -309,7 +309,7 @@ test('only planning includes resume, no fabricated task, no partial error coupli
   }
   assert.deepEqual(
     f.calls.map((j) => j.stage),
-    ['implementing', 'done', 'discussion']
+    ['confirmed', 'done', 'discussion']
   )
   assert.ok(f.calls.every((j) => !j.instruction))
   assert.equal(validateResume({ ...resume, summary: '초안에만 있는 결정' }, f.calls[0].facts), undefined)
@@ -328,6 +328,14 @@ test('only planning includes resume, no fabricated task, no partial error coupli
   }
   f.plan.workers = [{ taskId: 'w', role: 'worker' }]
   f.plan.phases = []
+  assert.equal(workStage(f.work, f.plan), 'confirmed')
+  f.plan.confirmedAt = 20
+  f.work.nodes[0].lastChangeAt = 10
+  assert.equal(workStage(f.work, f.plan), 'confirmed')
+  f.work.nodes[0].lastChangeAt = 21
+  assert.equal(workStage(f.work, f.plan), 'implementing')
+  delete f.work.nodes[0].lastChangeAt
+  f.work.nodes[0].implementation = { planId: f.plan.id }
   assert.equal(workStage(f.work, f.plan), 'implementing')
 })
 test('unseen, replaced or new pending turn cancels eligibility, abort before late application', async (t) => {

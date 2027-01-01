@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { TerminalSession } from '../shared/types'
@@ -175,6 +175,7 @@ export function ChatStatus({ chat, rows, session, reveal }: {
 // Switching modes or moving a split must not generate a transient departure.
 let registered: ChatView | undefined
 export function QuickChat({
+  discussionLink,
   session,
   tabId,
   focus,
@@ -184,6 +185,7 @@ export function QuickChat({
   frame,
   refreshFrame,
 }: {
+  discussionLink?: ReactNode
   session: TerminalSession
   tabId: string
   focus: number
@@ -567,6 +569,7 @@ export function QuickChat({
           <ChatRows rows={rows} label={label} active={active} act={act} />
           {chat?.pendingText && <div className="quick-user pending">{chat.pendingText}</div>}
           <ChatStatus chat={chat} rows={rows} session={session} reveal={reveal} />
+          {discussionLink}
         </div>
       </div>
       {offscreen && <button type="button" className="chat-request-jump" onClick={() =>

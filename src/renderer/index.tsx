@@ -4,6 +4,7 @@ import { lazy, Suspense, useEffect, useState } from 'react'
 import './styles.css'
 import './requests.css'
 import './context.css'
+import './discussion.css'
 import './quick-session.css'
 
 const QuickSession = lazy(() => import('./QuickSession').then(m => ({ default: m.QuickSession })))

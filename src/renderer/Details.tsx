@@ -1,5 +1,5 @@
 import { workStage } from '../shared/context-recovery'
-import { useLayoutEffect, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { Plan, PlanGroup } from '../shared/plan'
 import { planSections, type PlanSection } from '../shared/plan-sections'
 import { groupPlan, phasePlan, treeProgress } from './plan-tree'
@@ -102,6 +102,9 @@ export function StageSummary({ work, node, plan, fullPlan = plan, integration, p
   } else if (plan && plan.status === 'draft') {
     current = delivered ? '구현 요청 전달됨' : '계획 초안'
     next = delivered ? '메인 에이전트의 계획 확정 대기' : '구현 계획 검토'
+  } else if (plan && fullPlan && workStage(work, fullPlan) === 'confirmed') {
+    current = '계획 확정'
+    next = '구현 요청 대기'
   } else if (plan && !integration && waiting?.length) {
     current = '선행 작업 대기'
     next = waiting.join(', ') + ' 완료 후 시작'
@@ -146,6 +149,8 @@ function PlanNavigation({ order, index, inspect }: PlanNavigationProps) {
 }
 
 interface Props {
+  showPanel?: () => void
+  expandDiscussion?: (id: string) => void
   attention?: ReactNode
   openDev?: () => void
   work?: Work
@@ -170,23 +175,27 @@ interface Props {
   picker?: ReactNode
 }
 
-export function DetailSidebar({ collapse, centered, ...props }: Props) {
+export function DetailSidebar({ collapse, centered, showPanel, ...props }: Props) {
+  const planningHeader = !centered && !props.tree && !props.integration && !props.devPanel &&
+    !!props.work?.discussion && props.work.rootId === props.node?.id &&
+    !props.node.planRevision && !props.treePlan?.plan
   return <aside className="sidebar detail-sidebar" aria-label="Task details">
-    {!centered && <div className="section-bar">
-      <h2 className="region-heading">{props.devPanel ? 'Dev' : props.integration ? 'integration' : props.tree ? 'node' : 'task'}</h2>
+    {!centered && <div className={planningHeader ? 'section-bar discussion-bar' : 'section-bar'}>
+      <h2 className="region-heading">{planningHeader ? 'Context' : props.devPanel ? 'Dev' : props.integration ? 'integration' : props.tree ? 'node' : 'task'}</h2>
+      {planningHeader && showPanel && <IconButton icon="expand" label="패널로 보기" onClick={showPanel} />}
       <IconButton icon="right" label="Hide right sidebar" aria-expanded={true} onClick={collapse} />
     </div>}
     {props.attention}
-    {props.devPanel || <DetailContent centered={centered} {...props} />}
+    {props.devPanel || <DetailContent planningHeader={planningHeader} centered={centered} {...props} />}
   </aside>
 }
 
-function DetailContent({ work, node, integration, sessions, workspaceSessions = sessions, activeSession, connected, tree, open, preference, openDev,
-  workspaceId, visible = true, picker, treePlan, phase, group, planNavigation, centered }: Omit<Props, 'collapse'>) {
+function DetailContent({ planningHeader, expandDiscussion, work, node, integration, sessions, workspaceSessions = sessions, activeSession, connected, tree, open, preference, openDev,
+  workspaceId, visible = true, picker, treePlan, phase, group, planNavigation }: Omit<Props, 'collapse' | 'showPanel'> & { planningHeader: boolean }) {
   const treeChild = tree && !integration && !!(group || phase || (node && node.id !== work?.rootId))
   const initial: Detail = integration ? 'Tests' : node?.worker || phase ? 'Plan' : 'Context'
   const gitKey = 'gitOpen.' + workspaceId
-  const [detail, setDetail] = useState<Detail>(() => {
+  const [savedDetail, setDetail] = useState<Detail>(() => {
     if (treeChild) return 'Plan'
     // Keep Git visible when jumping between agents in the same workspace.
     const saved = loadPreference<Detail>(preference, initial)
@@ -202,26 +211,20 @@ function DetailContent({ work, node, integration, sessions, workspaceSessions = 
     if (name !== 'Git' || integration || phase) savePreference(preference, name)
   }
   const [own, setOwn] = useState(false)
-  // Surface moves the mounted sidebar into Panel. Only reset on entry, so a
-  // manual tab change survives plan updates and an open Plan keeps its scroll.
-  useLayoutEffect(() => {
-    if (centered && treeChild) {
-      setDetail('Plan')
-      setOwn(false)
-    }
-  }, [centered, treeChild])
   const ownPlan = node?.hasOwnPlan && node.id !== node.planTaskId
   const planId = integration || own ? node?.id : node?.planTaskId
   const sharedPlan = planId === work?.rootId
   const localPlan = usePlan(sharedPlan ? undefined : planId, connected)
   const source = sharedPlan ? treePlan : localPlan
+  // A saved tab in this workspace only applies once this task has a plan.
+  const contextOnly = !node || (!node.planRevision && !source?.plan)
+  const detail = contextOnly ? 'Context' : savedDetail
   const plan = source?.plan && node && (group ? groupPlan(source.plan, group) : phase ? phasePlan(source.plan, phase) : assignedPlan(source.plan, node.id))
-  const progress = work && connected ? treeProgress(work, sessions, plan) : work
+  const progress = work && connected ? treeProgress(work, workspaceSessions, source?.plan) : work
   const terminals = node ? sessionsFor(node.id, workspaceSessions) : []
   const live = terminals.filter(s => s.processStatus === 'running')
   const session = activeSession?.processStatus === 'running' && activeSession.taskId === node?.id
     ? activeSession : live.find(s => s.agent) ?? live[0]
-  const unlinked = !!session && !session.taskId && !node
   const git = useWorktree(node, session, visible && connected && !phase && !group && detail === 'Git')
   const summary = phase?.summary || node?.worker?.role || node?.goal || node?.description
   const controls = <>
@@ -238,21 +241,27 @@ function DetailContent({ work, node, integration, sessions, workspaceSessions = 
     </nav>}
   </>
   return <>
-    {node && progress && work && <StageSummary node={node} work={work} plan={plan} fullPlan={source?.plan} integration={integration} phase={phase}
+    {node && progress && work && !contextOnly && <StageSummary node={node} work={work} plan={plan} fullPlan={source?.plan} integration={integration} phase={phase}
       showFailures={detail === 'Tests' ? undefined : () => select('Tests', true)} />}
-    {(!picker || unlinked) && <nav aria-label={unlinked ? 'Terminal details' : 'Task detail views'} className="detail-nav">
-      {details.filter(name => !unlinked || name === 'Context' || name === 'Git').map(name =>
+    {(!planningHeader || !contextOnly) && <nav aria-label={picker || !node ? 'Terminal details' : 'Task detail views'} className="detail-nav">
+      {details.filter(name => !contextOnly || name === 'Context').map(name =>
         <button type="button" key={name} aria-pressed={detail === name} onClick={() => select(name)}>
-          {unlinked && name === 'Context' ? 'Tasks' : name}
+          {name}
         </button>)}
     </nav>}
-    {connected && detail === 'Git' && (node || unlinked) ?
+    {connected && detail === 'Git' && node ?
       <GitPanel git={git} plannedOnly={!!phase || !!group} node={node} work={work} plan={plan || undefined} error={source?.error}
         loading={!!node && source?.plan === undefined}>
         {!phase && !group && <WorktreeSummary view={git.view} task={node?.effectiveWorkingDirectory} initialCwd={session?.initialCwd} />}
         {controls}
       </GitPanel> :
-      picker ? <div className="task-recovery">{picker}</div> :
+      picker ? <div className="task-recovery plan-content">
+        <div className="plan-summary">
+          <h3>아직 연결된 작업이 없어요</h3>
+          <p>에이전트에게 “Munni에 계획 구체화해 줘”라고 요청하면 목표와 논의 흐름이 여기에 표시돼요.</p>
+        </div>
+        <details><summary>저장된 작업 열기 또는 연결하기</summary>{picker}</details>
+      </div> :
       !connected && tree && node ? <div className="plan-content">
         <strong>{phase?.title ?? node.title}</strong>
         {summary && summary !== (phase?.title ?? node.title) && <p>{summary}</p>}
@@ -263,10 +272,11 @@ function DetailContent({ work, node, integration, sessions, workspaceSessions = 
       <div className="plan-content" key={detail}>
         {detail !== 'Context' && controls}
         {detail === 'Context' ? <>
-          <ContextPanel key={[workspaceId,node.id,session?.id,session?.conversationRef,phase?.id,group?.id].join('/')}
+          <ContextPanel expandDiscussion={expandDiscussion} key={[workspaceId,node.id,session?.id,session?.conversationRef,phase?.id,group?.id].join('/')}
             fullPlan={source?.plan ?? undefined} selected={session} original={work}
             plan={plan || undefined} node={node} work={progress ?? work} sessions={workspaceSessions} open={open}
             workspaceId={workspaceId} integration={integration} scopeTitle={phase?.title ?? group?.title}
+            scopeSummary={phase?.summary ?? group?.summary}
             tests={failed => select('Tests', failed)} git={() => select('Git')} dev={node.id === work.rootId && !group && !phase ? openDev : undefined} />
           {controls}
         </> :

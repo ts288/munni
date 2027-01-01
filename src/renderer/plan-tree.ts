@@ -1,4 +1,5 @@
 import type { Plan, PlanGroup } from '../shared/plan'
+import { workStage } from '../shared/context-recovery'
 import { planSections, type PlanSection } from '../shared/plan-sections'
 import { testLevel, type Work } from '../shared/work'
 import type { TerminalSession } from '../shared/types'
@@ -13,9 +14,35 @@ export function plannedAgents(plan: Plan, work: Work) {
     isPlannedAgent(section, plan.taskId) || (section.taskId === plan.taskId && grouped.has(section.id)))
 }
 
+// The journal and worker snapshots span workspaces and plan revisions.
+// Keep local history available, but only surface current results on cards.
+export function workspaceProgress(work: Work, plan?: Plan | null, workspaceId?: string): Work {
+  const visible = (e: { workspaceId?: string }) => !workspaceId || !e.workspaceId || e.workspaceId === workspaceId
+  const boundary = work.discussion && plan?.taskId === work.rootId ? plan.history?.at(-1)?.at : undefined
+  const current = (at?: number) => !boundary || (at != null && at >= boundary)
+  const events = work.events.filter(visible)
+  const nodes = work.nodes.map(node => {
+    const update = node.lastUpdate && visible(node.lastUpdate) ? node.lastUpdate :
+      events.findLast(e => e.taskId === node.id && ['change', 'progress', 'deviation'].includes(e.kind))
+    const nextWorkspace = node.nextWorkspaceId ?? (node.next === node.lastUpdate?.next ? node.lastUpdate?.workspaceId : undefined)
+    return { ...node,
+      lastUpdate: current(update?.at) ? update : undefined,
+      report: current(node.report?.at) ? node.report : undefined,
+      next: current(node.nextAt) && visible({ workspaceId: nextWorkspace }) ? node.next : undefined }
+  })
+  return { ...work, nodes, events, open: work.open.filter(visible) }
+}
+
 // A phase update or dispatch can precede the first Task update. These are
 // display hints only. A finished turn or phase never unlocks a dependency.
 export function treeProgress(work: Work, sessions: TerminalSession[], plan?: Plan | null): Work {
+  if (work.discussion && plan?.taskId === work.rootId) {
+    const stage = workStage(work, plan)
+    // Retained workers can still be active in an older revision. Do not turn
+    // that activity into progress for the plan currently awaiting approval.
+    if (stage === 'planning' || stage === 'review' || stage === 'confirmed')
+      return { ...work, nodes: work.nodes.map(n => n.id === work.rootId || n.worker ? { ...n, status: 'pending' } : n) }
+  }
   const active = new Set<string>()
   for (const session of sessions) {
     if (session.taskId && session.agent && session.processStatus === 'running' && session.agentState === 'running') {
@@ -27,9 +54,14 @@ export function treeProgress(work: Work, sessions: TerminalSession[], plan?: Pla
       if (phase.taskId && phase.status === 'in_progress') active.add(phase.taskId)
     }
   }
-  if (!active.size) return work
+  // A verified handoff is tied to this completed plan version. It can arrive
+  // before the parent Task's own status changes. Keep the stored Task untouched.
+  const handoff = work.nodes.find(n => n.id === work.rootId && n.outcome)
+  if (!active.size && !handoff) return work
   return { ...work, nodes: work.nodes.map(node =>
+    node === handoff ? { ...node, status: 'completed' } :
     (node.worker || node.id === work.rootId) && node.planStatus === 'confirmed' && node.status === 'pending' && !node.waitingFor.length &&
+    (node.worker || node.implementation || plan?.phases?.some(p => p.status === 'in_progress')) &&
     active.has(node.id) && !work.open.some(request => request.taskId === node.id)
       ? { ...node, status: 'in_progress' } : node) }
 }

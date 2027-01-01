@@ -30,6 +30,33 @@ function fixture(t) {
   return { id, tasks, plans, draft, file, events }
 }
 
+test('phase discussion links are validated against the root and survive review, assignment and reload', t => {
+  const { id, tasks, draft, file } = fixture(t)
+  const { DiscussionStore } = require('../dist/runtime/server/discussion-store')
+  const dir = require('node:path').dirname(file)
+  const discussions = new DiscussionStore(join(dir, 'context'))
+  const plans = new PlanStore(join(dir, 'plans'), tasks, () => {}, discussions)
+  const put = (revision, key, kind) => discussions.update(id, dir, revision, { node: {
+    id: key, title: key, kind, parentId: revision ? 'goal' : null, summary: [key], details: [],
+  } })
+  put(0, 'goal', '목표')
+  put(1, 'rule', '결정')
+  put(2, 'request', 'work-request')
+  const phase = { id: 'recover', title: 'Recover selection', dependsOn: [], commitIds: ['api', 'ui'] }
+  const edit = discussionIds => plans.update(id, { ...draft, phases: [{ ...phase, discussionIds }] })
+  for (const invalid of [['foreign'], ['rule', 'rule'], ['goal'], 'rule']) assert.throws(() => edit(invalid), /discussion|request/)
+  assert.equal(plans.show(id).revision, draft.revision)
+  const links = ['rule', 'request']
+  const linked = edit(links)
+  const revised = plans.update(id, { ...linked, phases: [{ ...phase, title: 'Restore selection' }] })
+  assert.deepEqual(revised.phases[0].discussionIds, links)
+  const assigned = plans.confirm(id, revised.revision, true)
+  assert.ok(assigned.phases[0].taskId)
+  const restored = new PlanStore(join(dir, 'plans'), tasks, () => {}, discussions).show(id)
+  assert.deepEqual(restored.phases[0].discussionIds, links)
+  assert.deepEqual(discussions.show(id).nodes.map(n => n.id), ['goal', 'rule', 'request'])
+})
+
 test('confirmation requires the exact reviewed revision, including for a confirmed plan', t => {
   const { id, plans, draft, events } = fixture(t)
   assert.throws(() => plans.confirm(id), /revision/)
@@ -181,6 +208,38 @@ test('phase dependencies survive approval and failed binding leaves no orphan ta
     ['pending', 'pending']
   )
   assert.equal(approved.status, 'confirmed')
+})
+
+test('a direct CLI status change starts the current discussion version and survives restart and task renames', t => {
+  const { WorkStore } = require('../dist/runtime/server/work-store')
+  const { workStage } = require('../dist/runtime/shared/context-recovery')
+  let clock = 100
+  t.mock.method(Date, 'now', () => ++clock)
+  const { id, plans, tasks, draft, file } = fixture(t)
+  const directory = join(file, '..', 'work')
+  const open = () => new WorkStore(directory, tasks, plans, () => {})
+  const work = open()
+  let worker = tasks.create({ parentTaskId: id, title: 'API' })
+  const change = patch => {
+    const before = worker.status
+    worker = tasks.update(worker.id, patch, worker.revision)
+    work.track(worker.id, 'task', 'Updated', undefined, undefined, before !== worker.status)
+  }
+  const plan = plans.update(id, { ...draft, phases: [], tests: [], prs: [],
+    workers: [{ taskId: worker.id, role: 'API' }] })
+  const stage = () => workStage({ ...open().show(id), discussion: { taskId: id } }, plans.show(id))
+  const confirmed = plans.confirm(id, plan.revision)
+  assert.equal(stage(), 'confirmed')
+  change({ status: 'in_progress' })
+  assert.equal(stage(), 'implementing')
+  const revised = plans.update(id, { ...confirmed, approach: 'Revisit the API' })
+  plans.confirm(id, revised.revision)
+  change({ title: 'Renamed' })
+  assert.equal(stage(), 'confirmed')
+  change({ status: 'blocked' })
+  assert.equal(stage(), 'implementing')
+  change({ status: 'completed' })
+  assert.equal(stage(), 'done')
 })
 
 test('removing only the PR repository persists the deletion and invalidates affected progress', t => {

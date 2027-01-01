@@ -4721,7 +4721,7 @@ test('reviewed close never reports a removed PTY with unconfirmed exit as closed
   assert.deepEqual(result.retained, [pane.sessionId])
 })
 
-test('standalone CLI edits the linked plan with filesystem writes denied to the client', async t => {
+test('standalone CLI edits the linked discussion and plan with filesystem writes denied to the client', async t => {
   const { dir, shells, service, restart } = fixture(t)
   const { id } = await request('task.create', { title: 'Read-only CLI', projectId: dir })
   const pane = await request('tab.create', { cwd: dir, taskId: id })
@@ -4747,6 +4747,23 @@ test('standalone CLI edits the linked plan with filesystem writes denied to the 
     if (stdin !== undefined) proc.child.stdin.end(stdin)
     return JSON.parse((await proc).stdout)
   }
+  const branch = rev => ['context', 'branch', id, '--revision', String(rev)]
+  const skill = readFileSync(join(__dirname, '../skills/munni-discussion/SKILL.md'), 'utf8')
+  const example = skill.match(/--revision 0 --edit-json '([^']+)'/)[1]
+  const initial = await cli([...branch(0), '--edit-json', example])
+  assert.deepEqual(initial.nodes, [JSON.parse(example).node])
+  const decision = { node: { id: 'choice', parentId: 'goal', title: "사용자의 '선택' 유지", kind: '결정',
+    summary: ['선택한 주문만 저장'], details: [] } }
+  const next = await cli([...branch(initial.revision), '--edit-json', JSON.stringify(decision).replaceAll("'", '\\u0027')])
+  assert.deepEqual(next.nodes.at(-1), decision.node)
+  await assert.rejects(cli([...branch(1), '--edit-json', '{"currentId":"goal"}']), /Discussion changed/)
+  const requestEdit = skill.match(/--edit-json '([^']*"kind":"work-request"[^']*)'/)[1]
+  const indexed = await cli([...branch(next.revision), '--edit-json', requestEdit])
+  assert.equal(indexed.currentId, next.currentId)
+  assert.deepEqual(indexed.nodes.at(-1), JSON.parse(requestEdit).node)
+  const restored = await cli([...branch(indexed.revision), '--stdin'], '{"currentId":"goal"}')
+  assert.equal(restored.currentId, 'goal')
+  assert.equal(restored.revision, 4)
   const update = ['plan', 'update', id, '--current']
   const input = { goal: '선택 유지', approach: '선택한 주문 필터링', phases: [], tests: [], prs: [] }
   const plan = await cli([...update, '--plan-json', JSON.stringify(input)])
@@ -4756,13 +4773,15 @@ test('standalone CLI edits the linked plan with filesystem writes denied to the 
   const final = await cli([...update, '--stdin'], JSON.stringify({ ...edited, approach: '검증 후 저장' }))
   assert.equal(final.approach, '검증 후 저장')
   restart()
+  assert.deepEqual((await request('work.show', { taskId: id })).discussion, restored)
   assert.deepEqual(await request('plan.show', { taskId: id }), final)
 })
 
 test('JSON commands reject missing, conflicting, malformed or oversized input before contacting Munni', async t => {
   fixture(t)
+  const branch = (...args) => contextCommand('branch', ['task', '--revision', '0', ...args])
   const update = (...args) => planCommand('update', ['task', ...args])
-  for (const [run, flag] of [[update, '--plan-json']]) {
+  for (const [run, flag] of [[branch, '--edit-json'], [update, '--plan-json']]) {
     await assert.rejects(run(), /--stdin/)
     await assert.rejects(run(flag, '{}', '--stdin'), /--stdin/)
     await assert.rejects(run(flag, ''), /Invalid .* JSON/)
@@ -4771,8 +4790,146 @@ test('JSON commands reject missing, conflicting, malformed or oversized input be
   }
   await assert.rejects(update('--file', 'missing', '--plan-json', '{}'), /--plan-json/)
   await assert.rejects(update('--file', '-', '--stdin'), /--stdin/)
+  await assert.rejects(branch('--edit-json', '한'.repeat(180000)), /exceeds 512 KiB/)
   await assert.rejects(update('--plan-json', '한'.repeat(1100000)), /exceeds 3072 KiB/)
   assert.equal(runtime.connectSocket.mock.callCount(), 0)
+})
+
+test('discussion stays on the same Task through planning, confirmation, work, handoff and restart', async t => {
+  const { workStage } = require('../dist/runtime/shared/context-recovery')
+  const { dir, shells, restart } = fixture(t)
+  const { id: taskId } = await request('task.create', { title: 'Review', projectId: dir })
+  const pane = await request('tab.create', { cwd: dir, taskId })
+  const agent = { provider: 'codex', conversationId: 'author' }
+  shells[0].process = 'codex'
+  await request('agent.bind', { ...pane, ...agent, source: 'startup' })
+  const link = { ...pane, agent }
+  const show = () => request('work.show', { taskId })
+  const plan = () => request('plan.show', { taskId })
+  const stage = async () => workStage(await show(), await plan())
+  const input = { taskId, link, revision: 0, edit: { node: {
+    id: 'goal', parentId: null, kind: '목표', title: '질문에 답하기', summary: ['요청 탭을 찾아야 함'], details: [],
+  } } }
+  assert.equal(await stage(), 'discussion')
+  await assert.rejects(cliRequest('work.discuss', { ...input, link: { ...link, agent: undefined } }))
+  const initial = await cliRequest('work.discuss', input)
+  const discussion = await cliRequest('work.discuss', { taskId, link, revision: initial.revision,
+    edit: { currentId: initial.currentId, node: { id: 'req-answer', kind: 'work-request', parentId: 'goal',
+      title: '메인 채팅에서 답변', summary: ['작업자 탭을 찾지 않고 질문에 답변'], details: [] } } })
+  assert.equal(discussion.currentId, initial.currentId)
+  assert.equal(discussion.nodes.at(-1).kind, 'work-request')
+  assert.equal(await stage(), 'planning')
+  assert.equal(await plan(), null)
+  assert.equal((await show()).nodes.length, 1)
+  const draft = await request('plan.update', { taskId, link, plan: {
+    goal: 'Review', approach: 'Check', phases: [{ id: 'one', title: 'Check', summary: 'Verify routing' }],
+    prs: [], tests: [],
+  } })
+  assert.equal(draft.status, 'draft')
+  assert.deepEqual((await show()).discussion, discussion)
+  let active = await request('plan.confirm', { taskId, revision: draft.revision })
+  assert.equal(await stage(), 'confirmed')
+  assert.equal((await show()).nodes.length, 1)
+  assert.equal((await request('session.list')).length, 1)
+  const phase = status => request('plan.phaseStatus', { taskId, revision: active.revision, phaseId: 'one', status })
+  active = await phase('in_progress')
+  assert.equal(await stage(), 'implementing')
+  active = await phase('completed')
+  assert.equal(await stage(), 'done')
+  const handoff = { taskId, link, sessionId: pane.sessionId, kind: 'outcome',
+    planId: active.id, planRevision: active.history.at(-1).revision,
+    summary: '승인 경로 분리', reason: '메인 사이의 간섭 방지, 분리 테스트 통과', usage: '두 창에서 확인', remaining: '배포' }
+  for (const field of ['reason', 'usage', 'remaining'])
+    await assert.rejects(request('work.add', { ...handoff, [field]: undefined }), /--reason.*--usage.*--remaining/)
+  assert.equal((await show()).nodes[0].outcome, undefined)
+  await request('work.add', handoff)
+  restart()
+  const saved = await show()
+  assert.deepEqual(saved.discussion, discussion)
+  assert.equal(saved.nodes[0].outcome.usage, '두 창에서 확인')
+  assert.equal(saved.nodes[0].outcome.remaining, '배포')
+  assert.equal(await stage(), 'done')
+})
+
+test('discussion survives a detach, cannot be hidden under another root and follows permanent Task deletion', async t => {
+  const { dir, shells } = fixture(t)
+  const { id: taskId } = await request('task.create', { title: 'Discuss', projectId: dir })
+  const other = await request('task.create', { title: 'Other', projectId: dir })
+  const pane = await request('tab.create', { taskId, cwd: dir })
+  shells[0].process = 'codex'
+  const agent = { provider: 'codex', conversationId: 'original' }
+  await request('agent.bind', { ...pane, ...agent, source: 'startup' })
+  const discussion = await cliRequest('work.discuss', { taskId, link: { ...pane, agent }, revision: 0,
+    edit: { node: { id: 'why', parentId: null, kind: '목표', title: '이력 보존', summary: ['분리 후 복원'], details: [] } } })
+  const file = join(dir, 'context', discussion.worktreeId, taskId, 'discussion.json')
+  await assert.rejects(request('task.update', { taskId, patch: { parentTaskId: other.id } }), /root/)
+  await assert.rejects(request('task.delete', { taskId }), /Detach/)
+  await request('task.detach', { taskId, sessionId: pane.sessionId })
+  assert.deepEqual((await request('work.show', { taskId })).discussion, discussion)
+  assert.equal((await request('work.show', { taskId: other.id })).discussion, undefined)
+  assert.ok(existsSync(file))
+  await request('task.delete', { taskId })
+  assert.equal(existsSync(file), false)
+})
+
+test('discussion and desktop reports stay with their owner across independent plans in one workspace', async t => {
+  const { a, b, desktop } = await boundary(t)
+  const taskId = a.target.taskId
+  const edit = { node: { id: 'goal', parentId: null, kind: 'goal', title: 'A', summary: ['A only'], details: [] } }
+  const write = source => cliRequest('work.discuss', { taskId, revision: 0, edit, link: source, groupId: source.groupId })
+  for (const source of [b.main.source, a.worker.source, { ...a.main.source, groupId: b.main.source.groupId }])
+    await assert.rejects(write(source))
+  await write(a.main.source)
+  await cliRequest('plan.report', { ...a.worker.source, key: 'one', text: 'A is ready' })
+  const report = work => work.nodes.find(n => n.worker).report
+  const local = await desktop.request('work.show', { taskId })
+  assert.equal(local.discussion.nodes[0].title, 'A')
+  assert.equal(report(local).text, 'A is ready')
+  assert.equal(report(await cliRequest('work.show', { taskId })), undefined)
+  const other = await desktop.request('work.show', { taskId: b.target.taskId })
+  assert.equal(other.discussion, undefined)
+  assert.equal(report(other), undefined)
+  const previous = await request('plan.show', { taskId })
+  await delay(2)
+  const updated = await request('plan.update', { taskId, link: a.main.source,
+    plan: { ...previous, approach: 'Different scope' }, reason: 'Re-evaluate workers' })
+  await request('plan.confirm', { taskId, revision: updated.revision })
+  assert.equal(report(await desktop.request('work.show', { taskId })), undefined)
+})
+
+test('a discussion plan with an existing worker requires a separate implementation request for this version', async t => {
+  const { dir, shells, connect, last } = await managedFixture(t)
+  const { id: taskId } = await request('task.create', { title: 'Goal', projectId: dir })
+  const { id: workerId } = await request('task.create', { title: 'Worker', parentTaskId: taskId })
+  const main = await connect(await request('tab.create', { taskId }))
+  const link = main.source
+  await cliRequest('work.discuss', { taskId, revision: 0, link, groupId: link.groupId,
+    edit: { node: { id: 'goal', parentId: null, kind: '목표', title: '검토', summary: ['기존 작업자 재사용'], details: [] } } })
+  const draft = await request('plan.update', { taskId, link, plan: {
+    goal: 'Goal', approach: 'Check', tests: [], prs: [], workers: [{ taskId: workerId, role: 'Worker' }],
+    phases: [{ id: 'one', taskId: workerId, title: 'Review', execution: {
+      model: 'gpt-6.3-astra', effort: 'high', reason: 'check' } }],
+  } })
+  const confirmed = await request('plan.confirm', { taskId, revision: draft.revision })
+  const launch = revision => cliRequest('plan.launch', { taskId, workerId, revision, link })
+  await assert.rejects(launch(confirmed.revision), /구현 요청/)
+  await assert.rejects(cliRequest('plan.confirmAssigned', { taskId, revision: confirmed.revision, link, groupId: 'wrong' }))
+  assert.equal(shells.length, 1)
+  await planCommand('confirm', [taskId, '--assign', '--revision', String(confirmed.revision), '--json'])
+  const active = last()
+  assert.ok((await request('work.show', { taskId })).nodes[0].implementation)
+  assert.equal((await launch(active.revision)).taskId, workerId)
+  assert.equal(shells.length, 2)
+  const worker = await request('task.get', { taskId: workerId })
+  await request('task.update', { taskId: workerId, patch: { status: 'completed' }, revision: worker.revision })
+  await delay(2)
+  const revised = await request('plan.update', { taskId, link, plan: { ...active, approach: 'Adjusted' }, reason: 'Changed scope' })
+  const checked = await request('plan.confirm', { taskId, revision: revised.revision })
+  await assert.rejects(launch(checked.revision), /구현 요청/)
+  await assert.rejects(request('work.add', { taskId, link, sessionId: main.sessionId, kind: 'outcome',
+    planId: checked.id, planRevision: revised.revision, summary: 'Earlier work', reason: 'Previous scope',
+    usage: 'Not checked', remaining: 'New scope' }), /waiting for implementation/)
+  assert.equal((await request('work.show', { taskId })).nodes[0].outcome, undefined)
 })
 
 test('u-boundary: worker reports enter only the owner conversation through the same App Server', { timeout: 15000 }, async t => {

@@ -119,8 +119,11 @@ export async function planCommand(command: string | undefined, args: string[]) {
     const revision = parseRevision(values.revision)
     if (values.dependencies !== undefined && !values.assign) throw new UsageError(help)
     const dependencies = typeof values.dependencies === 'string' ? JSON.parse(values.dependencies) : undefined
-    result = values.assign ? await request('plan.confirmAssigned', { taskId, revision, dependencies })
-      : await request('plan.confirm', { taskId, revision })
+    if (values.assign) {
+      // Legacy plans still accept an explicit external target. A discussion requires its verified main.
+      const link = agentIdentity() ? await currentLink().catch(() => undefined) : undefined
+      result = await request('plan.confirmAssigned', { taskId, revision, dependencies, link, groupId: process.env.MUNNI_CODEX_GROUP })
+    } else result = await request('plan.confirm', { taskId, revision })
   } else {
     if (!values.status) throw new UsageError(help)
     const change = { taskId, status: values.status as TaskStatus, revision: parseRevision(values.revision) }

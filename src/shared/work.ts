@@ -17,6 +17,8 @@ export interface Note {
   workspaceId?: string
   taskId: string
   kind: NoteKind | 'resolution' | 'turn'
+  usage?: string
+  remaining?: string
   planning?: true
   question?: string
   action?: string
@@ -47,6 +49,7 @@ export interface Activity extends Omit<Note, 'kind' | 'evidence'> {
   seq: number
   at: number
   kind: ActivityKind
+  statusChanged?: true
   hasEvidence?: boolean
   git?: { branch: string; head: string }
   run?: TestRun
@@ -79,13 +82,20 @@ export interface WorkNode extends TaskView {
   mainRef?: string
   outcome?: Activity
   implementation?: Activity
+  report?: { text: string; at: number }
+  lastChangeAt?: number
+  lastStatusAt?: number
   lastUpdate?: Activity
   lastDecision?: Activity
   waitingFor: string[]
   commits?: { completed: number; total: number; blocked: number }
   next?: string
+  nextAt?: number
+  nextWorkspaceId?: string
 }
 export interface Work {
+  discussion?: import('./discussion').Discussion
+  discussionError?: string
   rootId: string
   cursor: number
   nodes: WorkNode[]

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Activity, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Panel, PanelGroup, type ImperativePanelHandle,
 } from 'react-resizable-panels'
@@ -9,6 +9,7 @@ import type {
 import { Icon, IconButton } from './icons'
 import { useConnection, useLayoutSync, useTerminalSeen } from './useLayoutSync'
 import { useDev } from './useDev'
+import { DiscussionBrowse, DiscussionMap } from './Discussion'
 import { DetailSidebar } from './Details'
 import { WorkspaceActions } from './WorkspaceActions'
 import type { CommitLink } from '../shared/requests'
@@ -60,9 +61,13 @@ export function App() {
   const [planTarget, setPlanTarget] = useState<{ tabId: string; id: string }>()
   useEffect(() => { savePreference('overviewTabs', overviewTabs) }, [overviewTabs])
   const [treeTabs, setTreeTabs] = useState(() => loadPreference<Record<string, boolean>>('treeTabs', {}))
+  const [map, setMap] = useState<{ taskId: string; sessionId: string; initial: string; from: WorkspaceView }>()
+  const [browsed, browse] = useState<{ scope: string; id: string }>()
+  const quote = useRef<((text: string) => boolean) | null>(null)
   const [panelTabs, setPanelTabs] = useState(() => loadPreference<Record<string, boolean>>('panelTabs', {}))
   useEffect(() => { savePreference('panelTabs', panelTabs) }, [panelTabs])
   const [inspected, setInspected] = useState(() => loadPreference<Record<string, string>>('inspected', {}))
+  const [planOpen, setPlanOpen] = useState(0)
   useEffect(() => { savePreference('treeTabs', treeTabs) }, [treeTabs])
   useEffect(() => { savePreference('inspected', inspected) }, [inspected])
   const [focusRequest, setFocusRequest] = useState<{ tabId: string; paneId?: string; stamp: number }>()
@@ -114,12 +119,7 @@ export function App() {
   // is still running. Only offer the button once its IPC endpoint is live.
   useEffect(() => { void window.munni.quick?.shortcut().then(setQuickKey).catch(() => {}) }, [])
 
-  const choose = useCallback((tabId: string, paneId?: string, keepPanel = false) => {
-    workerFromTree.current = undefined
-    if (paneId) {
-      setTreeTabs(current => current[tabId] ? { ...current, [tabId]: false } : current)
-      if (!keepPanel) setPanelTabs(current => current[tabId] ? { ...current, [tabId]: false } : current)
-    }
+  const focusPane = useCallback((tabId: string, paneId?: string) => {
     setView(current => {
       const panes = current.selection.panes
       const selection = { tabId, panes: paneId ? { ...panes, [tabId]: paneId } : panes }
@@ -127,6 +127,15 @@ export function App() {
     })
     setFocusRequest({ tabId, paneId, stamp: ++selectionVersion.current })
   }, [])
+  const choose = useCallback((tabId: string, paneId?: string) => {
+    setMap(undefined)
+    workerFromTree.current = undefined
+    if (paneId) {
+      setTreeTabs(current => current[tabId] ? { ...current, [tabId]: false } : current)
+      setPanelTabs(current => current[tabId] ? { ...current, [tabId]: false } : current)
+    }
+    focusPane(tabId, paneId)
+  }, [focusPane])
   const applyLayout = useCallback((snapshot: LayoutSnapshot) => {
     setView(current => ({
       loaded: true, snapshot, selection: rememberSelection(snapshot.tabs, current.selection, current.snapshot.tabs),
@@ -204,7 +213,9 @@ export function App() {
   const plans = [...new Set(workspaceSessions.flatMap(session => session.taskId ? families.get(session.taskId) ?? [] : []))]
   const target = planTarget && planTarget.tabId === activeTab?.id && plans.some(p => p.nodes.some(n => n.id === planTarget.id))
     ? planTarget.id : linked
-  const familyTask = treeContext ? target : taskId
+  const mapOwner = map && panelView ? workspaceSessions.find(s => s.id === map.sessionId &&
+    s.taskId && families.get(s.taskId)?.rootId === map.taskId) : undefined
+  const familyTask = mapOwner ? mapOwner.taskId : treeContext ? target : taskId
   const work = familyTask ? families.get(familyTask) : undefined
   // Preserve the last known phase order and node numbers during a disconnect.
   const treePlan = usePlan(work?.rootId, connected, true)
@@ -238,6 +249,29 @@ export function App() {
   useLayoutEffect(() => {
     if (panelView && focusRequest?.paneId && focusRequest.tabId === activeTab?.id) right.current?.expand(26)
   }, [panelView, focusRequest, activeTab?.id])
+  const discussion = work?.discussion
+  const mapOpen = map && panelView && discussion && map.taskId === discussion.taskId &&
+    (mapOwner || map.sessionId === activeSession?.id)
+  const discussionScope = JSON.stringify([treeContext ? detailKey : mapOwner?.id ?? activeSession?.id, discussion?.taskId, discussion?.currentId])
+  const reading = {
+    selected: browsed?.scope === discussionScope ? browsed.id : undefined,
+    choose: (id: string) => browse({ scope: discussionScope, id }),
+  }
+  const topic = discussion && taskId === discussion.taskId && !selectedTask?.planRevision && !treePlan?.plan
+    ? discussion.nodes.find(n => n.id === discussion.currentId) : undefined
+  function openMap(initial: string) {
+    if (!discussion || !activeSession) return
+    switchView('panel')
+    setMap({ taskId: discussion.taskId, sessionId: activeSession.id, initial,
+      from: panelView ? 'panel' : tree ? 'tree' : 'terminal' })
+    right.current?.expand(26)
+  }
+  // A newly linked planning Task should expose its first recorded branch even
+  // when the user was previously in a plain shell with a collapsed sidebar.
+  useLayoutEffect(() => {
+    if (discussion && !panelView && !tree && !work?.nodes.find(n => n.id === work.rootId)?.planRevision)
+      right.current?.expand(26)
+  }, [discussion?.taskId])
   const title = overview ? (repositoryMode ? repo?.repository : requests.selected?.title) ?? activeTab?.name : phase?.title ?? selectedTask?.title ?? activeTab?.name
   function showTree(overview: boolean, target?: string) {
     if (!activeTab) return
@@ -248,6 +282,7 @@ export function App() {
     right.current?.expand()
   }
   const attention = activeTab && connected && loaded && <WorkspaceActions workspaceId={activeTab.id} works={plans}
+    compact={!!discussion && !overview && !selectedTask?.planRevision}
     sessions={workspaceSessions} all={sessions} plan={treePlan?.plan}
     open={id => {
       const session = sessionById.get(id)
@@ -270,6 +305,7 @@ export function App() {
   function switchView(view: WorkspaceView) {
     if (!activeTab) return
     const id = activeTab.id
+    setMap(undefined)
     const showPanel = view === 'panel'
     if (showPanel !== panelView) {
       // Snapshot the outgoing side even if it has never been toggled.
@@ -516,10 +552,15 @@ export function App() {
                 origin={origin} inspect={sha=>{ chooseRepo({...choice,repoId:repo?.repoId,sha}); expandDetails() }}/> :
                 <RequestOverview key={activeTab.id} view={requests} plans={plans} sessions={workspaceSessions} connected={connected}
                   openPlan={id => showTree(false, id)} expand={expandDetails} />}
-            </> : work ? <TreeView key={selectionKey} tabId={activeTab.id} workspace={activeTab} connected={connected && loaded}
+            </> : topic && discussion && work?.rootId === selectedTask?.id ? <div className="workspace-empty discussion-empty">
+              <Icon name="tree" size={26} /><h2>아직 구현 계획을 등록하지 않았어요</h2>
+              <p>Context에서 논의한 내용을 확인하세요. 계획을 등록하면 작업자별 구현 순서가 여기에 표시돼요.</p>
+              <button className="text-action" onClick={() => openMap(topic.id)}>논의 흐름 전체 보기 ↗</button>
+              <button className="text-action" onClick={() => switchView('terminal')}>대화로 돌아가기</button>
+            </div> : work ? <TreeView key={selectionKey} tabId={activeTab.id} workspace={activeTab} connected={connected && loaded}
               reconnect={reconnect} resumableTasks={resumableTasks} reconnecting={reconnecting || connection === 'connecting' || (connected && !loaded)}
               work={work} sessions={sessions} planned={planned} devStatus={dev.label} selected={integration || phase || group || devSelected ? inspectedId! : selectedTask?.id ?? work.rootId}
-              plan={treePlan?.plan} delivered={delivered} viewPlan={id => { inspect(id); switchView('panel') }}
+              plan={treePlan?.plan} delivered={delivered} viewPlan={id => { setPlanOpen(n => n + 1); inspect(id); switchView('panel') }}
               inspect={inspect} open={id => void selectSession(id, true)} /> :
               <div className="workspace-empty task-recovery">
                 <span className="empty-mark"><Icon name="tree" size={26} /></span>
@@ -580,7 +621,15 @@ export function App() {
               if (!visible && !hasFrame) return []
               return Array.from(terminalPanes(page), ({ id, sessionId }) => {
                 const session = sessionById.get(sessionId)
-                return <TerminalView modeRequest={modeRequest?.paneId === id ? modeRequest : undefined} tabId={tab.id} key={sessionId} paneId={id} id={sessionId} session={session}
+                return <TerminalView mapTerminal={!!mapOpen && visible && selected === id}
+                  discussionLink={topic && visible && activeSession?.id === sessionId && !mapOpen &&
+                    <div className="discussion-link">이 대화의 가지
+                      <button type="button" className="text-action" onClick={() => {
+                        reading.choose(topic.id)
+                        if (!panelView) right.current?.expand()
+                      }}>{topic.caption || topic.title} ↗</button>
+                    </div>}
+                  quoteRef={mapOpen && visible && selected === id ? quote : undefined} modeRequest={modeRequest?.paneId === id ? modeRequest : undefined} tabId={tab.id} key={sessionId} paneId={id} id={sessionId} session={session}
                   report={report}
                   splitLabel={page.kind === 'split' && session ? agentLabel(session, families) : undefined}
                   onSplit={direction => void createSession({ paneId: id, direction })}
@@ -589,7 +638,12 @@ export function App() {
                   focusRequest={focusRequest?.tabId === tab.id && (!focusRequest.paneId || focusRequest.paneId === id)
                     ? focusRequest.stamp : undefined}
                   onFocused={clearFocus}
-                  onSelect={() => { if (selected !== id || treeContext) choose(tab.id, id, true) }}
+                  onSelect={() => {
+                    if (selected === id) return
+                    // Focusing a split changes the input destination, not the inspected plan.
+                    if (treeContext && work) setPlanTarget({ tabId: tab.id, id: work.rootId })
+                    focusPane(tab.id, id)
+                  }}
                   onClose={() => endSession(sessionId)} />
               })
             })
@@ -597,6 +651,12 @@ export function App() {
         </div>
       </Surface>
       <Surface slot={panelView ? centerSlot : rightSlot}>
+        <DiscussionBrowse.Provider value={reading}>
+        {mapOpen && <DiscussionMap tree={discussion} key={discussion.taskId} initial={map.initial}
+          close={() => switchView(map.from)}
+          quote={text => map.sessionId === activeSession?.id && !!taskId && families.get(taskId)?.rootId === discussion.taskId && !rightCollapsed &&
+            !!quote.current?.(text)} />}
+        <Activity mode={mapOpen ? 'hidden' : 'visible'}>
         {overview && activeTab && repositoryMode ? <RepositoryDetails tabId={activeTab.id} canBack={nav.canBack} repo={repo} choice={choice} links={requests.links}
           origin={origin} attention={attention} centered={panelView} back={returnToList} collapse={()=>right.current?.collapse()}/> :
           overview && activeTab ? <RequestDetails commit={openCommit} back={returnToList} attention={attention} view={requests} centered={panelView} collapse={() => right.current?.collapse()}
@@ -608,7 +668,8 @@ export function App() {
               refresh()
               showTree(false, (await window.munni.layout.snapshot()).sessions.find(s => s.id === session.id)?.taskId)
             } catch (error) { report(error) }
-          }} /> : <DetailSidebar attention={attention} key={detailKey + '.' + selectedTask?.id + '.' + !!phase} preference={detailKey} work={work} node={selectedTask}
+          }} /> : <DetailSidebar attention={attention} key={detailKey + '.' + selectedTask?.id + '.' + !!phase + '.' + planOpen} preference={detailKey} work={work} node={selectedTask}
+          expandDiscussion={openMap} showPanel={() => switchView('panel')}
           openDev={work && activeTab ? () => {
             switchView('tree')
             showTree(false, work.rootId)
@@ -622,6 +683,8 @@ export function App() {
           centered={panelView} collapse={() => right.current?.collapse()} picker={!tree && detailsVisible ? picker : undefined}
           workspaceSessions={workspaceSessions} sessions={sessions} tree={treeContext} integration={integration} open={id => void selectSession(id)}
           activeSession={activeSession} workspaceId={activeTab?.id} visible={detailsVisible} connected={connected} />}
+        </Activity>
+        </DiscussionBrowse.Provider>
       </Surface>
     </main>
 

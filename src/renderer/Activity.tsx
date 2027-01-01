@@ -1,10 +1,12 @@
+import { DiscussionBrowse, DiscussionPath, PhaseContext } from './Discussion'
 import { workStage, type Resume } from '../shared/context-recovery'
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import type { Activity, Evidence, Work, WorkNode } from '../shared/work'
 import type { Plan } from '../shared/plan'
 import type { TerminalSession } from '../shared/types'
 import { Icon } from './icons'
 import { progressSteps, resumeNotes, selectedChecks } from './resume'
+import { workspaceProgress } from './plan-tree'
 import { loadPreference, savePreference } from './workspace'
 
 export interface WorkProps {
@@ -248,20 +250,26 @@ function History({ work, node, scoped, plan, workspaceId, selected, conversation
 }
 
 export function ContextPanel(props: WorkProps & {
-  node: WorkNode; plan?: Plan; integration?: boolean; scopeTitle?: string; workspaceId?: string
+  expandDiscussion?: (id: string) => void
+  node: WorkNode; plan?: Plan; integration?: boolean; scopeTitle?: string; scopeSummary?: string; workspaceId?: string
   fullPlan?: Plan; original?: Work; selected?: TerminalSession
   tests?: (failed: boolean) => void; git?: () => void; dev?: () => void
 }) {
+  const reading = useContext(DiscussionBrowse)
   const { work, node, plan, scopeTitle, workspaceId } = props
   const scoped = !!scopeTitle
-  const [filter, setFilter] = useState<'all' | 'decisions' | 'changes'>('all')
   const { selected, fullPlan = plan, original = work } = props
+  const root = node.id === work.rootId
+  const nodeView = scoped || (!root && !!node.worker && plan?.taskId === work.rootId)
+  const phases = plan?.phases.filter(p => scoped || p.taskId === node.id) ?? []
+  const unassigned = scoped && !phases.some(p => p.taskId)
+  const [filter, setFilter] = useState<'all' | 'decisions' | 'changes'>(nodeView ? 'changes' : 'all')
   const stage = workStage(original,fullPlan)
-  const planning = stage === 'planning' || stage === 'review'
+  const planning = stage === 'planning' || stage === 'review' || stage === 'confirmed'
   const done = stage === 'done'
   const [context,setContext] = useState<{ conversationRef?:string; resume?:Resume } | null>(null)
   useEffect(() => {
-    if (!selected || !workspaceId || scoped || selected.taskId !== node.id || !selected.agent) return
+    if (!selected || !workspaceId || nodeView || selected.taskId !== node.id || !selected.agent) return
     let seq = 0
     const read = () => {
       const n = ++seq
@@ -271,7 +279,7 @@ export function ContextPanel(props: WorkProps & {
     read()
     const off = window.munni.quick.onChanged(id => { if (id === selected.id) read() })
     return () => { seq++; off() }
-  },[workspaceId,selected?.id,selected?.agent,node.id,scoped,work.cursor,stage])
+  },[workspaceId,selected?.id,selected?.agent,node.id,nodeView,work.cursor,stage])
   const conversationRef = selected?.conversationRef ?? context?.conversationRef
   const visible = (e: Activity) => {
     if (e.workspaceId && workspaceId && e.workspaceId !== workspaceId) return false
@@ -279,34 +287,54 @@ export function ContextPanel(props: WorkProps & {
     return !e.conversationRef || !selected || e.conversationRef === conversationRef
   }
   const notes = resumeNotes(work, node, plan, scoped, visible)
-  const { recent, decision, update } = notes
-  const root = node.id === work.rootId
+  const { recent, decision } = notes
+  const showActivity = nodeView ? !unassigned && (recent.length > 0 || notes.turns.length > 0 || !!notes.update || !!decision)
+    : !work.discussion || !planning || recent.length > 0 || (work.conversations ?? work.events).length > 0 || work.truncated
   const checkpoint = 'contextSeen.' + workspaceId + '.' + node.id + (selected?.conversationRef ? '.' + selected.conversationRef : '') + (scoped ? '.' + plan?.phases.map(p => p.id).join('.') : '')
   const [since, setSince] = useState(() => loadPreference<number | null>(checkpoint, null))
   const [failedSave, setFailedSave] = useState(false)
   const unread = since === null ? [] : recent.filter(e => e.seq > since)
   const truncated = work.truncated && since !== null && since < work.events[0]?.seq - 1
-  const activities = recent.filter(e => filter === 'decisions'
+  const journal = [...recent]
+  const latest = filter === 'decisions' ? decision : notes.update
+  if (nodeView && latest && !recent.some(e => e.seq === latest.seq)) journal.unshift(latest)
+  const activities = journal.filter(e => filter === 'decisions'
     ? ['decision', 'resolution'].includes(e.kind)
     : ['implementation', 'plan', 'change', 'deviation', 'progress', 'commit', 'task', 'test'].includes(e.kind)).reverse()
   const goal = scopeTitle || (root ? node.goal || node.title : node.worker?.role || node.title)
   const nextCheck = plan && selectedChecks(work,plan,node,props.integration).find(c=>c.status !== 'passed')
-  const agents = work.nodes.filter(n => n.id !== work.rootId && (scoped ? plan?.phases.some(p=>p.taskId===n.id) : root || n.id===node.id))
-  const resume = planning && selected?.agent && context?.conversationRef === conversationRef && context?.resume
-  const outcome = done && !scoped && node.outcome
+  const assigned = new Set([...(plan?.workers ?? []), ...(plan?.phases ?? [])].map(item => item.taskId))
+  const progress = workspaceProgress(work, fullPlan, workspaceId)
+  const agents = progress.nodes.filter(n => n.id !== work.rootId && assigned.has(n.id) && (scoped || root || n.id === node.id))
+  const update = stage === 'implementing' || done ? [...agents, ...progress.nodes.filter(n => !scoped && n.id === node.id)]
+    .flatMap(n => n.lastUpdate && visible(n.lastUpdate) ? n.lastUpdate : [])
+    .sort((a, b) => b.seq - a.seq)[0] : notes.update
+  const resume = !nodeView && planning && selected?.agent && context?.conversationRef === conversationRef && context?.resume
+  const outcome = done && !scoped ? node.outcome : undefined
   return <section className="activity-panel" data-stage={stage}>
-    {resume && <section className="resume-focus"><strong>{resume.focus}</strong><p>{resume.summary}</p>
+    {work.discussionError && <p role="alert">{work.discussionError}</p>}
+    {nodeView && fullPlan && <PhaseContext title={scopeTitle || node.title} summary={props.scopeSummary || node.worker?.role}
+      plan={fullPlan} phases={phases} tree={work.discussion} expand={props.expandDiscussion} />}
+    {work.discussion && !nodeView && (planning || !plan ?
+      <DiscussionPath stage={stage} registered={!!plan || !!node.planRevision} key={work.discussion.currentId} tree={work.discussion} expand={props.expandDiscussion} /> :
+      <details open={reading?.selected ? true : undefined}><summary>계획 논의 · {work.discussion.nodes[0].title}</summary>
+        <DiscussionPath stage={stage} key={work.discussion.currentId} tree={work.discussion} expand={props.expandDiscussion} />
+      </details>)}
+    {stage === 'confirmed' && !work.discussion && <div className="context-stage">계획 확정 · 구현 요청 대기</div>}
+    {resume && !work.discussion && <section className="resume-focus"><strong>{resume.focus}</strong><p>{resume.summary}</p>
       {resume.remaining && <p className="next">남은 결정 · {resume.remaining}</p>}</section>}
     {done && <div className="context-stage">구현 완료</div>}
     {outcome && <ResumeNote {...props} title="달라진 동작" event={outcome} />}
     {done && !outcome && update && <ResumeNote {...props} event={update} title="최근 검증·진행 보고" />}
-    {done && !outcome && <p className="reason">{scoped || !root ? '선택 범위' : 'Main 인계 기록 없음'}</p>}
+    {done && !outcome && !nodeView && root && <p className="reason">Main 인계 기록 없음</p>}
     {stage === 'implementing' && update && <ResumeNote {...props} event={update} title="최근 진행" />}
     {(done || stage === 'implementing') && nextCheck && <p className="resume-next">다음 검증 · {nextCheck.name}</p>}
     {plan && !planning && <Progress {...props} plan={plan} />}
-    {done && <div className="resume-next"><div>배포 · 별도 확인 필요</div><div>실사용 · 별도 확인 필요</div></div>}
+    {done && !nodeView && <div className="resume-next"><div>배포 · 별도 확인 필요</div>
+      <div>실사용 · {outcome?.usage ?? '별도 확인 필요'}</div>
+      {outcome?.remaining && <div>남은 일 · {outcome.remaining}</div>}</div>}
     {planning && !resume && decision && <ResumeNote {...props} event={decision} title="최근 결정" />}
-    {!planning && !done && <div className="resume-goal">
+    {!nodeView && !planning && !done && <div className="resume-goal">
       <div className="resume-caption"><strong>{scoped ? '선택한 작업' : root ? '작업 목표' : '담당 작업'}</strong>
         {plan && <span>Rev. {plan.revision} · {plan.status === 'draft' ? '초안' : '확정'}</span>}
       </div>
@@ -317,15 +345,25 @@ export function ContextPanel(props: WorkProps & {
       {node.implementation && node.implementation.planId === plan?.id && node.planStatus === 'draft' &&
         <p className="next">{node.implementation.summary}</p>}
     </div>}
-    {!planning && !done && !!agents.length && <div className="resume-agents">
+    {(stage === 'implementing' || done) && !!agents.length && <div className="resume-agents">
       {agents.map(n => {
-        const requests = work.open.filter(e=>e.taskId===n.id && visible(e))
+        const requests = progress.open.filter(e=>e.taskId===n.id && visible(e))
+        const last = n.lastUpdate && visible(n.lastUpdate) ? n.lastUpdate : undefined
         const live = props.sessions.filter(s=>s.taskId===n.id && s.processStatus==='running')
-        return <details key={n.id}><summary>{n.tabName ?? n.title} · {({ completed:'완료',blocked:'중단',pending:'대기',in_progress:'진행 중' })[n.status]}</summary>
+        const pending = live.find(s => s.agentWait || s.agentState === 'waiting')
+        const dependencies = n.waitingFor?.map(id => work.nodes.find(other => other.id === id)?.title).filter(Boolean)
+        const checks = work.checks.filter(check => check.taskId === n.id)
+        return <details key={n.id} open={!!pending || !!requests.length || n.status === 'blocked'}><summary>{n.tabName ?? n.title} · {({ completed:'완료',blocked:'중단',pending:'대기',in_progress:'진행 중' })[n.status]}</summary>
           {n.worker && <p>{n.worker.role}</p>}
-          <p>{n.lastUpdate?.summary ?? '아직 결과 보고가 없어요.'}</p>
+          {n.report && <p>최근 보고 · {n.report.text}</p>}
+          {last && <p>{last.summary}</p>}
+          {last?.reason && <p className="reason">{last.reason}</p>}
+          {!n.report && !last && <p>아직 결과 보고가 없어요.</p>}
+          {!!dependencies?.length && <p>선행 작업 대기 · {dependencies.join(', ')}</p>}
+          {pending && <p>{pending.agentWait?.kind === 'permission' ? '승인 대기' : '입력·답변 대기'}</p>}
+          {!!checks.length && <p>검증 · {checks.filter(c => c.status === 'passed').length}/{checks.length} 통과</p>}
           {requests.map(e=><p key={e.seq}>결정 필요 · {e.summary}</p>)}
-          {n.next && <p>다음 · {n.next}</p>}
+          {n.next && n.status !== 'completed' && <p>다음 · {n.next}</p>}
           {live.map(s=><button className="text-action" key={s.id} onClick={()=>props.open(s.id)}>{s.name} 터미널 열기</button>)}
         </details>
       })}
@@ -344,17 +382,19 @@ export function ContextPanel(props: WorkProps & {
     </details>}
     {stage === 'discussion' && update && <ResumeNote {...props} key={update.seq} event={update} title="마지막 진행 기록" />}
     {!planning && !done && decision && <ResumeNote {...props} key={decision.seq} event={decision} title={decision.kind === 'decision' ? '최근 결정' : '최근 해결 사항'} />}
-    <nav className="context-filter" aria-label="Activity type">
-      {(['all', 'decisions', 'changes'] as const).map(f => <button key={f} aria-pressed={f === filter}
-        onClick={() => setFilter(f)}>{{ all: '대화', decisions: '결정', changes: '변경' }[f]}</button>)}
-    </nav>
-    {filter === 'all' ? <>
-      <History {...{ work,node,scoped,plan,workspaceId,selected }} key={conversationRef ?? selected?.id}
-        conversationRef={conversationRef} after={outcome ? outcome.seq : undefined} />
-    </> : <>
-      {work.truncated && <p className="reason">최근 워크스페이스 활동 150건에서 표시합니다.</p>}
-      {!activities.length && <p className="reason">해당 기록이 없어요.</p>}
-      {activities.map(event => <Entry key={event.seq} event={event} {...props} />)}
+    {showActivity && <>
+      <nav className="context-filter" aria-label="Activity type">
+        {(['all', 'decisions', 'changes'] as const).filter(f => !nodeView || f !== 'all' || notes.turns.length > 0).map(f => <button key={f} aria-pressed={f === filter}
+          onClick={() => setFilter(f)}>{{ all: '대화', decisions: '결정', changes: '변경' }[f]}</button>)}
+      </nav>
+      {filter === 'all' ?
+        <History {...{ work,node,scoped,plan,workspaceId,selected }} key={conversationRef ?? selected?.id}
+          conversationRef={conversationRef} after={outcome ? outcome.seq : undefined} /> :
+        <>
+          {work.truncated && <p className="reason">최근 워크스페이스 활동 150건에서 표시합니다.</p>}
+          {!activities.length && <p className="reason">해당 기록이 없어요.</p>}
+          {activities.map(event => <Entry key={event.seq} event={event} {...props} />)}
+        </>}
     </>}
   </section>
 }

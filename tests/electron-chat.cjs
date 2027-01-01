@@ -401,6 +401,72 @@ async function test() {
   await checkDot('.agent-group-toggle .agent-done', green)
   console.log('OK · sidebar dots show pending requests, running work, unread replies and idle sessions')
 
+  // Opening the map from Chat should temporarily reveal the terminal while preserving the chat draft.
+  const branch = (revision, node) => request('work.discuss', { taskId, link, revision, edit: { node } })
+  await branch(0, { id: 'goal', parentId: null, title: '채팅 초안 유지', question: '작성 중인 초안을 유지할까?', kind: '목표',
+    summary: ['화면 전환 중 작성하던 문장이 사라짐'], details: [] })
+  await branch(1, { id: 'choice', parentId: 'goal', title: '전환 시 입력 유지', kind: '결정',
+    summary: ['인용해도 입력은 전송하지 않음'], details: [] })
+  await click('.activity-panel > details:has(.discussion-path) > summary')
+  await click('.discussion-path header button')
+  await until('!!document.querySelector(".discussion-map") && !!document.querySelector(".side-slot .terminal-body:not([hidden])")')
+  assert.equal(await read('!!document.querySelector(".side-slot .quick-chat")'), false)
+  await click('.discussion-node button[aria-pressed=false]')
+  await until('!!document.querySelector(".discussion-overlay")')
+  assert.ok(await read(`(() => {
+    const overlay = document.querySelector('.discussion-overlay').getBoundingClientRect()
+    const view = document.querySelector('.discussion-viewport').getBoundingClientRect()
+    return overlay.left >= view.left && overlay.right <= view.right && overlay.top >= view.top &&
+      overlay.bottom <= view.bottom && overlay.right <= document.querySelector('.side-slot .terminal-body:not([hidden])').getBoundingClientRect().left
+  })()`))
+  const terminal = '.side-slot .vt-input'
+  await read(el(terminal) + '.focus()')
+  await web.insertText('작성 중 ')
+  for (let i = 0; i < 80 && !writes.join('').includes('작성 중'); i++) await delay(20)
+  assert.ok(writes.join('').includes('작성 중'))
+  const beforeQuote = writes.length
+  await capture('map-terminal')
+  await click('.discussion-overlay > .text-action')
+  for (let i = 0; i < 80 && writes.length === beforeQuote; i++) await delay(20)
+  const quote = writes.slice(beforeQuote).join('').replace(/\x1b\[20[01]~/g, '')
+  assert.equal(quote, '작성 중인 초안을 유지할까?')
+  await click('.discussion-map > header button:first-child')
+  await until('!document.querySelector(".discussion-map")')
+  const quoted = '다음 질문'
+  await until(draft + '?.value === ' + JSON.stringify(quoted))
+  await until('!!document.querySelector(".discussion-focus button")')
+  assert.ok(await read('document.querySelector(".discussion-path h3 button").getAttribute("aria-pressed")==="true"'))
+  assert.equal((await request('work.show', { taskId })).discussion.currentId, 'choice')
+  const afterQuote = writes.length
+  console.log('OK · map shows the terminal, quotes just the question without submission and restores chat and local selection')
+
+  // Reopen from Panel with the terminal hidden. A second leaf moves the parent when folded.
+  await request('work.discuss', { taskId, link, revision: 2, edit: { currentId: 'choice',
+    node: { id: 'other', parentId: 'goal', title: '빈 초안', kind: '검증',
+      summary: ['빈 입력에서 인용 확인'], details: [] } } })
+  await click('.view-switch [title="Panel view"]')
+  await click('[aria-label="Hide terminal sidebar"]')
+  await until('document.querySelector(".terminal-stage").hidden')
+  await read('document.querySelector(".activity-panel > details:not([open]):has(.discussion-path) > summary")?.click()')
+  await click('.discussion-path header button')
+  await until('document.querySelectorAll(".discussion-node").length === 3 && !!document.querySelector(".side-slot .terminal-body:not([hidden])")')
+  await click('.discussion-map [aria-label="지도 확대"]')
+  const foldY = () => read(el('.discussion-fold') + '.getBoundingClientRect().top')
+  const anchorY = await foldY()
+  await click('.discussion-fold')
+  await until('document.querySelectorAll(".discussion-node").length === 1')
+  assert.ok(Math.abs(await foldY() - anchorY) < 1, 'fold stays under the pointer')
+  assert.ok(await read(el('.discussion-node [aria-pressed=true]') + '?.textContent.includes("채팅 초안 유지")'))
+  await click('.discussion-fold')
+  await until('document.querySelectorAll(".discussion-node").length === 3')
+  assert.ok(Math.abs(await foldY() - anchorY) < 1, 'unfold stays under the pointer')
+  await click('.view-switch [title="Terminal view"]')
+  await until('!document.querySelector(".discussion-map")')
+  await until(draft + '?.value === ' + JSON.stringify(quoted))
+  assert.equal(writes.length, afterQuote)
+  assert.equal((await request('work.show', { taskId })).discussion.currentId, 'choice')
+  console.log('OK · Panel restores the terminal and folding preserves the viewport and conversation')
+
   // Once history rolls over, the same message no longer has the same scrollTop.
   const longChat = { ...pane, provider: 'codex', conversationId: 'long-chat' }
   const turn = n => ({ id: 'long-' + n, status: 'completed', items: [

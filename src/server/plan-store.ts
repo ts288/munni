@@ -14,6 +14,7 @@ import { prepareAssignments } from './plan-assignment'
 import { execution } from '../shared/worker-execution'
 import { writeJson } from '../runtime/json-file'
 import type { TaskStore } from './task-store'
+import type { DiscussionStore } from './discussion-store'
 
 function record(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Expected ${label} object`)
@@ -177,7 +178,7 @@ function content(input: Record<string, unknown>, previous?: Plan, savedRevision?
   const oldPhases = new Map(previous?.phases.map(phase => [phase.id, phase]))
   const phases = list(input.phases === undefined ? previous?.phases ?? [] : input.phases, 'phases').map(value => {
     const phase = record(value, 'phase')
-    checkFields(phase, 'phase', ['id', 'title', 'tabTitle', 'status', 'summary', 'pipeline', 'implementation', 'taskId', 'commitIds', 'testIds', 'execution', 'dependsOn'])
+    checkFields(phase, 'phase', ['id', 'title', 'tabTitle', 'status', 'summary', 'pipeline', 'implementation', 'taskId', 'commitIds', 'testIds', 'execution', 'dependsOn', 'discussionIds'])
     const id = unique(phase.id, 'phase')
     const title = text(phase.title, 'phase title')
     const old = oldPhases.get(id)
@@ -195,6 +196,7 @@ function content(input: Record<string, unknown>, previous?: Plan, savedRevision?
       tabTitle: phase.tabTitle === undefined ? undefined : text(phase.tabTitle, 'phase tabTitle'),
       execution: recommendation,
       dependsOn: phase.dependsOn === undefined ? undefined : strings(phase.dependsOn, 'phase dependsOn'),
+      discussionIds: phase.discussionIds === undefined ? old?.discussionIds : strings(phase.discussionIds, 'phase discussionIds'),
       summary: phase.summary === undefined ? undefined : text(phase.summary, 'phase summary'),
       pipeline: phase.pipeline === undefined ? undefined : pipeline(phase.pipeline),
       implementation: phase.implementation === undefined ? undefined : text(phase.implementation, 'phase implementation'),
@@ -492,7 +494,7 @@ function checkRevision(actual: number, expected: unknown) {
 
 export class PlanStore {
   constructor(private readonly directory: string, private readonly tasks: TaskStore,
-    private readonly emit: (event: ServerEvent) => void) {}
+    private readonly emit: (event: ServerEvent) => void, private readonly discussions?: Pick<DiscussionStore, 'show'>) {}
 
   private file(taskId: string) {
     return join(this.directory, encodeURIComponent(taskId) + '.json')
@@ -547,6 +549,15 @@ export class PlanStore {
     if (previous || data.revision !== undefined) checkRevision(previous?.revision ?? 0, data.revision)
     const why = reason === undefined ? null : text(reason, 'reason')
     const next = content(data, previous ?? undefined)
+    if (next.phases.some(p => p.discussionIds?.length)) {
+      const discussion = this.discussions?.show(taskId)
+      const ids = new Set(discussion?.nodes.slice(1).map(n => n.id))
+      for (const phase of next.phases) {
+        const links = phase.discussionIds ?? []
+        if (new Set(links).size !== links.length || links.some(id => !ids.has(id)))
+          throw new Error('Expected distinct request or branch IDs from this Task discussion for phase ' + phase.id)
+      }
+    }
     for (const worker of next.workers) {
       if (this.tasks.get(worker.taskId).parentTaskId !== taskId) throw new Error('Worker must be a child Task: ' + worker.taskId)
     }

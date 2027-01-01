@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { writeJson } from '../runtime/json-file'
 import { maxReportBytes } from '../shared/inbox'
@@ -74,6 +75,16 @@ export class InboxStore {
     writeJson(this.file, { cursor, messages })
     this.messages = messages
     this.cursor = cursor
+  }
+
+  latestReports(taskId: string, ownerRef: string) {
+    const latest = new Map<string, { text: string; at: number }>()
+    for (const m of this.messages) {
+      if (m.toTaskId === taskId && m.mainThreadId &&
+          createHash('sha256').update('codex/' + m.mainThreadId).digest('hex') === ownerRef)
+        latest.set(m.fromTaskId, { text: m.text, at: m.at })
+    }
+    return latest
   }
 
   pendingTasks() {

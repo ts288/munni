@@ -30,6 +30,38 @@ test('an unlinked terminal offers recovery and hides expired pairing prompts', (
   assert.equal(render(PairPrompt, { ...props, request }), '')
 })
 
+test('new terminals and tasks without a plan show only Context despite saved tab preferences', t => {
+  const session = { id: 's', paneId: 'p', name: '1', processStatus: 'running', initialCwd: '/project' }
+  const picker = createElement(TaskPicker, { pane: { sessionId: 's', paneId: 'p', tabId: 'w' }, terminal: '1' })
+  const props = { connected: true, activeSession: session, sessions: [session], workspaceId: 'w', preference: 'detail' }
+  const tabs = html => [...html.matchAll(/<button [^>]*aria-pressed="(true|false)">(Context|Tasks|Plan|Tests|Git)<\/button>/g)]
+    .map(([, pressed, label]) => [label, pressed])
+  const context = [['Context', 'true']]
+  t.after(() => { delete global.localStorage })
+  for (const saved of [null, 'Git', 'Tests', 'Plan']) {
+    global.localStorage = { getItem: key => key === 'munni.gitOpen.w' && saved === 'Git' ? 'true'
+      : key === 'munni.detail' && saved ? JSON.stringify(saved) : null }
+    for (const agent of [undefined, 'codex']) {
+      session.agent = agent
+      const fresh = render(DetailSidebar, { ...props, picker })
+      assert.deepEqual(tabs(fresh), context)
+      assert.match(fresh, /아직 연결된 작업이 없어요.*<details><summary>저장된 작업/s)
+      assert.match(fresh, /Link existing task/)
+      assert.match(fresh, /Create new task/)
+      assert.doesNotMatch(fresh, /worktree-summary|git-panel|Loading plan/)
+    }
+    const node = { id: 'goal', title: 'New task', planTaskId: 'goal', waitingFor: [], status: 'pending' }
+    const work = { rootId: 'goal', nodes: [node], checks: [], events: [], open: [], cursor: 0 }
+    const linked = { ...session, taskId: node.id }
+    const task = { ...props, work, node, activeSession: linked, sessions: [linked], centered: true }
+    assert.deepEqual(tabs(render(DetailSidebar, task)), context)
+    assert.deepEqual(tabs(render(DetailSidebar, { ...task, treePlan: { plan: null } })), context)
+    const registered = render(DetailSidebar, { ...task, node: { ...node, planRevision: 1, planStatus: 'draft' } })
+    assert.deepEqual(tabs(registered).map(([label]) => label), ['Context', 'Plan', 'Tests', 'Git'])
+    assert.deepEqual(tabs(registered).filter(([, pressed]) => pressed === 'true'), [[saved ?? 'Context', 'true']])
+  }
+})
+
 test('a closed workspace restores the previously selected pane without depending on a running session ID', t => {
   global.localStorage = { getItem: key => key === 'munni.lastPane.w' ? JSON.stringify('worker') : null }
   t.after(() => { delete global.localStorage })
@@ -207,6 +239,74 @@ test('Tree shows phase progress before and after assignment without treating a p
   assert.match(tree(), /완료 0 \/ 1.*진행 중 0/s)
   worker.status = 'completed'
   assert.match(tree(), /완료 1 \/ 1.*class="tree-node progress-completed"/s)
+})
+
+function revisedDiscussion() {
+  const props = fixture()
+  const { work, sessions } = props
+  const [root, api, ui] = work.nodes
+  work.discussion = { taskId: root.id, currentId: 'aim', history: [], nodes: [
+    { id: 'aim', parentId: null, title: 'Goal', kind: 'Goal', summary: ['Review'], details: [] },
+  ] }
+  work.events = []
+  work.open = []
+  Object.assign(api, { completedAt: 5, lastStatusAt: 5, planStatus: 'confirmed' })
+  Object.assign(root, { lastStatusAt: 6, planStatus: 'confirmed' })
+  props.plan = { id: 'scope', taskId: root.id, goal: 'Goal', approach: 'New scope',
+    status: 'confirmed', confirmedAt: 15, revision: 6, history: [{ revision: 5, at: 10, changes: ['Scope'] }],
+    phases: [{ id: 'one', title: 'API phase', taskId: api.id, status: 'pending' }],
+    workers: [{ ...api.worker, taskId: api.id, commitIds: [], files: [] }], prs: [], tests: [] }
+  sessions.push({ id: 'owner', taskId: root.id, name: 'Main', agent: 'codex', processStatus: 'running' })
+  delete ui.worker
+  return props
+}
+
+test('a revised discussion waits for a fresh implementation request despite retained worker progress', () => {
+  const { workStage } = require('../src/shared/context-recovery')
+  const props = revisedDiscussion()
+  const { plan, work } = props
+  const [root, worker] = work.nodes
+  const stage = () => workStage(work, plan)
+  const tree = () => render(TreeView, props)
+  for (const status of ['completed', 'in_progress', 'blocked']) {
+    worker.status = status
+    assert.equal(stage(), 'confirmed')
+    assert.doesNotMatch(tree(), /구현 완료|진행 중 1|진행 불가 1/)
+    assert.equal(worker.status, status)
+  }
+  worker.status = 'completed'
+  assert.equal(workStage({ ...work, discussion: undefined }, plan), 'done')
+  plan.status = 'draft'
+  assert.equal(stage(), 'planning')
+  assert.doesNotMatch(tree(), /구현 완료/)
+  plan.status = 'confirmed'
+  root.implementation = { planId: plan.id, planRevision: plan.revision, at: 16 }
+  assert.equal(stage(), 'implementing')
+  worker.lastStatusAt = 17
+  assert.equal(stage(), 'done')
+  assert.match(tree(), /구현 완료/)
+})
+
+test('Context shows only the assigned workers and current reports and keeps prior activity in history', () => {
+  const { ContextPanel } = require('../src/renderer/Activity')
+  const { work, sessions, plan } = revisedDiscussion()
+  const [root, worker, retired] = work.nodes
+  worker.status = 'in_progress'
+  worker.lastStatusAt = 21
+  worker.report = { at: 7, text: 'Old report' }
+  worker.lastUpdate = { at: 8, seq: 1, taskId: worker.id, kind: 'progress', summary: 'Old progress', next: 'Old next' }
+  worker.next = 'Old next'
+  worker.nextAt = 8
+  retired.lastUpdate = { at: 23, seq: 2, taskId: retired.id, kind: 'change', summary: 'Retired result' }
+  work.events.push(worker.lastUpdate, retired.lastUpdate)
+  const context = () => render(ContextPanel, { work, node: root, sessions, plan })
+  assert.match(context(), /아직 결과 보고가 없어요/)
+  assert.doesNotMatch(context(), /Old report|Old progress|Old next|Retired result|Client/)
+  worker.report = { at: 24, text: 'Current report' }
+  worker.lastUpdate = { ...worker.lastUpdate, seq: 3, at: 25, summary: 'Current progress', next: undefined }
+  assert.match(context(), /Current report.*Current progress/s)
+  assert.doesNotMatch(context(), /Old next|Retired result/)
+  assert.equal(work.events[0].summary, 'Old progress')
 })
 
 test('tree scaling keeps manual zoom stable and fits both axes when requested', () => {
@@ -483,6 +583,7 @@ test('the workspace toolbar offers Terminal, Tree and Panel with just the curren
 
 test('the centered panel retains the current detail content without a redundant sidebar toggle', () => {
   const { work, sessions } = fixture()
+  work.nodes[0].planRevision = 1
   const props = { work, sessions, connected: true, node: work.nodes[0] }
   for (const mode of [{}, { tree: true }, { tree: true, integration: true }]) {
     const sidebar = render(DetailSidebar, { ...props, ...mode })
@@ -695,7 +796,7 @@ test('attention dot clears on resolution, task details retain context and fold d
     activeSession: { ...sessions[0], taskId: 'goal', initialCwd: '/other' } })
   assert.doesNotMatch(detail, /Verify the working directory/)
   assert.doesNotMatch(detail, /worktree-summary|Started in|\/other/)
-  assert.match(detail, /현재 단계.*다음 행동/s)
+  assert.doesNotMatch(detail, /stage-summary|>(Tasks|Plan|Tests|Git)</)
   assert.match(detail, /Restore layout/)
   assert.match(detail, /마지막 진행 기록.*Old API change/s)
   assert.doesNotMatch(detail, /#1|#2/)

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useImperativeHandle, type Ref, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { SplitDirection, TerminalFrame, TerminalInput, TerminalMouse, TerminalSession, TextRun } from '../shared/types'
 import { QuickChat } from './QuickChat'
@@ -8,6 +8,9 @@ import { inputSurface, isInputBackground, terminalColor as color } from './termi
 import { showContextMenu } from './workspace'
 
 interface Props {
+  mapTerminal?: boolean
+  discussionLink?: ReactNode
+  quoteRef?: Ref<(text: string) => boolean>
   id: string
   modeRequest?: {terminal:boolean}
   tabId: string
@@ -68,7 +71,7 @@ const Line = memo(function Line({ runs }: { runs: TextRun[] }) {
   return run.text === b.text && run.width === b.width && run.fg === b.fg && run.bg === b.bg && run.flags === b.flags && run.href === b.href
 }))
 
-export function TerminalView({ modeRequest, id, tabId, paneId, session, splitLabel, onSplit, active, visible, connected, focusRequest, onFirstFrame, onFocused, onSelect, onClose, onBackground, report }: Props) {
+export function TerminalView({ mapTerminal, discussionLink, quoteRef, modeRequest, id, tabId, paneId, session, splitLabel, onSplit, active, visible, connected, focusRequest, onFirstFrame, onFocused, onSelect, onClose, onBackground, report }: Props) {
   const host = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const menu = useRef<HTMLDivElement>(null)
@@ -86,7 +89,8 @@ export function TerminalView({ modeRequest, id, tabId, paneId, session, splitLab
   useLayoutEffect(() => {
     if (modeRequest) setMode(modeRequest.terminal ? 'terminal' : 'chat')
   },[modeRequest])
-  const chat = supportsChat && mode === 'chat'
+  // The map temporarily shows the PTY. Closing it restores the original mode and its draft.
+  const chat = !mapTerminal && supportsChat && mode === 'chat'
   const [requested, requestVersion] = useState<string>()
   const [painted, setPainted] = useState<string>()
   const interactive = connected && ready && running && !chat
@@ -277,6 +281,14 @@ export function TerminalView({ modeRequest, id, tabId, paneId, session, splitLab
     if (text) void clipboard.copy(text).then(() => setCopied(n => n + 1)).catch(report)
   }
 
+  useImperativeHandle(quoteRef, () => (text: string) => {
+    if (!visible || !active || !running || !connected) return false
+    if (!mapTerminal || !supportsChat) return false
+    if (!interactive || composing.current) return false
+    paste(text)
+    return true
+  })
+
   function paste(text: string) {
     if (text) send({ kind: 'key', code: 'Paste', text, mods: 0 })
     input.current?.focus()
@@ -368,11 +380,11 @@ export function TerminalView({ modeRequest, id, tabId, paneId, session, splitLab
         <button type="button" className="delete-item" onClick={onClose} disabled={!connected}>End session</button>
       </>}
     </div>
-    {supportsChat && <div className="chat-modes" role="group" aria-label="대화 보기">
+    {supportsChat && !mapTerminal && <div className="chat-modes" role="group" aria-label="대화 보기">
       <button aria-pressed={!chat} onClick={() => { setMode('terminal'); requestAnimationFrame(() => input.current?.focus()) }}>터미널</button>
       <button aria-pressed={chat} onClick={() => setMode('chat')}>채팅</button>
     </div>}
-    {supportsChat && visible && connected && <QuickChat session={session} tabId={tabId} focus={focusRequest ?? 0}
+    {supportsChat && visible && connected && <QuickChat discussionLink={discussionLink} session={session} tabId={tabId} focus={focusRequest ?? 0}
       reveal={() => setMode('terminal')} active={active} terminal={!chat} refreshFrame={requestVersion}
       frame={{ version:painted, bottom:!!frame && frame.offset + frame.lines.length >= frame.total }} />}
     <div className="terminal-body" hidden={chat} inert={chat} onContextMenu={event => showContextMenu(event, menu.current!)}>

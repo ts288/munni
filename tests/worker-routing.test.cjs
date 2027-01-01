@@ -77,7 +77,7 @@ function fixture(t) {
   }
   const store = { show: id => plans[id] }
   const work = { show: id => ({ nodes: [roots[id]] }) }
-  const services = { sessions, layout, agents, tasks: { get: id => records[id] }, plans: store,
+  const services = { sessions, layout, agents, discussions: { has: () => false }, tasks: { get: id => records[id] }, plans: store,
     choices: { read: () => ({ 'phase/code': profile }) }, routing: new PlanRouting(store, work, sessions, agents, codex) }
   function call(taskId, sessionId, caller = taskId, workerId = taskId + '-worker') {
     return launchWorker({ method: sessionId ? 'plan.dispatch' : 'plan.launch', params: {

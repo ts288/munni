@@ -2,7 +2,7 @@ import { homedir } from 'node:os'
 import { resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { internalPrompt } from '../shared/quick'
-import { restoredContext, skillCatalog } from './skills'
+import { contextStyle, restoredContext, skillCatalog } from './skills'
 import { claudeTrackingContext } from './requests'
 import type { AgentStart, AgentSignal } from '../shared/types'
 import { readInput, request } from './common'
@@ -64,7 +64,7 @@ export async function sessionStart(provider: AgentStart['provider'], input: Node
     if (internal) return
     const tracking = recording.ticket && claudeTrackingContext(recording.ticket)
     const context = recording.contextTask && 'On linked Task ' + recording.contextTask +
-      ', immediately before replying record this direct exchange once with munni context turn TASK --question TEXT --answer TEXT. Include status questions. Skip automated messages, delegation, secrets and tool logs. Never import API history.'
+      ', immediately before replying record this direct exchange once with munni context turn TASK --question TEXT --answer TEXT. Include status questions. Skip automated messages, delegation, secrets and tool logs. Never import API history. ' + contextStyle
     const additionalContext = [tracking, context].filter(Boolean).join('\n')
     if (additionalContext) return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext } }
     return

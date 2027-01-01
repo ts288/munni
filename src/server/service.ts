@@ -16,8 +16,9 @@ import { buildVersion, readMessages, sendMessage } from '../runtime/socket'
 import { writeJson } from '../runtime/json-file'
 import type { CodexEvent } from '../runtime/codex-live'
 import { desktopMethods, protocolVersion, type CodexInvocation, type Request, type ServerEvent } from '../shared/protocol'
+import { workStage } from '../shared/context-recovery'
 import type { Activity } from '../shared/work'
-import type { AgentIdentity, LayoutFocus } from '../shared/types'
+import type { AgentIdentity, LayoutFocus, PaneLink } from '../shared/types'
 import { Layout } from './layout'
 import { AgentLinks } from './agent-links'
 import { Workspaces } from './workspaces'
@@ -28,6 +29,7 @@ import { PlanStore } from './plan-store'
 import type { Plan } from '../shared/plan'
 import { SessionClosures } from './session-close'
 import { SessionManager } from './session-manager'
+import { DiscussionStore } from './discussion-store'
 import { WorkStore } from './work-store'
 import { WorkerReports } from './worker-reports'
 import { InboxStore } from './inbox-store'
@@ -240,7 +242,8 @@ export function createTerminalServer(dataDirectory: string) {
     return requested
   }
   const tasks = new TaskStore(join(dataDirectory, 'tasks.json'))
-  const plans = new PlanStore(join(dataDirectory, 'plans'), tasks, emit)
+  const discussions = new DiscussionStore(join(dataDirectory, 'context'))
+  const plans = new PlanStore(join(dataDirectory, 'plans'), tasks, emit, discussions)
   const choices = new WorkerChoices(dataDirectory)
   const work = new WorkStore(join(dataDirectory, 'work'), tasks, plans, emit)
   function checkWorker(id: string) {
@@ -257,7 +260,17 @@ export function createTerminalServer(dataDirectory: string) {
   }, codex)
   const routing = new PlanRouting(plans, work, sessions, agents, codex)
   invalidateCompletions = () => routing.invalidateCompletions()
-  const services = { layout, agents, sessions, tasks, plans, choices, routing }
+  const services = { layout, agents, sessions, tasks, plans, choices, routing, discussions }
+
+  function discussionCaller(taskId: string, link?: PaneLink, groupId?: string) {
+    if (!link?.agent) throw new Error('Use the linked root conversation for this discussion.')
+    layout.checkLink(link, taskId)
+    const pane = agents.lookup(link.agent)
+    if (tasks.get(taskId).parentTaskId || !pane || pane.sessionId !== link.sessionId || pane.taskId !== taskId)
+      throw new Error('Use the linked root conversation for this discussion.')
+    agents.checkControl({ ...link, taskId, groupId }, link.sessionId, matchesGroup, () => false, false)
+    return { sessionId: link.sessionId, ref: createHash('sha256').update(conversationKey(link.agent)).digest('hex') }
+  }
   const changed = (sessionId: string) => emit({ event: 'quick.changed', sessionId })
   function refreshOwners(plan: Plan) {
     routing.refreshOwners(plan)
@@ -299,7 +312,8 @@ export function createTerminalServer(dataDirectory: string) {
   closures = new SessionClosures(layout, sessions, agents, work, interactions, matchesGroup)
   const quick = new QuickChat(sessions, layout, agents, changed, codex, interactions,
     (member, taskId) => routing.completedWorkers(member, taskId))
-  reports = new WorkerReports(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), sessions, routing)
+  const inbox = new InboxStore(join(dataDirectory, 'work', 'inbox.json'))
+  reports = new WorkerReports(inbox, sessions, routing)
   const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations, requests)
   async function codexRequest(params: RequestCaller, start: RequestStart | undefined,
     agent: AgentIdentity, taskId: string | null) {
@@ -779,10 +793,34 @@ export function createTerminalServer(dataDirectory: string) {
             const { agent, groupId } = request.params
             if (agent?.provider !== 'codex' || !matchesGroup(agent.conversationId, groupId))
               throw new Error('Report from the assigned managed Codex worker.')
-            return respond(reports.submit(request.params))
+            const receipt = reports.submit(request.params)
+            if (receipt.created) emit({ event: 'work.changed', taskId: request.params.taskId })
+            return respond(receipt)
           }
-          case 'work.show':
-            return respond(work.show(request.params.taskId, request.params.since, request.params.before, request.params.scope))
+          case 'work.discuss': {
+            const { taskId, link, groupId, revision, edit } = request.params
+            discussionCaller(taskId, link, groupId)
+            const saved = discussions.update(taskId, tasks.show(taskId).effectiveWorkingDirectory, revision, edit)
+            emit({ event: 'work.changed', taskId })
+            return respond(saved)
+          }
+          case 'work.show': {
+            const { taskId, since, before, scope } = request.params
+            const view = work.show(taskId, since, before, scope)
+            try { view.discussion = discussions.show(view.rootId) }
+            catch { view.discussionError = '저장된 논의 파일을 확인해 주세요. 기존 작업 기록은 계속 볼 수 있습니다.' }
+            const root = view.nodes.find(n => n.id === view.rootId)
+            const owner = root?.mainRef ?? root?.implementation?.conversationRef
+            if (desktop && root && owner && !scope) {
+              const latest = inbox.latestReports(root.id, owner)
+              const sinceContent = plans.show(root.id)?.history.at(-1)?.at ?? 0
+              for (const n of view.nodes) {
+                const report = n.worker && latest.get(n.id)
+                if (report && report.at >= sinceContent) n.report = report
+              }
+            }
+            return respond(view)
+          }
           case 'work.add': {
             const input = request.params
             const { taskId, link } = input
@@ -800,6 +838,14 @@ export function createTerminalServer(dataDirectory: string) {
               let main = false
               if (input.kind === 'outcome') {
                 const current = work.show(taskId)
+                const discussion = discussions.show(taskId)
+                if (discussion) {
+                  if (input.reason === undefined || input.usage === undefined || input.remaining === undefined)
+                    throw new Error('Include --reason with verification, --usage and --remaining for a discussion outcome.')
+                  // A reused worker may still be marked complete from the previous plan.
+                  if (workStage({ ...current, discussion }, plans.show(taskId)) === 'confirmed')
+                    throw new Error('This plan version is still waiting for implementation.')
+                }
                 const root = current.nodes.find(n => n.id === current.rootId)
                 const receipt = root?.implementation
                 // A newly opened terminal can be the only agent on a Task. Require
@@ -880,6 +926,16 @@ export function createTerminalServer(dataDirectory: string) {
           case 'plan.confirmAssigned':
           case 'plan.confirm': {
             const { taskId, revision } = request.params
+            let execution
+            if (request.method === 'plan.confirmAssigned' && discussions.has(taskId)) {
+              const caller = discussionCaller(taskId, request.params.link, request.params.groupId)
+              const current = plans.show(taskId)
+              if (!current) throw new Error('Check the current plan before assigning workers.')
+              const author = routing.author(current)
+              if ((author.ref && author.ref !== caller.ref) || (author.sessionId && author.sessionId !== caller.sessionId))
+                throw new Error('Request implementation from the original plan author.')
+              if (!author.delivered) execution = caller
+            }
             const plan = request.method === 'plan.confirmAssigned'
               ? plans.confirm(taskId, revision, true, request.params.dependencies)
               : plans.confirm(taskId, revision)
@@ -887,6 +943,7 @@ export function createTerminalServer(dataDirectory: string) {
               refreshOwners(plan)
               work.track(taskId, 'plan', 'Confirmed plan · Rev. ' + revision, plan.revision)
             }
+            if (execution) work.assigned({ taskId, planId: plan.id, revision: plan.revision, sessionId: execution.sessionId }, execution.ref)
             return respond(plan)
           }
           case 'plan.phaseStatus': {
@@ -936,12 +993,16 @@ export function createTerminalServer(dataDirectory: string) {
           case 'task.update': {
             const { taskId, patch, revision } = request.params
             const before = tasks.show(taskId)
-            if (patch.parentTaskId !== undefined && patch.parentTaskId !== before.parentTaskId) checkWorker(taskId)
+            if (patch.parentTaskId !== undefined && patch.parentTaskId !== before.parentTaskId) {
+              checkWorker(taskId)
+              if (!before.parentTaskId && discussions.has(taskId))
+                throw new Error('Keep this Task at the root to preserve its discussion and plan history.')
+            }
             const task = tasks.update(taskId, patch, revision)
             const changes = (Object.keys(task) as (keyof typeof task)[])
               .filter(key => key !== 'updatedAt' && key !== 'completedAt' && key !== 'revision' && before[key] !== task[key])
               .map(key => key + ' · ' + (before[key] ?? '—') + ' → ' + (task[key] ?? '—'))
-            if (changes.length) work.track(taskId, 'task', changes.join(' / '))
+            if (changes.length) work.track(taskId, 'task', changes.join(' / '), undefined, undefined, before.status !== task.status)
             emit({ event: 'task.changed' })
             if (task.parentTaskId && (before.status === 'completed' || task.status === 'completed')) {
               for (const session of sessions.list()) if (session.taskId === task.parentTaskId) changed(session.id)
@@ -962,6 +1023,7 @@ export function createTerminalServer(dataDirectory: string) {
             try { conversations.removeTask(taskId) } catch (error) { console.error('Could not remove conversation links', error) }
             if (task.parentTaskId) work.track(task.parentTaskId, 'task', 'Removed · ' + task.title)
             try { work.remove(taskId) } catch (error) { console.error('Could not remove Task history', error) }
+            try { discussions.remove(taskId) } catch (error) { console.error('Could not remove Task discussion', error) }
             try { reports.remove(taskId) } catch (error) { console.error('Could not remove Task reports', error) }
             // A failed cleanup cannot roll back the already committed Task deletion.
             try { plans.remove(taskId) } catch (error) { console.error('Could not remove Task plan', error) }

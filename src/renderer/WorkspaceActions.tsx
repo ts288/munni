@@ -102,7 +102,8 @@ function elapsed(at: number, now: number) {
   return Math.floor(minutes / 1440) + '일 전'
 }
 
-export function WorkspaceActions({ works, sessions, all, plan, open, review, workspaceId }: {
+export function WorkspaceActions({ works, sessions, all, plan, open, review, workspaceId, compact }: {
+  compact?: boolean
   workspaceId?: string
   works: Work[]; sessions: TerminalSession[]; all: TerminalSession[]; plan?: Plan | null
   open: (id: string) => void; review: (id: string) => void
@@ -124,9 +125,9 @@ export function WorkspaceActions({ works, sessions, all, plan, open, review, wor
     const timer = setInterval(() => setNow(Date.now()), 30000)
     return () => clearInterval(timer)
   }, [items.length])
-  if (!items.length) return <div className="attention-empty" role="status">내가 할 일 <span>지금은 없어요</span></div>
+  if (!items.length) return compact ? null : <div className="attention-empty" role="status">내가 할 일 <span>지금은 없어요</span></div>
   return <section className="workspace-attention" aria-label="워크스페이스 전체 요청">
-    <h3 aria-live="polite">내가 할 일 <b>{requests.length}건</b>{people > 0 && <span>{people}명 대기</span>}</h3>
+    <h3 aria-live="polite">내가 할 일 {!compact && <b>{requests.length}건</b>}{!compact && people > 0 && <span>{people}명 대기</span>}</h3>
     <ul>{items.map(([item,...rest]) => {
       const { sessionId, planId, event } = item
       const text = event?.action ?? event?.summary

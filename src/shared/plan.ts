@@ -57,6 +57,8 @@ export interface Phase {
   tabTitle?: string
   /** Prerequisite phase IDs before assignment. Bound workers use sibling Task IDs. */
   dependsOn?: string[]
+  /** Ordered request or branch IDs from this plan's root discussion, independent of worker assignment. */
+  discussionIds?: string[]
   execution?: Recommendation
   summary?: string
   pipeline?: { asIs: string; toBe: string }
@@ -68,7 +70,7 @@ export interface Phase {
 }
 
 export function hasPhaseDetail(phase: Phase) {
-  return !!(phase.summary || phase.pipeline || phase.implementation || phase.taskId || phase.commitIds || phase.testIds || phase.execution || phase.dependsOn)
+  return !!(phase.summary || phase.pipeline || phase.implementation || phase.taskId || phase.commitIds || phase.testIds || phase.execution || phase.dependsOn || phase.discussionIds?.length)
 }
 
 export interface PlanComment {

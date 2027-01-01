@@ -1,6 +1,7 @@
 import type { ButtonHTMLAttributes } from 'react'
 
 const paths = {
+  focus: 'M12 1v4m0 14v4M1 12h4m14 0h4M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
   send: 'M12 20V4m-7 7 7-7 7 7',
   compose: 'M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6M16 5l3 3m-9 6 1-4 7-7a2.1 2.1 0 0 1 3 3l-7 7z',
   quick: 'M13.5 2 4 14h7l-.5 8L20 10h-7z',

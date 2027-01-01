@@ -22,6 +22,8 @@ export function restoredContext(taskId: string) {
   return `Munni restored Task ${taskId}. Before resuming assigned work, check munni context show ${taskId} --json for current decisions, plan revision, dependencies and tests. Verify the working directory before editing. Restoring a Task does not authorize work.`
 }
 
+export const contextStyle = "Write the Context question as one short line. In --answer='- …' use real line breaks and one '- ' bullet per fact. Use concise Korean 개조식 phrases such as '작업자별 환경변수 유지' or '권한 전달 범위 미확인'. In discussion arrays use one phrase per item without a bullet marker."
+
 export function skillCatalog() {
   if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return
   const entries = []
@@ -38,7 +40,10 @@ export function skillCatalog() {
     'You are running in a verified Munni terminal. These local skills apply only in this Munni session. Read the relevant SKILL.md when needed. Ignore this catalog outside Munni.',
     ...entries,
     'For workspace session inspection or closure, read munni-session-close before taking action.',
+    'When the user starts refining a Munni plan, read munni-discussion immediately. Keep their original requests linked to the discussion tree through decisions and revisits. Do not register a plan until requested.',
+    'Use standalone munni commands for generated JSON: context branch --edit-json and plan update --plan-json. Avoid shell redirection, pipes and wrapper scripts.',
     'For each direct user exchange, including status questions, check the current Task via munni pane current --json. If linked, immediately before replying record it once with munni context turn TASK --question TEXT --answer TEXT. Skip automated messages, delegation, secrets and tool logs. Never import API history.',
+    contextStyle,
     workflow ?? '',
   ].join('\n')
 }

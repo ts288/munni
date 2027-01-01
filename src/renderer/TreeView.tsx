@@ -3,6 +3,7 @@ import type { PlanSection } from '../shared/plan-sections'
 import type { Plan, PlanTarget } from '../shared/plan'
 import type { TaskStatus, TerminalTab } from '../shared/types'
 import { containsPane } from '../shared/layout'
+import { workStage } from '../shared/context-recovery'
 import { WorkerGroup, WorkerNode } from './WorkerNode'
 import type { WorkNode } from '../shared/work'
 import { attention, implementationComplete, nextAction, sessionsFor, testLevel } from '../shared/work'
@@ -11,7 +12,7 @@ import { Icon, IconButton } from './icons'
 import { TreePlanActions } from './TreePlanActions'
 import { useTreeFeedback } from './plan-feedback'
 import { TreeLinks } from './TreeLinks'
-import { executionRows, memberState, stepState, treeEdges, treeProgress, treeWaiting, type RepositoryColumn, type Step } from './plan-tree'
+import { executionRows, memberState, stepState, treeEdges, treeProgress, treeWaiting, workspaceProgress, type RepositoryColumn, type Step } from './plan-tree'
 import { TreeCanvas } from './TreeCanvas'
 import { loadPreference, savePreference, sessionState } from './workspace'
 
@@ -91,6 +92,7 @@ function PlannedCard({ section, props, deps, merge, parent }: {
         <NodeState status={section.status} />
       </span>
       <CardTitle title={section.title} parent={parent} />
+      {section.summary && <span className="node-info latest" title={section.summary}>{section.summary}</span>}
       {deps && <span className="step-requires">{deps}</span>}
       <span className="node-footer">
         <span><Icon name="terminal" size={13} />{section.status === 'pending' ? '배정 대기' : '미연결'}</span>
@@ -165,7 +167,9 @@ function TaskCard({ node, props, requirement, merge, parent }: {
   const deps = work.nodes.filter(n => node.worker?.dependsOn.includes(n.id))
   const failed = tests.some(c => c.status === 'failed')
   const stale = tests.some(c => c.status === 'stale')
-  const last = work.events.slice().reverse().find(e => e.taskId === node.id && ['change', 'progress', 'deviation'].includes(e.kind))
+  const last = node.outcome ?? node.lastUpdate
+  const result = node.report && (!last || node.report.at > last.at) ? node.report.text : last?.summary
+  const waitingOn = deps.filter(d => node.waitingFor.includes(d.id)).map(d => d.title)
   const title = root ? node.goal || node.title : node.title
   const pending = node.status === 'pending' && node.worker
     ? node.waitingFor.length ? '선행 작업 대기' : '시작 가능' : undefined
@@ -192,8 +196,9 @@ function TaskCard({ node, props, requirement, merge, parent }: {
       {node.worker?.branch && <span className="branch-line"><Icon name="branch" size={13} />{node.worker.branch}</span>}
       {requirement && <span className="step-requires"
         title={'After · ' + deps.map(d => d.title + (d.status === 'completed' ? ' ✓' : '')).join(' / ')}>{requirement}</span>}
-      {requested ? <span className="next">{requested.summary}</span> :
-        last && <span className="node-info latest" title={last.summary}>{last.summary}</span>}
+      {!!waitingOn.length && <span className="node-info latest">대기 · {waitingOn.join(', ')} 완료 후 시작</span>}
+      {requested && <span className="next">{requested.summary}</span>}
+      {result && <span className="node-info latest" title={result}>{node.status === 'completed' ? '결과' : '최근 보고'} · {result}</span>}
       {node.next && node.status !== 'completed' && <span className="node-info">Next · {node.next}</span>}
       <span className="node-footer">
         <span><Icon name="terminal" size={13} />{!props.connected ? '서버 연결 끊김' : target ? target.name
@@ -374,8 +379,9 @@ function Branches({ parent, props, schedule }: { parent: WorkNode; props: Props;
 
 export function TreeView(input: TreeProps) {
   const { plan } = input
-  const live = input.connected ? input.sessions : []
-  const work = treeProgress(input.work, live, plan)
+  const live = input.connected ? input.sessions.filter(s =>
+    !input.workspace || input.workspace.pages.some(page => containsPane(page, s.paneId))) : []
+  const work = treeProgress(workspaceProgress(input.work, plan, input.tabId), live, plan)
   const waiting = treeWaiting(work, live)
   const feedback = useTreeFeedback(input.work, plan)
   const workspace = input.tabId + '.' + work.rootId
@@ -437,7 +443,8 @@ export function TreeView(input: TreeProps) {
       <span>{props.reconnecting ? '터미널 서버에 연결 중…' : '터미널 서버 연결이 끊겼어요. 마지막으로 확인한 상태예요.'}</span>
       <button type="button" disabled={props.reconnecting} onClick={() => props.reconnect()}>서버 재연결</button>
     </div> : plan && <TreePlanActions key={plan.id + '.' + plan.revision} plan={plan} feedback={feedback}
-      completed={implementationComplete(plan, id => input.work.nodes.find(n => n.id === id)?.status)}
+      completed={input.work.discussion ? workStage(input.work, plan) === 'done' :
+        implementationComplete(plan, id => input.work.nodes.find(n => n.id === id)?.status)}
       sessions={props.sessions} connected={props.connected} open={props.open} delivered={props.delivered} />}
     overview={<>
       <p><b>{reasons.length ? 'Attention · ' + reasons.length : 'Next'}</b> {reasons[0] ??

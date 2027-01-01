@@ -3,6 +3,7 @@ import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels'
 import { terminalPanes } from '../shared/layout'
 import type { AgentState, Axis, Connection, TerminalSession, TerminalTab } from '../shared/types'
 import { IconButton } from './icons'
+import { discussionStatus } from '../shared/discussion'
 import type { Work } from '../shared/work'
 import { agentLabel, sessionState, showContextMenu, terminalTabName } from './workspace'
 
@@ -211,8 +212,11 @@ export function SessionsSidebar({
     else if (progress) states.push('running')
     const waiting = members.find(s => locations.get(s.id)?.state === 'waiting')
     const running = members.find(s => locations.get(s.id)?.state === 'running')
+    const planning = [...roots].filter(w => w.discussion && !w.nodes.find(n => n.id === w.rootId)?.planRevision)
+    const only = planning.length === 1 ? planning[0].discussion : undefined
+    const topic = only?.nodes.find(n => n.id === only.currentId)
     const activity = (waiting && '개입 필요 · ' + agentLabel(waiting, families)) ?? request ??
-      (running && '작업 중 · ' + agentLabel(running, families)) ?? progress
+      (running && '작업 중 · ' + agentLabel(running, families)) ?? progress ?? (topic && discussionStatus(topic))
     return { tab, members, activity, indicator: <StatusDot states={states} /> }
   })
   const detached = grouped ? agents.filter(session => !locations.has(session.id)) : []
@@ -230,6 +234,8 @@ export function SessionsSidebar({
       session.agentWait?.kind === 'permission' || note?.kind === 'approval' ? '승인 대기' : '답변 대기',
       note?.summary,
     ].filter(Boolean).join(' · ') : location?.state === 'running' ? '작업 중' : undefined
+    const tree = task && task.id === work?.rootId && !task.planRevision ? work.discussion : undefined
+    const current = tree?.nodes.find(n => n.id === tree.currentId)
     const context = [location?.workspace ?? 'Detached', location?.page].filter(Boolean).join(' · ')
     return <SidebarItem key={session.id} kind="session" item={{ id: session.id, name }} selected={active === session.id}
       connected={connected} select={select} rename={renameSession} remove={endSession}
@@ -237,6 +243,7 @@ export function SessionsSidebar({
       indicator={<StatusDot states={[location?.state ?? stateOf(session)]} />}>
       <span className="session-state">{[task && (task.worker ? '작업자' : '메인'), agent, grouped ? location?.page : context].filter(Boolean).join(' · ')}</span>
       {attention && <span className="session-state" title={attention}>{attention}</span>}
+      {current && !attention && <span className="session-state discussion-topic" title={current.title}>{current.caption || current.title}</span>}
     </SidebarItem>
   }
   return <aside className="sidebar sessions-sidebar" aria-label="Workspaces and agents">

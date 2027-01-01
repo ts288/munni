@@ -90,6 +90,18 @@ Task status updates require the Task revision. Keep the returned revision for th
 
 The right panel remembers the selected section for each terminal and tree selection. **내가 할 일** collects requests across the active workspace. **Context** shows the selected task's goal, progress and recent decisions above its conversation history. Decisions and changes have separate filters.
 
+### Record the design discussion
+
+During refinement, [munni-discussion](../skills/munni-discussion/SKILL.md) links the conversation to the root Task. The agent reads `munni context show TASK --json` and saves one edit with `munni context branch TASK --revision N --edit-json JSON --json`. The discussion starts at revision 0 and has its own revision counter. Each edit is stored in the Munni data directory under `context/<original-worktree-hash>/<task-id>/discussion.json`. Moving implementation to another checkout leaves that history in place.
+
+For example, return to an existing goal node with `munni context branch TASK --revision N --edit-json '{"currentId":"goal"}' --json`. Substitute the linked Task ID and latest discussion revision. Use the revision returned by each edit for the next one.
+
+Use `--plan-json JSON` for a complete [plan update](implementation-plans.md). Supply each JSON document as a single quoted argument. In a shell, single-quote the JSON and encode apostrophes within values as `\u0027`. These commands need no shell redirects or temporary files. Arguments can appear in shell history and process listings. Keep sensitive data out of them. Use exactly one input source. Both commands still support `--stdin` and plans also accept `--file PATH` for larger documents. `--json` selects the output format.
+
+**요청한 작업** keeps the user's original instructions in order above the discussion. Store each request with the branch command using `kind:"work-request"`, a stable ID, the goal as parent, a short title and summary bullets. Pass the saved `currentId` and link the relevant discussion branches in `relatedIds`, most useful first. Keep later decisions in the linked branches. Requests share the discussion's revision history and stay off the map.
+
+Context shows the selected branch and up to three ancestors. Select a request to inspect its original requirements and follow its related discussion. **현재 위치로** returns to the active branch. **전체 보기** opens the map alongside the live terminal. Browsing leaves the discussion position unchanged. **터미널에 인용** inserts the selected question or title without submitting it. Publishing the plan adds Plan, Tests and Git. Confirming a plan alone leaves it waiting for an implementation request.
+
 The agent records an exchange with `munni context turn TASK --question TEXT --answer TEXT [--action TEXT]`. A new exchange, plan edit, confirmation or successful implementation request supersedes an earlier action on that Task. A delivery entry records that Munni sent the request. The agent confirms the plan and reports progress separately.
 
 Workers publish change notes and questions through `munni context add`. `munni context show TASK --json` reads one goal family. Use `--since SEQ` for new events and `--before SEQ` to page through earlier entries. Reads never resolve requests. `munni context resolve TASK SEQ --summary TEXT` records a response to an open item without sending terminal input or changing agent permissions.
