@@ -1,4 +1,4 @@
-import type { ChatStop, QuickAgent, QuickSnapshot, QuickTarget, QuickSend } from './quick'
+import type { ChatResponse, ChatStop, QuickAgent, QuickSnapshot, QuickTarget, QuickSend, RequestTarget } from './quick'
 import type { CommitLink, RegisterCommit, BoardChange, RequestBoard, RequestCaller, RequestCatalog, RequestStart, RequestUpdate } from './requests'
 import type { Activity, Evidence, Note, TestReport, Work } from './work'
 import type { InboxCaller, InboxPage, Report } from './inbox'
@@ -95,6 +95,8 @@ export interface Methods {
   'chat.read': [QuickTarget & { main: boolean; recover?: boolean }, import('./quick').ChatSource]
   'chat.send': [QuickSend & { main: boolean }, undefined]
   'chat.stop': [ChatStop & { main: boolean }, undefined]
+  'chat.respond': [ChatResponse & { main: boolean }, undefined]
+  'chat.requestPane': [RequestTarget & { main: boolean }, string]
   'quick.show': [QuickTarget, QuickSnapshot]
   'quick.send': [QuickSend, undefined]
   'agent.signal': [AgentStart & { signal: AgentSignal; groupId?: string; internal?: boolean; question?: boolean; turnId?: string; quickText?: string; transcriptPath?: string }, { ticket?: string; contextTask?: string } | undefined]
@@ -134,7 +136,7 @@ export interface Methods {
 // desktop privileges by selecting a pane or subscribing to layout changes.
 export const desktopMethods = new Set<keyof Methods>([
   'session.attach', 'session.detach', 'session.resize', 'session.composition',
-  'chat.read', 'chat.send', 'chat.stop', 'quick.show', 'quick.send', 'quick.create',
+  'chat.read', 'chat.send', 'chat.stop', 'chat.respond', 'chat.requestPane', 'quick.show', 'quick.send', 'quick.create',
   'plan.review', 'plan.revise', 'plan.devFix', 'plan.implement', 'plan.implementAssigned',
   'agent.accept', 'agent.seen', 'page.close', 'page.rename',
 ])

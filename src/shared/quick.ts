@@ -4,6 +4,27 @@ export type QuickAgent = AgentIdentity['provider']
 export type QuickPosition = 'bottom-left' | 'bottom-center' | 'bottom-right'
 export type QuickSettings = { agent: QuickAgent; position: QuickPosition; prediction?: boolean; shareDraft?: boolean }
 export type QuickTarget = Pick<PaneInfo, 'sessionId' | 'paneId' | 'tabId'>
+export type RequestDecision = 'accept' | 'decline' | 'cancel'
+export type RequestQuestion = {
+  title: string
+  options: { label: string; description?: string }[]
+  free: boolean
+}
+export type AgentRequestCard = {
+  ref: string
+  name: string
+  paneId: string
+  own: boolean
+  kind: 'command' | 'file' | 'permissions' | 'confirmation' | 'questions' | 'async' | 'terminal'
+  details: string[]
+  decisions?: RequestDecision[]
+  questions?: RequestQuestion[]
+  blocking: boolean
+  sending?: boolean
+}
+export type RequestTarget = QuickTarget & { conversation: string; ref: string }
+export type RequestAnswer = { decision: RequestDecision } | { answers: string[] }
+export type ChatResponse = RequestTarget & { answer: RequestAnswer }
 export type QuickMessage = {
   role: 'user' | 'assistant'
   text: string
@@ -15,6 +36,7 @@ export type QuickMessage = {
 }
 export type QuickSnapshot = {
   conversation: string
+  requests?: AgentRequestCard[]
   messages: QuickMessage[]
   complete?: { turnId: string; version: string }
   terminalConfirmed?: boolean
@@ -41,6 +63,7 @@ export type ChatStop = QuickTarget & { conversation: string; stopVersion: number
 // Hand-offs have their own plan and activity records. Exclude them both
 // from direct prompt tracking and from the projected provider history.
 export function internalPrompt(text: string) {
+  if (text.trimStart().startsWith('<send_user_message_question_reply>')) return true
   return /^(?:<(?:munni|subagent_notification|task_notification|system-reminder|environment_context|turn_aborted)[\s>]|Munni (?:계획 검토 요청|계획 수정 요청|계획대로 구현 요청|구현 위임|Dev 환경 수정 요청) ·)/i.test(
     text.trimStart()
   )

@@ -24,6 +24,8 @@ const api: MunniApi = {
     summary: input => ipcRenderer.invoke('chat:summary',input),
     send: input => ipcRenderer.invoke('chat:send', input),
     stop: (input, version) => ipcRenderer.invoke('chat:stop', input, version),
+    respond: input => ipcRenderer.invoke('chat:respond', input),
+    requestPane: input => ipcRenderer.invoke('chat:requestPane', input),
     onChanged: listener => subscribe('quick:changed', listener),
     onPredicting: listener => {
       // A newly opened window can join an in-flight prediction.

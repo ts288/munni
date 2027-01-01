@@ -88,7 +88,11 @@ The local `requests/<workspace-id>.json` file holds the most recent 500 recorded
 
 ## Codex inside Munni
 
-Open a new Munni terminal and type `codex`, `codex resume`, or `codex fork`. Munni adds `--no-daemon` for local interactive sessions so hooks inherit the correct pane and session IDs. This lets the chat view find the terminal’s conversation. Explicit remote connections, `codex exec`, `codex app-server`, and other utility commands keep their original arguments.
+Open a new Munni terminal and type `codex`, `codex resume`, or `codex fork`. A terminal server started by the desktop app enables managed interactive sessions for Codex CLI 0.180.0. Each independent launch gets its own local App Server. A Tree worker joins the original plan author's server in a separate conversation and tab. Resuming a saved conversation looks up its group first. The last managed session to leave a group releases its server.
+
+Use **채팅** in the author's tab to review worker requests. Munni checks the running conversation, parent Task and worker assignment before forwarding a decision. A command or file approval applies once. A permission grant applies to the displayed permissions for the current turn. A closed request can also mean that the turn was cancelled. Check the result in the worker's tab before assuming the command ran.
+
+Already running sessions keep their connections. Explicit `--no-daemon` and `--remote`, `codex exec`, `codex app-server` and other utility commands keep their original arguments. The launcher uses local `--no-daemon` mode for unsupported interactive options or CLI versions. You can set `MUNNI_CODEX_MANAGED=0` before the desktop starts a fresh terminal server to keep that mode. A worker of a local or Claude main also uses the local path. These sessions can still require a visit to their terminal for approval.
 
 The launcher lives on the terminal’s PATH. Munni restores its position at the zsh and Bash prompt after login scripts run. It leaves your shell files, global Codex settings, and terminals outside Munni unchanged. If a custom alias, absolute executable path, or shell configuration skips the launcher, run `codex --no-daemon` explicitly. Use `type -a codex` to check the lookup order.
 

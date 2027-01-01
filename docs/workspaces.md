@@ -22,7 +22,7 @@ The quick window starts at 460 × 510 on the display under the pointer. Drag its
 
 In an ordinary terminal running Codex, select **채팅** to send the first message directly. Munni checks the foreground process and the ready input prompt before writing. Pending restores, approval prompts, unsubmitted terminal text and active composition block sending. A saved Codex turn confirms delivery. An unconfirmed message stays in the editor without automatic retries.
 
-The quick window shows your messages, final Markdown answers and progress. Creating a quick session adds a terminal tab in the background. Your main window keeps its current workspace and tab. Select **본창에서 열기** to switch to the session in the main window and see logs, approve a request, finish a draft or sign in. Install and approve the [agent hooks](agent-integration.md#restore-tasks-with-codex-or-claude-code) to receive answers. The agent follows the workspace’s [request history settings](agent-integration.md#workspace-request-history).
+The quick window shows your messages, final Markdown answers and progress. Creating a quick session adds a terminal tab in the background. Your main window keeps its current workspace and tab. Select **본창에서 열기** to see the session's logs, finish a terminal draft or sign in. Local sessions can require [agent hooks](agent-integration.md#restore-tasks-with-codex-or-claude-code) to receive answers. The agent follows the workspace’s [request history settings](agent-integration.md#workspace-request-history).
 
 - **Enter** sends the message. **Shift Enter** inserts a line break. **⌘ Enter** sends the message once and hides the window.
 - **Esc** closes only the quick window. The session continues, and any unsent text is discarded. On macOS, opening it over another app leaves that app active when you close it.
@@ -50,7 +50,15 @@ The sidebar uses a gray ring for idle terminals, yellow for running agents, soli
 
 Agents that [report their state directly](architecture.md#status-detection) can remain idle through startup animations. For agents without direct reports or a submission hook, a spinner that disappears and leaves the input prompt ready for five seconds with no new answer returns to idle without a completion alert.
 
-The right panel keeps **내가 할 일** visible across the active workspace, including the task overview and Dev. Select a waiting agent to focus its terminal. Live requests disappear when the agent resumes. A `context turn --action` reminder lets the answer finish normally. Use `context add --kind question` or `--kind approval` for a persistent blocker and resolve it when answered.
+The right panel keeps **내가 할 일** visible across the active workspace, including the task overview and Dev. Select a waiting agent to focus its terminal. A visible chat card replaces that terminal's live waiting row. A `context turn --action` reminder lets the answer finish normally. Use `context add --kind question` or `--kind approval` for a persistent blocker and resolve it when answered. Resolving a Task note never approves an execution request.
+
+### Answer a worker in chat
+
+Open **채팅** in the original plan author's tab or the worker's own tab. If the author is a quick session, you can also answer from its quick window. [Managed Codex sessions](agent-integration.md#codex-inside-munni) show the requester, action and scope above the composer. Check the command, paths and network destination before selecting **한 번 허용** or **이번 턴만 허용**. Use **거절** to decline when available.
+
+For questions, use Tab to move between controls, the arrow keys to choose an option and **직접 입력** for your own answer where available. Select **답변 보내기** to submit all answers together. Worker questions leave the author's composer available. An asynchronous answer goes to the worker as a message associated with the question and can appear in its Codex history.
+
+The card disappears after a response from another window, a terminal decision or a cancellation. Choose **작업자 탭 열기** or **터미널 열기** for sign-in, private input, unsupported forms or uncertain delivery. Check there before sending anything again.
 
 When you return, **Context** shows the selected goal, recent request, implementation and test progress, last update and decision. Select the failure count to inspect failed tests. **여기까지 확인** saves a local checkpoint for this selection. Expand **새 활동 보기** on your next visit to review subsequent activity within the most recent 150 events. This checkpoint leaves open requests and the Tree's visit history intact.
 

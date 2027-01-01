@@ -3,7 +3,8 @@ import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { TerminalSession } from '../shared/types'
 import { afterSend, uncertainDelivery } from '../shared/quick'
-import type { ChatEdit, ChatSnapshot, ChatView, Editor, QuickMessage } from '../shared/quick'
+import type { ChatEdit, ChatSnapshot, ChatView, Editor, QuickMessage, RequestAnswer } from '../shared/quick'
+import { AgentRequest } from './AgentRequest'
 import { Icon } from './icons'
 
 const { quick } = window.munni
@@ -130,6 +131,7 @@ export function QuickChat({
   const [chat, setChat] = useState<ChatSnapshot>()
   const current = useRef<ChatSnapshot | undefined>(undefined)
   const [sendError, setSendError] = useState('')
+  const [requestError, setRequestError] = useState('')
   const [stopRequested, setStopRequested] = useState<number>()
   const [error, setError] = useState('')
   const [undo, setUndo] = useState<Editor>()
@@ -197,6 +199,7 @@ export function QuickChat({
         const prev = current.current
         if (prev?.conversation !== snapshot.conversation) {
           setUndo(undefined)
+          setRequestError('')
         } else if (prev.editor.revision > snapshot.editor.revision && prev.lease === snapshot.lease) return
         else if (prev.lease !== snapshot.lease || prev.editor.revision !== snapshot.editor.revision) {
           // An undo from this window must not replace a newer draft from the other window.
@@ -209,7 +212,7 @@ export function QuickChat({
       } catch {
         if (!disposed && n === seq) {
           if (current.current)
-            update({ ...current.current, state: 'unavailable', lease: undefined, complete: undefined })
+            update({ ...current.current, state: 'unavailable', requests: undefined, lease: undefined, complete: undefined })
           setError('대화 연결을 확인할 수 없어요. 터미널에서 다시 연결해 주세요.')
         }
       }
@@ -427,9 +430,29 @@ export function QuickChat({
     }
   }
 
+  async function act(ref: string, answer?: RequestAnswer) {
+    if (!active || !token || current.current?.conversation !== token ||
+        !current.current.requests?.some(card => card.ref === ref)) return
+    const target = { sessionId, paneId, tabId, conversation: token, ref }
+    setRequestError('')
+    try {
+      if (answer) await quick.respond({ ...target, answer })
+      else {
+        await quick.requestPane(target)
+        if (quick.isWindow) window.close()
+      }
+    } catch (reason) {
+      if (current.current?.conversation === token)
+        setRequestError(String(reason).split('Error: ').at(-1) || '원래 터미널을 확인해 주세요.')
+    } finally {
+      reload(n => n + 1)
+    }
+  }
+
   if (terminal) return null
   const state = chat?.state ?? 'starting'
-  const blocked = state === 'waiting' || state === 'unavailable' || chat?.historyError || chat?.deliveryUncertain
+  const covered = state === 'waiting' && chat?.requests?.some(r => r.own && r.blocking)
+  const blocked = (state === 'waiting' && !covered) || state === 'unavailable' || chat?.historyError || chat?.deliveryUncertain
   return (
     <section className="quick-chat" data-pane-id={paneId}>
       <div
@@ -453,7 +476,7 @@ export function QuickChat({
             )
           })}
           {chat?.pendingText && <div className="quick-user pending">{chat.pendingText}</div>}
-          {(status[state] || blocked) && (
+          {((status[state] && !covered) || blocked) && (
             <div role="status" className={'quick-status ' + state}>
               {chat?.deliveryUncertain
                 ? '전송을 확인하지 못했어요. 다시 보내기 전에 터미널을 확인해 주세요.'
@@ -467,6 +490,13 @@ export function QuickChat({
           )}
         </div>
       </div>
+      {!!chat?.requests?.length && <div className="agent-requests" role="region" aria-label="대기 중인 요청">
+        {chat.requests.map(card => <AgentRequest key={card.ref} card={card} active={active}
+          respond={answer => act(card.ref, answer)} reveal={() => void act(card.ref)} />)}
+      </div>}
+      {requestError && <p className="quick-error" role="alert">{requestError}
+        <button type="button" onClick={() => setRequestError('')}>닫기</button>
+      </p>}
       {(error || sendError) && (
         <p className="quick-error" role="alert">
           {error || sendError}

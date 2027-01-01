@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto'
 import { afterSend, uncertainDelivery } from '../shared/quick'
 import type {
   ChatEdit,
+  ChatResponse,
   ChatSnapshot,
   ChatSource,
   ChatView,
   Editor,
   QuickSettings,
   QuickTarget,
+  RequestTarget,
   Suggestion,
 } from '../shared/quick'
 import { validateResume, type Resume } from '../shared/context-recovery'
@@ -21,6 +23,7 @@ type State = {
   token: string
   editor: Editor
   lease: number
+  openRequests?: Set<string>
   owner?: Display
   taskId?: string
   version?: string
@@ -81,6 +84,7 @@ export class Chat {
   private departure?: { run?: () => void; timer: NodeJS.Timeout }
   private reads = new Map<string, SessionReads>()
   private predictions = new Set<AbortController>()
+  private responding = new Set<string>()
 
   constructor(
     private client: Pick<ServerClient, 'request'>,
@@ -123,7 +127,7 @@ export class Chat {
   }
   workChanged(taskId?: string) {
     for (const s of this.states.values())
-      if (s.taskId && (!taskId || s.taskId === taskId) && s.evidence) {
+      if (s.taskId && (!taskId || s.taskId === taskId) && (s.evidence || s.openRequests?.size)) {
         this.changed(s.target.sessionId)
       }
   }
@@ -327,6 +331,7 @@ export class Chat {
     const { conversation, messages, complete, state, historyError, submitted, pending, conversationRef } = source
     const data = {
       terminalConfirmed: source.terminalConfirmed,
+      requests: conversation && view.mode === 'chat' ? source.requests : undefined,
       conversation,
       messages,
       complete,
@@ -398,6 +403,7 @@ export class Chat {
       this.focused(display) &&
       same(view, this.views.get(display)) &&
       this.views.get(display)?.mode === 'chat'
+    if (active) s.openRequests = new Set(data.requests?.map(r => r.ref))
     if (active && s.owner !== display) {
       const old = s.owner
       s.owner = display
@@ -416,6 +422,36 @@ export class Chat {
       suggestion: s.suggestion,
       previous: s.previous,
     }
+  }
+  // Cards have no access to composer contents. Reuse the active conversation
+  // and window checks, without requiring an idle composer or editor revision.
+  private requestTarget(display: Display, input: RequestTarget) {
+    const state = this.states.get(input.sessionId)
+    const view = this.views.get(display)
+    if (!state || state.token !== input.conversation || !state.openRequests?.has(input.ref) ||
+        state.owner !== display || !this.focused(display) || !same(state.target, input) ||
+        !same(this.active, input) || this.active?.mode !== 'chat' || !same(view, input) || view?.mode !== 'chat')
+      throw new Error('현재 채팅에서 요청을 다시 확인해 주세요.')
+    return { ...target(input), conversation: state.token, ref: input.ref, main: display === 'main' }
+  }
+  async respond(display: Display, input: ChatResponse) {
+    const request = this.requestTarget(display, input)
+    if (this.responding.has(request.ref)) throw new Error('이미 응답을 보내고 있어요.')
+    this.responding.add(request.ref)
+    try {
+      await this.client.request('chat.respond', { ...request, answer: input.answer })
+    } catch (error) {
+      if (error instanceof LostServerReply) throw new Error('응답 전달을 확인하지 못했어요. 원래 터미널을 확인해 주세요.')
+      throw error
+    } finally {
+      this.responding.delete(request.ref)
+      this.historyChanged(request.sessionId)
+    }
+  }
+  async requestPane(display: Display, input: RequestTarget) {
+    const paneId = await this.client.request('chat.requestPane', this.requestTarget(display, input))
+    this.requestTarget(display, input)
+    return paneId
   }
   presented(display: Display, view: ChatView, token: string, version: string) {
     const s = this.states.get(view.sessionId)

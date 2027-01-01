@@ -5,6 +5,7 @@ import { QuickChat } from './quick-chat'
 import { restoredContext, skillCatalog } from '../cli/skills'
 import { CodexAppError } from '../runtime/codex-app'
 import { CodexRuntime, type CodexSession } from './codex-runtime'
+import { CodexRequests } from './codex-requests'
 import { RequestStore } from './request-store'
 import { createServer, type Socket } from 'node:net'
 import { cancelWorkerLaunch, launchWorker, workerOwner } from './worker-launch'
@@ -257,7 +258,33 @@ export function createTerminalServer(dataDirectory: string) {
   }, codex)
   const routing = new PlanRouting(plans, work, sessions, agents, codex)
   const services = { layout, agents, sessions, tasks, plans, choices, routing }
-  const quick = new QuickChat(sessions, layout, agents, sessionId => emit({ event: 'quick.changed', sessionId }), codex)
+  const changed = (sessionId: string) => emit({ event: 'quick.changed', sessionId })
+  const interactions = new CodexRequests(codex, (viewer, owner) => {
+    try {
+      const { name, paneId, taskId, processStatus } = sessions.info(owner.sessionId)
+      if (processStatus !== 'running' || sessions.codexSuspended(owner.sessionId) ||
+          agents.caller(owner.sessionId)?.conversationId !== owner.threadId) return
+      if (viewer !== owner) {
+        const root = codex.task(viewer)
+        if (!root || !taskId || tasks.get(taskId).parentTaskId !== root) return
+        const link = conversations.get('codex/' + owner.threadId)
+        if (link?.taskId !== taskId || link.mainConversationId !== viewer.threadId) return
+        const plan = plans.show(root)
+        if (plan?.status !== 'confirmed' || !plan.workers.some(w => w.taskId === taskId) ||
+            routing.member(owner.sessionId, taskId) !== owner || routing.main(plan, viewer.sessionId) !== viewer) return
+      }
+      return { name: taskId ? layout.taskName(taskId) : name, paneId }
+    } catch {
+      // Closed, reassigned or ambiguous terminals cannot delegate a decision.
+      return
+    }
+  }, owner => {
+    for (const { id } of sessions.list()) {
+      const viewer = codex.session(id)
+      if (viewer?.generation === owner.generation && viewer.groupId === owner.groupId) changed(id)
+    }
+  }, owner => ['ready', 'running', 'done', 'error'].includes(sessions.quickState(owner.sessionId, 'codex')))
+  const quick = new QuickChat(sessions, layout, agents, changed, codex, interactions)
   inbox = new Inbox(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), tasks, sessions, agents, { plans, routing })
   const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations, requests)
   async function codexRequest(params: RequestCaller, start: RequestStart | undefined,
@@ -332,10 +359,13 @@ export function createTerminalServer(dataDirectory: string) {
   }
 
   function liveEvent(member: CodexSession, event: CodexEvent) {
-    if (event.id === undefined && !['turn/started', 'turn/completed', 'serverRequest/resolved'].includes(event.method)) return
+    if (event.id === undefined && !['turn/started', 'turn/completed', 'serverRequest/resolved',
+      'item/started', 'item/completed', 'item/fileChange/patchUpdated'].includes(event.method)) return
     const { sessionId, threadId } = member
     if (stopping || !threadId || codex.session(sessionId) !== member || codex.owner(threadId) !== member ||
         sessions.codexSuspended(sessionId) || agents.caller(sessionId)?.conversationId !== threadId) return
+    interactions.receive(member, event)
+    if (event.method === 'item/tool/requestUserInput' && event.params.isBlocking === false) return
     const ended = sessions.codexEvent(sessionId, event)
     if (ended && !requests.stale(sessionId, ended.turnId)) endRequest(sessionId, ended.interrupted)
   }
@@ -539,6 +569,11 @@ export function createTerminalServer(dataDirectory: string) {
           case 'chat.stop':
             sessions.refreshAgents(request.params.sessionId)
             return complete(quick.stop(request.params, request.params.main === true))
+          case 'chat.respond':
+            sessions.refreshAgents(request.params.sessionId)
+            return complete(quick.respond(request.params, request.params.main === true))
+          case 'chat.requestPane':
+            return respond(quick.requestPane(request.params, request.params.main === true))
           case 'quick.show':
             if (sessions.refreshAgents(request.params.sessionId)) emit({ event: 'layout.changed' })
             return respond(quick.show(request.params))

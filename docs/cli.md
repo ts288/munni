@@ -4,6 +4,8 @@
 
 New shells inside Munni already have `munni` on PATH. Use the installer below if you want to run commands from an external terminal. Start the desktop app first so the local server is available.
 
+For interactive Codex CLI 0.180.0, type `codex` in a new Munni shell. The [managed launcher](agent-integration.md#codex-inside-munni) connects the terminal and chat to the same conversation. Use `codex --no-daemon` for a local session or `--remote` for your own server. Existing terminals keep their original mode. Use `munni pane current --json` in each agent to verify the live Task and pane.
+
 ## Installation
 
 Build the CLI and link it into your user PATH from the repository root.
@@ -30,6 +32,8 @@ munni session kill "$id"
 ```
 
 Use `session send ID --enter` to submit text and Enter together in a single write. With `--paste --enter` the Enter follows the bracketed paste. Omitting `--enter` preserves the original input.
+
+An agent can control only its assigned workers within its plan. For managed conversations a submitted follow-up goes to the verified worker conversation. Use [the chat card or the requesting terminal](workspaces.md#answer-a-worker-in-chat) to approve an action or answer a structured question. `session send`, `session key` and `context resolve` do not provide an approval API.
 
 `send` writes text as supplied and does not append Enter. Use `--stdin` for piped or redirected input and `--paste` for interactive programs that support bracketed paste. `read` returns a recent bounded history even when the desktop app is closed. Text mode strips common ANSI sequences and treats carriage returns as line boundaries. `--raw` retains the terminal control sequences within the selected output. For full-screen applications, use the terminal view to inspect the active screen.
 

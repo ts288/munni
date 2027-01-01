@@ -4,6 +4,7 @@ import type { TerminalSession } from '../shared/types'
 import type { Activity, Work, WorkNode } from '../shared/work'
 import { EvidenceView } from './Activity'
 import { Icon } from './icons'
+import { useRequestPanes } from './AgentRequest'
 
 const kinds = { question: '답변 대기', permission: '권한 승인 대기', auth: '로그인 대기', input: '입력 대기' }
 
@@ -31,7 +32,8 @@ function agentName(live: TerminalSession[], node?: WorkNode, session?: TerminalS
 
 // Scope by workspace membership first. A task may have multiple terminals,
 // and an old session ID must never silently redirect to a different agent.
-export function workspaceActions(works: Work[], sessions: TerminalSession[], all: TerminalSession[], plan?: Plan | null, workspaceId?: string) {
+export function workspaceActions(works: Work[], sessions: TerminalSession[], all: TerminalSession[], plan?: Plan | null,
+  workspaceId?: string, visibleRequests?: ReadonlySet<string>) {
   const live = sessions.filter(s => s.processStatus === 'running')
   const nodes = new Map(works.flatMap(w => w.nodes.map(n => [n.id, n] as const)))
   const items: Action[] = []
@@ -59,7 +61,7 @@ export function workspaceActions(works: Work[], sessions: TerminalSession[], all
     }
   }
   for (const s of live) {
-    if (!s.agent || s.agentState !== 'waiting' || covered.has(s.id)) continue
+    if (!s.agent || s.agentState !== 'waiting' || covered.has(s.id) || visibleRequests?.has(s.paneId)) continue
     items.push({ id: 'wait-' + s.id, title: agentName(live, s.taskId ? nodes.get(s.taskId) : undefined, s),
       label: kinds[s.agentWait?.kind ?? 'input'], sessionId: s.id, at: s.agentWait?.since, waiting: true })
   }
@@ -104,7 +106,7 @@ export function WorkspaceActions({ works, sessions, all, plan, open, review, wor
   works: Work[]; sessions: TerminalSession[]; all: TerminalSession[]; plan?: Plan | null
   open: (id: string) => void; review: (id: string) => void
 }) {
-  const requests = workspaceActions(works, sessions, all, plan, workspaceId)
+  const requests = workspaceActions(works, sessions, all, plan, workspaceId, useRequestPanes())
   const groups = new Map<string,Action[]>()
   for (const r of requests) {
     const key = r.waiting && r.sessionId ? r.sessionId : r.id

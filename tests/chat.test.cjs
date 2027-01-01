@@ -854,3 +854,135 @@ test('u-history: switching chats restores the visible item when an older page mo
   restorePosition('worker', worker)
   assert.equal(worker.scrollTop, 60)
 })
+
+function cardFixture(t) {
+  const { CodexRequests } = require('../dist/runtime/server/codex-requests')
+  const { QuickChat } = require('../dist/runtime/server/quick-chat')
+  const worker = { ...view, sessionId: 'worker', paneId: 'worker-pane' }
+  const members = [view, worker].map(p => ({
+    sessionId: p.sessionId, groupId: 'group', generation: 1, threadId: 'thread-' + p.sessionId,
+  }))
+  const [parent, child] = members
+  const writes = [], notifications = []
+  const gate = Promise.withResolvers()
+  const runtime = {
+    session: id => members.find(m => m.sessionId === id),
+    owner: id => members.find(m => m.threadId === id),
+    subscribe: () => () => {},
+    request: async (_, method) => {
+      assert.equal(method, 'thread/turns/list')
+      return { data: [] }
+    },
+    respond: async (owner, event, answer, current) => {
+      assert.equal(current(), true)
+      writes.push({ owner, event, answer })
+      await gate.promise
+    },
+  }
+  const requests = new CodexRequests(runtime,
+    () => ({ name: '작업자', paneId: worker.paneId }),
+    () => { for (const m of members) chat.historyChanged(m.sessionId) }, () => true)
+  const pane = id => id === parent.sessionId ? view : worker
+  const sessions = {
+    info: id => ({ processStatus: 'running', quick: id === view.sessionId }),
+    foreground: () => 'codex', quickStart() {}, codexSuspended: () => false,
+    quickState: id => id === worker.sessionId ? 'waiting' : 'ready',
+  }
+  const caller = id => ({ provider: 'codex', conversationId: runtime.session(id).threadId })
+  const server = new QuickChat(sessions, { current: pane }, { caller }, () => {}, runtime, requests)
+  let active
+  const chat = new Chat({
+    request: async (method, params) => {
+      if (method === 'chat.read') return structuredClone(server.show(params, params.main))
+      assert.equal(Object.hasOwn(params, 'editor'), false)
+      if (method === 'chat.requestPane') return server.requestPane(params, params.main)
+      assert.equal(method, 'chat.respond')
+      return server.respond(params, params.main)
+    },
+  }, () => ({}), display => display === active, (display, id) => notifications.push([display, id]), () => {})
+  t.after(() => { gate.resolve(); server.dispose(); chat.dispose() })
+  for (const m of members) server.bind({ ...pane(m.sessionId), ...caller(m.sessionId) })
+  function open(display, target = view) {
+    active = display
+    chat.view(display, target)
+    return chat.read(display, target)
+  }
+  function event(method, params, id) {
+    requests.receive(child, { method, id, params: { threadId: child.threadId, ...params } })
+  }
+  function approval(id, turnId = 'first') {
+    event('item/commandExecution/requestApproval', { turnId, command: 'pwd', itemId: 'command-' + id }, id)
+  }
+  function cancel(id = 'first') {
+    event('turn/completed', { turn: { id, status: 'interrupted' } })
+  }
+  return { child, worker, open, event, cancel, approval, gate, writes, notifications, chat }
+}
+
+test('u-card: first click reserves only its request across windows, retaining the main draft and worker cards', async t => {
+  const { approval, child, worker, gate, chat, open, writes, notifications } = cardFixture(t)
+  approval(7)
+  approval(8)
+  const initial = await open('main')
+  const { conversation, lease, editor, requests: [first, second] } = initial
+  assert.equal(first.own, false)
+  chat.edit('main', { ...view, conversation, lease, editor: { ...editor, text: '초안', start: 2, end: 2 } })
+  const input = { ...view, conversation, ref: first.ref, answer: { decision: 'decline' }, editor }
+  assert.equal(await chat.requestPane('main', input), worker.paneId)
+  const send = chat.respond('main', input)
+  await assert.rejects(chat.respond('main', input))
+  const otherWindow = await open('quick')
+  assert.equal(otherWindow.requests[0].sending, true)
+  assert.ok(!otherWindow.requests[1].sending)
+  assert.equal(otherWindow.state, 'ready')
+  assert.equal(otherWindow.editor.text, '초안')
+  await assert.rejects(chat.respond('quick', input))
+  const own = await open('main', worker)
+  assert.equal(own.requests[0].own, true)
+  assert.equal(own.state, 'waiting')
+  assert.equal(own.requests[0].ref, first.ref)
+  await assert.rejects(chat.respond('main', input))
+  gate.resolve()
+  await send
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].owner, child)
+  assert.deepEqual(writes[0].answer, input.answer)
+  assert.equal(writes[0].event.id, 7)
+  assert.deepEqual((await chat.read('main', worker)).requests.map(r => r.ref), [second.ref])
+  const back = await open('quick')
+  assert.equal(back.editor.text, '초안')
+  assert.equal(back.requests[0].ref, second.ref)
+  assert.equal(back.pending, false)
+  assert.ok(notifications.some(([display, id]) => display === 'quick' && id === view.sessionId))
+  await assert.rejects(chat.respond('quick', input))
+  await assert.rejects(chat.respond('quick', { ...input, conversation: 'previous', ref: second.ref }))
+  await chat.respond('quick', { ...input, ref: second.ref })
+  assert.deepEqual(writes.map(w => w.event.id), [7, 8])
+})
+
+test('u-card: a stale quick button cannot answer after terminal resolution, turn cancellation or a view change', async t => {
+  const { approval, cancel, event, worker, chat, open, writes } = cardFixture(t)
+  approval(7)
+  approval('7')
+  const initial = await open('quick')
+  const [number, string] = initial.requests
+  const answer = ref => chat.respond('quick', { ...view, conversation: initial.conversation, ref, answer: { decision: 'accept' } })
+  event('serverRequest/resolved', { requestId: 7 })
+  // The quick renderer has not refreshed yet.
+  await assert.rejects(answer(number.ref))
+  assert.deepEqual((await open('main', worker)).requests.map(c => c.ref), [string.ref])
+  await assert.rejects(answer(string.ref))
+  cancel()
+  event('serverRequest/resolved', { requestId: '7' })
+  approval(7, 'second')
+  const again = await open('quick')
+  assert.equal(again.requests.length, 1)
+  assert.notEqual(again.requests[0].ref, number.ref)
+  assert.equal(again.complete, undefined)
+  await assert.rejects(answer(string.ref))
+  await assert.rejects(answer(number.ref))
+  cancel('second')
+  await assert.rejects(answer(again.requests[0].ref))
+  assert.deepEqual((await open('main')).requests, [])
+  assert.deepEqual(writes, [])
+})

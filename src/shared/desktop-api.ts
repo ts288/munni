@@ -1,4 +1,4 @@
-import type { QuickSettings, QuickTarget, ChatSnapshot, ChatEdit, ChatView } from './quick'
+import type { QuickSettings, QuickTarget, ChatSnapshot, ChatEdit, ChatView, ChatResponse, RequestTarget } from './quick'
 import type { RequestBoard, BoardChange } from './requests'
 import type { WorktreeApi } from './git'
 import type { Work, Evidence } from './work'
@@ -22,6 +22,8 @@ export interface MunniApi {
     edit(input: ChatEdit): Promise<void>
     send(input: ChatEdit): Promise<void>
     stop(input: ChatEdit, stopVersion: number): Promise<void>
+    respond(input: ChatResponse): Promise<void>
+    requestPane(input: RequestTarget): Promise<void>
     presented(view: ChatView, token: string, version: string): Promise<void>
     summary(input: QuickTarget & { taskId: string }): Promise<{ conversationRef?: string; resume?: import('./context-recovery').Resume } | null>
     onChanged(listener: (id: string) => void): () => void

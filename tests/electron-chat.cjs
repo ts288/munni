@@ -375,6 +375,57 @@ async function test() {
   assert.equal(await read(el('.quick-user') + '.textContent'), '질문 2')
   assert.ok(Math.abs(await position() - before) < 1, 'same visible message after history rollover')
   console.log('OK · switched conversations and preserved the reading position after history rollover')
+  // Supply synthetic cards at the server boundary. The renderer, preload,
+  // window ownership checks and desktop-only request method operate normally.
+  const { QuickChat } = require('../dist/runtime/server/quick-chat')
+  const { show, respond } = QuickChat.prototype
+  const pending = Promise.withResolvers()
+  const responses = []
+  const cards = [
+    { ref: 'approval', name: 'API', paneId: peer.paneId, kind: 'command', details: ['pwd'],
+      blocking: true, own: false, decisions: ['accept', 'decline'] },
+    { ref: 'input', name: 'UI', paneId: peer.paneId, kind: 'questions', details: [], blocking: false,
+      own: false, questions: [{ title: '위치', options: [{ label: '왼쪽' }, { label: '오른쪽' }], free: false },
+        { title: '의견', options: [], free: true }] },
+  ]
+  QuickChat.prototype.show = function (...args) {
+    const source = show.apply(this, args)
+    return source.threadId === longChat.conversationId ? { ...source, requests: cards } : source
+  }
+  QuickChat.prototype.respond = async function (input) {
+    responses.push(input)
+    await pending.promise
+    cards.splice(cards.findIndex(card => card.ref === input.ref), 1)
+  }
+  try {
+    const mainDraft = await read(draft + '.value')
+    web.send('quick:changed', pane.sessionId)
+    await until('document.querySelectorAll(".agent-request").length === 2')
+    assert.ok(Math.abs(await position() - before) < 1)
+    await read('document.querySelector(".agent-request input").focus()')
+    key('Down')
+    await until('document.querySelectorAll(".agent-request input")[1].checked')
+    await read('document.querySelector(".agent-request textarea").focus()')
+    await web.insertText('화면 유지')
+    await until('!!document.querySelector("[data-decision=answer]:enabled")')
+    await read('(() => { const b = document.querySelector("[data-decision=answer]"); b.click(); b.click() })()')
+    await until('!!document.querySelector(".agent-request[aria-busy=true]")')
+    assert.equal(await read('document.querySelector("[data-decision=decline]").disabled'), false)
+    await capture('worker-questions')
+    pending.resolve()
+    await until('document.querySelectorAll(".agent-request").length === 1')
+    assert.equal(responses.length, 1)
+    assert.deepEqual(responses[0].answer, { answers: ['오른쪽', '화면 유지'] })
+    assert.equal(responses[0].editor, undefined)
+    cards.length = 0
+    web.send('quick:changed', pane.sessionId)
+    await until('!document.querySelector(".agent-request")')
+    assert.equal(await read(draft + '.value'), mainDraft)
+    assert.ok(Math.abs(await position() - before) < 1)
+  } finally {
+    pending.resolve()
+    Object.assign(QuickChat.prototype, { show, respond })
+  }
   console.log(
     'OK · Korean IME click, Ctrl+C stop, preserved draft, ordinary Codex, presentation, one fork request, Tab/undo, 154 turns, three stages, waiting people, outcome'
   )

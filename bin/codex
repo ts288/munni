@@ -40,7 +40,7 @@ while [ -n "$remaining" ]; do
   [ "$cli" -ef "$0" ] && continue
   [ -f "$dir/munni" ] && [ -f "$dir/zsh/.zshenv" ] && continue
   if interactive_codex "$@"; then
-    # Only a new, opted-in PTY has a launcher capability. Older shells keep
+    # Only a new, managed PTY has a launcher capability. Older shells keep
     # their original local invocation even after a build or app update.
     if [ -n "$MUNNI_CODEX_LAUNCH" ] && [ -x "$MUNNI_CLI" ]; then
       exec "$MUNNI_CLI" _codex "$cli" "$@"

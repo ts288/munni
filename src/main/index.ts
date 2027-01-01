@@ -1,6 +1,6 @@
 import { QuickPlacement, QuickPreferences } from './quick-settings'
 import { Chat } from './chat'
-import type { ChatView, ChatEdit, QuickSettings, QuickTarget } from '../shared/quick'
+import type { ChatView, ChatEdit, ChatResponse, QuickSettings, QuickTarget, RequestTarget } from '../shared/quick'
 import type { BoardChange } from '../shared/requests'
 import { Screens, type Display } from './screens'
 import type { PageTarget, PaneLink, PaneSplit, TerminalInput } from '../shared/types'
@@ -46,6 +46,7 @@ const quickPreferences = new QuickPreferences(join(app.getPath('userData'), 'qui
 const quickPlacement = new QuickPlacement()
 let quickShortcut = ''
 let pendingPane: string | undefined
+let pendingRequestPane: string | undefined
 const watchingLayout = new Set<Display>()
 
 // Enabling the rule always requires a native prompt, even when requested by Settings.
@@ -81,6 +82,8 @@ function focusNotificationPane() {
   if (!pendingPane || !window || !rendererReady || !watchingLayout.has('main')) return
   const paneId = pendingPane
   pendingPane = undefined
+  if (pendingRequestPane === paneId) window.webContents.send('chat:reveal', { paneId, terminal: true })
+  pendingRequestPane = undefined
   void client.request('pane.focus', { paneId, reopen: true }).then(focused => {
     if (!focused) publish('settings:notification-error', '알림을 보낸 터미널이 종료되어 이동할 수 없어요.')
   }).catch(error => {
@@ -108,6 +111,9 @@ const notifications = new TerminalNotifications(Notification, paneId => {
 })
 
 let builds: DevBuilds | undefined
+// Only a server newly launched by the desktop inherits this default.
+// Connecting to an existing terminal server must not restart its PTYs.
+process.env.MUNNI_CODEX_MANAGED ??= '1'
 const client = new ServerClient(
   status => {
     if (status.status === 'disconnected') {
@@ -457,6 +463,15 @@ function start(launchInfo?: unknown) {
     shared<[ChatEdit]>('chat:edit', (display, edit) => chat.edit(display,edit))
     shared<[ChatEdit]>('chat:send', (display, edit) => chat.send(display,edit))
     shared<[ChatEdit,number]>('chat:stop', (display, edit, version) => chat.stop(display,edit,version))
+    shared<[ChatResponse]>('chat:respond', (display, input) => chat.respond(display, input))
+    shared<[RequestTarget]>('chat:requestPane', async (display, input) => {
+      const paneId = await chat.requestPane(display, input)
+      if (display === 'quick') endQuickFocus(false)
+      pendingPane = pendingRequestPane = paneId
+      activateWindow()
+      if (isMac) app.focus({ steal: true })
+      focusNotificationPane()
+    })
     shared<[ChatView,string,string]>('chat:presented', (display,view,token,version) => chat.presented(display,view,token,version))
     handle<[QuickTarget & {taskId:string}]>('chat:summary', input => chat.summary(input).catch(() => null))
     shared<[string]>('quick:create', (display, tabId) => {

@@ -1802,3 +1802,45 @@ test('a reused terminal or a sibling workspace cannot take over an old approval 
   assert.match(html, /Current answer/)
   assert.doesNotMatch(html, /Previous answer|Other workspace/)
 })
+
+test('u-card: scoped controls, independent question entries and original terminal fallback', () => {
+  const { AgentRequest } = require('../src/renderer/AgentRequest')
+  const card = { paneId: 'pane', name: 'API 작업자', ref: 'opaque', kind: 'command', own: false,
+    details: ['echo <script>', '실행 경로 · /work'], decisions: ['accept', 'decline'], blocking: true }
+  const show = overrides => render(AgentRequest, { card: { ...card, ...overrides }, active: true })
+  const command = show({})
+  assert.match(command, /API 작업자/)
+  assert.match(command, /echo &lt;script&gt;/)
+  assert.match(command, /작업자 탭 열기/)
+  assert.match(command, /한 번 허용/)
+  assert.doesNotMatch(command, /취소|opaque|<script>/)
+  const sending = show({ sending: true })
+  assert.match(sending, /응답 전송 중/)
+  assert.match(sending, /data-decision="accept" disabled/)
+  assert.match(show({ kind: 'permissions' }), /이번 턴만 허용/)
+  const form = show({ kind: 'questions', decisions: undefined, blocking: false, details: [], questions: [
+    { title: '옵션', options: [{ label: 'A' }, { label: 'B' }], free: false },
+    { title: '직접 답변', options: [], free: true },
+  ] })
+  assert.match(form, /작업 계속 중/)
+  assert.equal(form.match(/type="radio"/g).length, 2)
+  assert.equal(form.match(/<textarea/g).length, 1)
+  assert.doesNotMatch(form, /checked=|승인/)
+  assert.match(form, /data-decision="answer" disabled/)
+  const fallback = show({ own: true, kind: 'terminal', decisions: undefined, details: [] })
+  assert.match(fallback, /터미널 열기/)
+  assert.doesNotMatch(fallback, /data-decision|허용|성공/)
+})
+
+test('u-card: hide only the matching visible live alert and retain separate Task questions', () => {
+  const { workspaceActions } = require('../src/renderer/WorkspaceActions')
+  const { work, sessions } = fixture()
+  const agent = { ...sessions[0], paneId: 'worker', agent: 'codex', agentState: 'waiting' }
+  const peer = { ...agent, id: 'peer', paneId: 'other', taskId: 'api' }
+  const rows = [agent, peer]
+  const list = () => workspaceActions([work], rows, rows, undefined, 'group', new Set(['worker']))
+  work.open = []
+  assert.deepEqual(list().map(row => row.sessionId), ['peer'])
+  work.open = [{ kind: 'question', taskId: agent.taskId, sessionId: agent.id, summary: '별도 질문', seq: 3 }]
+  assert.ok(list().some(row => row.event?.summary === '별도 질문'))
+})

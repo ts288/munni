@@ -396,11 +396,12 @@ export class CodexRuntime {
     return this.call(member, method, { ...params, threadId: member.threadId }, signal)
   }
 
-  async respond(session: CodexSession, event: CodexEvent, result: object) {
+  async respond(session: CodexSession, event: CodexEvent, result: object, pending?: () => boolean) {
     const { group } = this.current(session)
     const live = await group.server.ready
     const { member } = this.current(session)
-    if (!member.threadId || eventThread(event) !== member.threadId || this.recipients.get(event) !== member) {
+    if (!member.threadId || eventThread(event) !== member.threadId || this.recipients.get(event) !== member ||
+        (pending && !pending())) {
       throw failure('thread-mismatch')
     }
     live.respond(event, result)

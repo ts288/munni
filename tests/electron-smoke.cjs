@@ -415,7 +415,7 @@ async function smoke() {
   await until("document.activeElement.closest('.terminal-pane.is-active')?.dataset.paneId === " + JSON.stringify(worker.paneId))
   advance()
   await until("!!document.querySelector('.attention-empty')")
-  await request('session.kill', { sessionId: worker.sessionId })
+  await read(`window.munni.terminal.kill(${JSON.stringify(worker.sessionId)})`)
   await read(treeButton + '.click()')
   await until("!!document.querySelector('.request-switch')")
   if (await read("!!document.querySelector('.request-plan')")) await read("document.querySelector('.request-plan').click()")
@@ -498,7 +498,15 @@ async function smoke() {
   await until("document.querySelectorAll('.check-detail').length === 2")
   await read('window.munni.terminal.kill(' + JSON.stringify(after.sessions[0].id) + ')')
   await until("!!document.querySelector('.workspace-empty .primary-button:not(:disabled)')")
-  await require('./helpers/quick-session.cjs')(win, read, until)
+  // The CLI and hook fixture reads the provider from the first word of the login command.
+  const previousManaged = process.env.MUNNI_CODEX_MANAGED
+  try {
+    process.env.MUNNI_CODEX_MANAGED = '0'
+    await require('./helpers/quick-session.cjs')(win, read, until)
+  } finally {
+    if (previousManaged === undefined) delete process.env.MUNNI_CODEX_MANAGED
+    else process.env.MUNNI_CODEX_MANAGED = previousManaged
+  }
 }
 
 async function finish(error) {

@@ -380,7 +380,8 @@ export class SessionManager {
     env.MUNNI_CLI = resolve(bin, 'munni')
     delete env.MUNNI_CODEX_PURPOSE
     delete env.MUNNI_CODEX_GROUP
-    // Default cutover belongs to the final compatibility phase.
+    // The desktop opts new servers in. Standalone embedders can still use
+    // the local CLI, and the launcher checks the selected binary's version.
     // A Claude or --no-daemon parent has no App Server to join.
     const legacyWorker = worker && taskId && this.managed && !this.managed.hasParent(taskId)
     if (env.MUNNI_CODEX_MANAGED === '1' && !legacyWorker) env.MUNNI_CODEX_LAUNCH = randomUUID()
