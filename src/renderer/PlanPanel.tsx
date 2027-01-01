@@ -100,6 +100,8 @@ export function PlanPanel({ plan, taskId, work, sessions, open, focused, group }
   const worker = taskId !== plan.taskId ? work.nodes.find(n => n.id === taskId) : undefined
   const local = focused || taskId !== plan.taskId
   const single = local && sections.length === 1 ? sections[0] : undefined
+  const sameGroup = group && sections.length === 1 && sections[0].title === group.title
+  const showOrder = !single && !sameGroup
   const title = single?.title ?? worker?.title
   const summary = single?.summary || worker?.description || worker?.worker?.role || (single && brief(single))
   const before = work.nodes.filter(n => worker?.worker?.dependsOn.includes(n.id))
@@ -134,12 +136,12 @@ export function PlanPanel({ plan, taskId, work, sessions, open, focused, group }
         {!!after.length && <p className="reason">후속 작업 · {after.map(n => n.title).join(', ')}</p>}
       </> : <p className="plan-approach">{plan.approach}</p>}
       {!local && plan.groups?.map(g => <details key={g.id} open={!!group} className="plan-group">
-        <summary>{g.title} · 에이전트 {g.phaseIds.length}명</summary>
+        <summary>{!group && g.title + ' · '}에이전트 {g.phaseIds.length}명</summary>
         {!group && g.summary && <p>{g.summary}</p>}
         {g.repository && <p className="plan-meta">{g.repository}<br />{g.branch} → {g.base}<br />최종 worktree · {g.worktree}</p>}
         {g.prId && <p>{plan.prs.find(pr => pr.id === g.prId)?.title}</p>}
-        <ul>{g.phaseIds.map(id => <li key={id}>{id === g.mergePhaseId ? '병합 · ' : '구현 · '}
-          {plan.phases.find(p => p.id === id)?.title}</li>)}</ul>
+        {!sameGroup && <ul>{g.phaseIds.map(id => <li key={id}>{id === g.mergePhaseId ? '병합 · ' : '구현 · '}
+          {plan.phases.find(p => p.id === id)?.title}</li>)}</ul>}
       </details>)}
       {!local && plan.dev && <details className="plan-group">
         <summary>Dev 환경 배포 및 테스트 · {plan.devBuild?.buildOnly ? 'Docker 이미지 빌드' : plan.dev.project}</summary>
@@ -148,7 +150,7 @@ export function PlanPanel({ plan, taskId, work, sessions, open, focused, group }
         <ol>{plan.dev.scenarios.map((s, i) => <li key={i}>{s}</li>)}</ol>
       </details>}
       {plan.confirmedAt != null && <div className="plan-meta">Confirmed <Stamp at={plan.confirmedAt} /></div>}
-      {!single && <><h4 className="plan-kicker plan-order-heading">Task order
+      {showOrder && <><h4 className="plan-kicker plan-order-heading">Task order
         <button type="button" className="text-action" onClick={() => fold(sections.map(s => s.id), !allFolded)}>
           {allFolded ? '전체 펼치기' : '전체 접기'}
         </button>
@@ -160,7 +162,7 @@ export function PlanPanel({ plan, taskId, work, sessions, open, focused, group }
             fold([section.id], false)
             requestAnimationFrame(() => targets.current.get(section.id)?.scrollIntoView({ block: 'start' }))
           }}>
-            <span className={'status-dot ' + section.status} title={labels[section.status]} /> {section.title.replace(/^\d+\s*·\s*/, '')}
+            <span className={'status-dot ' + section.status} title={labels[section.status]} /> {section.title}
           </button>
           {!!worker?.dependsOn.length && <p className="reason">After {worker.dependsOn.map(id => titles.get(id) ?? id).join(', ')}</p>}
         </li>
@@ -168,14 +170,15 @@ export function PlanPanel({ plan, taskId, work, sessions, open, focused, group }
     </header>
     {sections.map((section, index) => <article key={section.id} className="plan-task"
       ref={element => { if (element) targets.current.set(section.id, element); else targets.current.delete(section.id) }}>
-      {!single && <h3 className="plan-task-heading">
+      {showOrder && <h3 className="plan-task-heading">
         <button type="button" aria-expanded={!folded.has(section.id)} onClick={() => fold([section.id], !folded.has(section.id))}>
           <span className="fold-arrow" aria-hidden="true">›</span>
           <span>{/^\d+\s*[·.)]/.test(section.title) ? section.title : (index + 1) + '. ' + section.title}</span>
         </button>
       </h3>}
-      <div hidden={!single && folded.has(section.id)}>
-        {!single && section.summary && <p className="plan-approach">{section.summary}</p>}
+      <div hidden={showOrder && folded.has(section.id)}>
+        {!single && section.summary && (!sameGroup || section.summary !== plan.approach) &&
+          <p className="plan-approach">{section.summary}</p>}
         {!local && section.taskId !== plan.taskId && <div className="plan-meta">{titles.get(section.taskId)} · {
           plan.workers.find(w => w.taskId === section.taskId)?.role}</div>}
         {review.prose(section, legacyOverview(section))}

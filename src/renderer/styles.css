@@ -811,7 +811,7 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
   position: absolute; top: 13px; left: calc(50% - 126px); font-size: 12px; color: var(--accent);
   font-weight: 700; z-index: 1; line-height: 1.45; pointer-events: none;
 }
-.tree-branch > .tree-node .node-label { padding-left: 24px; }
+.step-number + .tree-node .node-label { padding-left: 24px; }
 .step-requires { color: var(--accent); font-size: 12px; }
 .integration-node { display: flex; padding: 12px 14px; justify-content: space-between; flex-wrap: wrap; }
 .integration-node strong { flex: 1; }
@@ -993,12 +993,64 @@ button:focus-visible, [role="separator"]:focus-visible { outline: 1px solid var(
 .plan-group ul, .plan-group ol { padding-inline-start: 16px; list-style: revert; }
 .tree-group-actions { display: flex; gap: 12px; margin-top: 6px; }
 .tree-group-toggle { padding: 12px 14px; }
-.tree-group-toggle .node-label { padding-right: 0; gap: 8px; }
+.tree-group-toggle[aria-expanded=true]:not(.current) {
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
+}
+.tree-group-toggle .node-label { padding-right: 0; gap: 8px; align-items: flex-start; }
 .tree-group-toggle strong { flex: 1; font-size: 14px; line-height: 1.45; color: var(--text); }
 .tree-group-toggle .node-feedback { margin: 6px 5px 0 0; }
-.group-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--progress-color, var(--muted)); }
+.group-dot { flex: none; margin-top: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--progress-color, var(--muted)); }
 .tree-group-toggle + .tree-stages {
-  margin-inline: 6px; padding-bottom: 14px; border-radius: 12px;
+  margin: 16px 6px 0; padding-bottom: 14px; border-radius: 12px;
   background: color-mix(in srgb, var(--panel) 45%, transparent);
   box-shadow: inset 0 0 0 1px var(--line);
 }
+.tree-group-toggle + .tree-stages::before {
+  content: ''; position: absolute; bottom: 100%; height: 16px; width: 1.7px; background: var(--border);
+}
+.tree-group-toggle + .tree-stages > .tree-level:first-of-type { padding-top: 36px; }
+
+/* Repository boxes share rank tracks, so a dependency can return to the
+   same repository further down without turning the box into a graph node. */
+.repository-board {
+  display: grid; grid-auto-columns: max-content; column-gap: 22px; padding-top: 54px;
+}
+.repository-box {
+  display: grid; grid-template-rows: subgrid; grid-template-columns: minmax(0, 1fr);
+  min-width: 318px; border: 1px solid color-mix(in srgb, var(--accent) 23%, var(--line));
+  background: color-mix(in srgb, var(--panel) 44%, transparent); border-radius: 14px;
+  padding: 0 7px 16px;
+}
+.repository-toggle, .repo-heading, .repo-summary, .repo-step {
+  display: flex; align-items: center; gap: 8px;
+}
+.repository-toggle {
+  position: relative; grid-row: 1; justify-content: space-between; flex-wrap: wrap;
+  margin-inline: -7px; padding: 13px 16px; border-radius: 13px 13px 0 0;
+  color: var(--text); background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+  border-bottom: 1px solid var(--line); text-align: left;
+}
+.repository-toggle:hover { background: color-mix(in srgb, var(--accent) 15%, var(--panel)); }
+.repo-heading { font-size: 14px; max-width: 340px; }
+.repo-heading svg { color: var(--accent); flex: none; }
+.repo-summary { color: var(--subtle); font-size: 12px; }
+.repo-summary .group-dot { margin-top: 0; }
+.repository-box > .tree-branches {
+  --progress-color: initial; --progress-border: initial;
+  grid-column: 1; justify-content: center; padding-top: 54px;
+}
+.repository-box:has(.repository-toggle[aria-expanded=false]) { min-width: 225px; }
+.repository-toggle[aria-expanded=false] { flex-direction: column; align-items: flex-start; }
+.repository-toggle[aria-expanded=false] .repo-heading { max-width: 203px; }
+.repo-step {
+  position: relative; justify-content: center; gap: 5px; margin-inline: 5px;
+  flex: none; padding: 8px 10px; font-weight: 700; font-size: 13px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 7px;
+  color: var(--progress-color, var(--subtle));
+}
+.repo-step i { width: 7px; height: 7px; border-radius: 50%; border: 1px solid currentColor; }
+.repo-step span {
+  max-width: 10em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  color: var(--text); font-weight: 500;
+}
+.repo-step:hover, .repo-step[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }

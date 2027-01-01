@@ -1532,10 +1532,10 @@ test('tree displays mixed planned and assigned workers in real dependency waves,
     assert.equal(previewOrder({ ...unknown, approach }), undefined)
   }
   const points = new Map([
-    ['a', { x: 150, row: 0, top: 76, bottom: 290 }],
-    ['b', { x: 450, row: 0, top: 76, bottom: 250 }],
-    ['c', { x: 300, row: 1, top: 366, bottom: 540 }],
-    ['d', { x: 300, row: 2, top: 616, bottom: 800 }],
+    ['a', { x: 150, halfWidth: 140, row: 0, top: 76, bottom: 290 }],
+    ['b', { x: 450, halfWidth: 140, row: 0, top: 76, bottom: 250 }],
+    ['c', { x: 300, halfWidth: 180, row: 1, top: 366, bottom: 540 }],
+    ['d', { x: 300, halfWidth: 140, row: 2, top: 616, bottom: 800 }],
   ])
   const wires = treeWires(
     points,
@@ -1546,9 +1546,9 @@ test('tree displays mixed planned and assigned workers in real dependency waves,
     ],
     600
   )
-  assert.equal(wires[0].d, 'M150 290 V311 H300 V360')
-  assert.equal(wires[1].d, 'M450 250 V311 H300 V360')
-  assert.match(wires[2].d, /H594 V582/)
+  assert.equal(wires[0].d, 'M150 290 V342 H300 V360')
+  assert.equal(wires[1].d, 'M450 250 V342 H300 V360')
+  assert.equal(wires[2].d, 'M450 250 V302 H480 V592 H300 V610')
 })
 
 test('review storage failures are visible and do not discard the draft in memory', t => {

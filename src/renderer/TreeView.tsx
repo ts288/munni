@@ -11,7 +11,7 @@ import { Icon, IconButton } from './icons'
 import { TreePlanActions } from './TreePlanActions'
 import { useTreeFeedback } from './plan-feedback'
 import { TreeLinks } from './TreeLinks'
-import { executionRows, stepState, treeEdges, treeProgress, treeWaiting, type Step } from './plan-tree'
+import { executionRows, memberState, stepState, treeEdges, treeProgress, treeWaiting, type RepositoryColumn, type Step } from './plan-tree'
 import { TreeCanvas } from './TreeCanvas'
 import { loadPreference, savePreference } from './workspace'
 
@@ -58,8 +58,8 @@ function nodeFeedback({ selected, feedback }: Props, id: string, members: string
   }
 }
 
-function taskTitle(title: string, number?: string) {
-  return number && title.startsWith(number + ' · ') ? title.slice(number.length + 3) : title
+function CardTitle({ title, parent }: { title: string; parent?: string }) {
+  return title === parent ? <span className="sr-only">{title}</span> : <strong>{title}</strong>
 }
 
 type TreeStatus = TaskStatus | 'waiting'
@@ -75,8 +75,8 @@ function NodeState({ status, label }: { status: TreeStatus; label?: string }) {
   </span>
 }
 
-function PlannedCard({ section, props, deps, number, merge }: {
-  section: PlanSection; props: Props; deps: string; number?: string; merge?: boolean
+function PlannedCard({ section, props, deps, merge, parent }: {
+  section: PlanSection; props: Props; deps: string; merge?: boolean; parent?: string
 }) {
   const feedback = nodeFeedback(props, section.id)
   const checks = props.work.checks.filter(c => c.planTaskId === props.work.rootId && c.level === 'unit' &&
@@ -90,7 +90,7 @@ function PlannedCard({ section, props, deps, number, merge }: {
         {feedback.badge}
         <NodeState status={section.status} />
       </span>
-      <strong>{taskTitle(section.title, number)}</strong>
+      <CardTitle title={section.title} parent={parent} />
       {deps && <span className="step-requires">{deps}</span>}
       <span className="node-footer">
         <span><Icon name="terminal" size={13} />{section.status === 'pending' ? '배정 대기' : '미연결'}</span>
@@ -145,8 +145,8 @@ function Changes(props: Props) {
   </section>
 }
 
-function TaskCard({ node, props, requirement, number, merge }: {
-  node: WorkNode; props: Props; requirement?: string; number?: string; merge?: boolean
+function TaskCard({ node, props, requirement, merge, parent }: {
+  node: WorkNode; props: Props; requirement?: string; merge?: boolean; parent?: string
 }) {
   const { work, sessions, inspect, open } = props
   const root = node.id === work.rootId
@@ -185,7 +185,7 @@ function TaskCard({ node, props, requirement, number, merge }: {
         {feedback.badge}
         <NodeState status={status} label={waiting ?? pending} />
       </span>
-      <strong>{taskTitle(title, number)}</strong>
+      <CardTitle title={title} parent={parent} />
       {root && <span className="node-info">{node.planStatus || 'No plan'}{node.planRevision && ' · Rev. ' + node.planRevision}</span>}
       {node.worker && node.worker.role !== title && <span className="node-info latest" title={node.worker.role}>{node.worker.role}</span>}
       {node.commits && <span className="node-info">{node.commits.completed}/{node.commits.total} commits reported complete</span>}
@@ -254,36 +254,82 @@ function GroupCard({ step, props }: { step: Step; props: Props }) {
       <span className="node-label">
         <span className="group-dot" role="img" aria-label={label} />
         <strong>{title}</strong>
-        <Icon name={expanded ? 'minus' : 'add'} />
       </span>
       {feedback.badge}
     </button>
     {expanded && <TreeLinks edges={treeEdges(schedule.rows)} selected={props.selected}>
-      <BranchLevels schedule={schedule} props={props} />
+      <BranchLevels schedule={schedule} props={props} parent={schedule.labels.size === 1 ? title : undefined} />
     </TreeLinks>}
   </>
 }
 
-function BranchLevels({ schedule, props }: { schedule: Schedule; props: Props }) {
-  const { rows, labels } = schedule
+function Branch({ step, labels, props, parent, row }: {
+  step: Step; labels: Schedule['labels']; props: Props; parent?: string; row: number
+}) {
+  const { id, node, section, deps, merge } = step
+  const requirement = deps.length ? deps.map(d => labels.get(d) ?? '?').join(' + ') +
+    (node && !node.waitingFor.length ? ' 완료' : ' 완료 후 시작') : ''
+  const number = labels.get(id)
+  return <div className="tree-branch" data-step={id} data-row={row}>
+    {parent == null && <span className="step-number" aria-label={'작업 ' + number}>{number}</span>}
+    {step.group && <GroupCard step={step} props={props} />}
+    {section && <PlannedCard section={section} props={props} deps={requirement} merge={merge} parent={parent} />}
+    {node && <>
+      <TaskCard node={node} props={props} requirement={requirement} merge={merge} parent={parent} />
+      <Branches parent={node} props={props} />
+    </>}
+  </div>
+}
+
+function RepositoryBox({ column, schedule, props, index }: {
+  column: RepositoryColumn; schedule: Schedule; props: Props; index: number
+}) {
+  const { id, title, members } = column
+  const expanded = props.expanded.includes(id)
+  const { status, prompt } = memberState(members, props.waiting)
+  const completed = members.filter(step => (step.node ?? step.section)!.status === 'completed').length
+  const feedback = nodeFeedback(props, id, members.map(m => m.id))
+  const owned = new Set(members)
+  const rows = schedule.rows.map(row => row.filter(step => owned.has(step)))
+  const first = rows.findIndex(row => row.length)
+  const last = rows.findLastIndex(row => row.length)
+  // Each global rank reserves a header track for repositories that begin
+  // here, followed by a common track for the individual tasks.
+  return <section className={'repository-box progress-' + status} aria-label={title}
+    data-repository={id} style={{ gridColumn: index + 1, gridRow: `${2 * first + 1} / ${2 * last + 3}` }}>
+    <button type="button" className="repository-toggle" aria-expanded={expanded}
+      data-step={first === 0 ? id : undefined} data-row={first === 0 ? 0 : undefined}
+      title={title + ' · ' + (prompt ?? statusLabels[status])} onClick={() => props.toggle(id)}>
+      <span className="repo-heading"><Icon name="folder" size={17} /><strong>{title}</strong></span>
+      <span className="repo-summary">{feedback.badge}<span className="group-dot" />
+        {prompt ?? `완료 ${completed}/${members.length}`}</span>
+    </button>
+    {rows.map((row, rank) => row.length > 0 && <div className="tree-branches" key={rank}
+      style={{ gridRow: 2 * (rank - first) + 2 }}>
+      {row.map(step => {
+        if (expanded) return <Branch key={step.id} step={step} labels={schedule.labels} props={props} row={rank + 1} />
+        const state = stepState(step, props.waiting)
+        const name = (step.section ?? step.node!).title
+        return <button key={step.id} className={'repo-step progress-' + state.status}
+          type="button" data-step={step.id} data-row={rank + 1} aria-pressed={props.selected === step.id}
+          title={name + ' · ' + (state.prompt ?? statusLabels[state.status])}
+          onClick={() => { props.toggle(id); props.inspect(step.id) }}>
+          <ProgressMark status={state.status} />{schedule.labels.get(step.id)}<span>{step.tabTitle || name}</span>
+        </button>
+      })}
+    </div>)}
+  </section>
+}
+
+function BranchLevels({ schedule, props, parent }: { schedule: Schedule; props: Props; parent?: string }) {
+  const { rows, labels, repositories } = schedule
+  if (repositories) return <div className="repository-board">
+    {repositories.map((column, i) => <RepositoryBox key={column.id} column={column} schedule={schedule} props={props} index={i} />)}
+  </div>
   return rows.map((row, i) => (
     <div key={i} className="tree-level">
       <div className="tree-branches">
-        {row.map(step => {
-          const { id, node, section, deps, merge } = step
-          const requirement = deps.length ? deps.map(d => labels.get(d) ?? '?').join(' + ') +
-            (node && !node.waitingFor.length ? ' 완료' : ' 완료 후 시작') : ''
-          const number = labels.get(id)
-          return <div className="tree-branch" key={id} data-step={id} data-row={i}>
-            <span className="step-number" aria-label={'작업 ' + number}>{number}</span>
-            {step.group && <GroupCard step={step} props={props} />}
-            {section && <PlannedCard section={section} props={props} deps={requirement} number={number} merge={merge} />}
-            {node && <>
-              <TaskCard node={node} props={props} requirement={requirement} number={number} merge={merge} />
-              <Branches parent={node} props={props} />
-            </>}
-          </div>
-        })}
+        {row.map(step => <Branch key={step.id} step={step} labels={labels} props={props} parent={parent} row={i} />)}
       </div>
     </div>
   ))
@@ -301,11 +347,13 @@ function Branches({ parent, props, schedule }: { parent: WorkNode; props: Props;
   const { rows } = graph
   const tail = [...(tests.length ? [testId] : []), ...(root ? [devId] : [])]
   if (!rows.length && !tail.length) return null
-  const branches = <TreeLinks edges={treeEdges(rows, tail)} selected={props.selected}>
+  const tailRow = rows.length + Number(!!graph.repositories)
+  const branches = <TreeLinks edges={treeEdges(rows, tail, graph.repositories)} selected={props.selected}
+    repositories={!!graph.repositories}>
     <BranchLevels schedule={graph} props={props} />
     {!!tests.length && <div className="tree-level integration-level">
       <button className={'tree-node integration-node' + feedback.style} onClick={() => inspect(testId)}
-        data-row={rows.length} data-step={testId}>
+        data-row={tailRow} data-step={testId}>
         <Icon name="check" /><strong>Integration tests</strong>{feedback.badge}
         <span className={tests.some(t => t.status === 'failed') ? 'failed' : passed === tests.length ? 'passed' : 'stale'}>
           {passed}/{tests.length} passed
@@ -314,7 +362,7 @@ function Branches({ parent, props, schedule }: { parent: WorkNode; props: Props;
     </div>}
     {root && <div className="tree-level">
       <button type="button" className={'tree-node integration-node' + (props.selected === devId ? ' current' : '')}
-        data-row={rows.length + Number(!!tests.length)} data-step={devId}
+        data-row={tailRow + Number(!!tests.length)} data-step={devId}
         aria-pressed={props.selected === devId} onClick={() => inspect(devId)}>
         <Icon name="play" /><strong>Dev 환경 배포 및 테스트</strong>
         {props.devStatus && <span className="node-info">{props.devStatus}</span>}
@@ -331,11 +379,29 @@ export function TreeView(input: TreeProps) {
   const waiting = treeWaiting(work, live)
   const feedback = useTreeFeedback(input.work, plan)
   const workspace = input.tabId + '.' + work.rootId
-  const key = 'treeGroups.' + workspace
-  const [expanded, setExpanded] = useState(() => loadPreference<string[]>(key, []))
+  const nodes = work.nodes.filter(n => n.parentTaskId === work.rootId)
+  const planned = input.planned ?? []
+  const viewKey = 'treeReviewGroups.' + workspace
+  const [groupView, setGroupView] = useState(() => loadPreference(viewKey, false))
+  const byRepo = executionRows(nodes, planned, plan, 'repositories')
+  const canSwitch = !!byRepo.repositories && !!plan?.groups?.length
+  const schedule = canSwitch && groupView ? executionRows(nodes, planned, plan) : byRepo
+  const repoIds = schedule.repositories?.map(column => column.id)
+  const groups = repoIds ?? schedule.rows.flat().filter(step => step.group).map(step => step.id)
+  const groupKey = 'treeGroups.' + workspace
+  const repoKey = 'treeFoldedRepos.' + workspace
+  const [openGroups, setOpenGroups] = useState(() => loadPreference<string[]>(groupKey, []))
+  const [folded, setFolded] = useState(() => loadPreference<string[]>(repoKey, []))
+  const expanded = repoIds ? repoIds.filter(id => !folded.includes(id)) : openGroups
   function expand(ids: string[]) {
-    setExpanded(ids)
-    savePreference(key, ids)
+    if (repoIds) {
+      const closed = repoIds.filter(id => !ids.includes(id))
+      setFolded(closed)
+      savePreference(repoKey, closed)
+    } else {
+      setOpenGroups(ids)
+      savePreference(groupKey, ids)
+    }
   }
   const props = { ...input, work, feedback, waiting, expanded,
     toggle(id: string) { expand(expanded.includes(id) ? expanded.filter(key => key !== id) : [...expanded, id]) },
@@ -343,7 +409,6 @@ export function TreeView(input: TreeProps) {
     viewPlan(id: string) { feedback.acknowledge(id); input.viewPlan(id) },
   }
   const root = work.nodes.find(n => n.id === work.rootId)!
-  const schedule = executionRows(work.nodes.filter(n => n.parentTaskId === work.rootId), props.planned ?? [], plan)
   const children = [...work.nodes.filter(n => n.id !== work.rootId), ...(props.planned ?? [])]
   const count = (status: TreeStatus) => children.filter(child =>
     (waiting.has(child.id) ? 'waiting' : child.status) === status).length
@@ -356,11 +421,11 @@ export function TreeView(input: TreeProps) {
     return label && !work.open.some(note => note.taskId === node.id) ? [label + ' · ' + node.title] : []
   })
   const reasons = [...prompts, ...attention(work)]
-  const groups = schedule.rows.flat().filter(step => step.group).map(step => step.id)
   return <TreeCanvas preference={'treeZoom.' + workspace}
     counts={<>
       {children.length ? <>
-        <span>{groups.length ? '작업 ' + schedule.labels.size + ' · 에이전트' : '하위 작업'}</span>
+        <span>{repoIds ? '저장소 ' + repoIds.filter(id => id.startsWith('repository/')).length + ' · 작업' :
+          groups.length ? '작업 ' + schedule.labels.size + ' · 에이전트' : '하위 작업'}</span>
         <NodeState status="completed" label={`완료 ${count('completed')} / ${children.length}`} />
         <NodeState status="in_progress" label={`진행 중 ${count('in_progress')}`} />
         {!!needsInput && <NodeState status="waiting" label={`개입 필요 ${needsInput}`} />}
@@ -378,6 +443,12 @@ export function TreeView(input: TreeProps) {
       <p><b>{reasons.length ? 'Attention · ' + reasons.length : 'Next'}</b> {reasons[0] ??
         (awaiting ? '하위 에이전트 배정 · ' + awaiting : nextAction(work))}</p>
       {!!groups.length && <div className="tree-group-actions">
+        {canSwitch && <button type="button" className="text-action" onClick={() => {
+          setGroupView(!groupView)
+          savePreference(viewKey, !groupView)
+        }}>
+          {groupView ? '저장소별 보기' : '계획 그룹별 보기'}
+        </button>}
         <button type="button" className="text-action" disabled={groups.every(id => expanded.includes(id))}
           onClick={() => expand(groups)}>전체 펼치기</button>
         <button type="button" className="text-action" disabled={!groups.some(id => expanded.includes(id))}

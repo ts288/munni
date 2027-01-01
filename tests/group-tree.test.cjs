@@ -1,5 +1,8 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const { mkdtempSync, readFileSync, rmSync } = require('node:fs')
+const { tmpdir } = require('node:os')
+const { join } = require('node:path')
 require('./helpers/register-renderer.cjs')
 const { createElement } = require('react')
 const { renderToStaticMarkup } = require('react-dom/server')
@@ -15,6 +18,7 @@ function fixture() {
   const work = { rootId: root.id, nodes: [root, child], open: [], checks: [], events: [], cursor: 0 }
   const plan = {
     id: 'mock-plan', taskId: root.id, revision: 1, status: 'confirmed', workers: [worker], tests: [], prs: [],
+    history: [], updatedAt: 1,
     groups: [
       { id: 'api', title: '서버', phaseIds: ['a', 'b', 'm'], mergePhaseId: 'm' },
       { id: 'ui', title: '화면', phaseIds: ['c', 'd'] },
@@ -33,6 +37,58 @@ function fixture() {
 
 const rowsOf = ({ work, planned, plan }) => executionRows(work.nodes.slice(1), planned, plan).rows
 const ids = rows => rows.map(row => row.map(step => step.id))
+
+test('a parallel branch stays under its own prerequisites until the final join', () => {
+  const { alignBranches } = require('../src/renderer/TreeLinks')
+  const points = new Map()
+  const row = (index, ids) => ids.forEach((id, i) => points.set(id, {
+    row: index, halfWidth: 150, x: 920 + 300 * (i - (ids.length - 1) / 2),
+  }))
+  row(0, ['02', '03', '04', '05', '08', '09'])
+  row(1, ['06'])
+  row(2, ['07'])
+  row(3, ['10'])
+  const edges = [
+    { from: '02', to: '06' },
+    ...['05', '03', '06', '04'].map(from => ({ from, to: '07' })),
+    ...['07', '08', '09'].map(from => ({ from, to: '10' })),
+  ]
+  const shifts = alignBranches(points, edges, 1800)
+  assert.deepEqual([...shifts], [['06', -750], ['07', -300]])
+  assert.equal(points.get('06').x, points.get('02').x)
+  assert.equal(points.get('07').x, (points.get('06').x + points.get('05').x) / 2)
+  assert.equal(points.get('10').x, 920)
+  row(1, ['06'])
+  row(2, ['07'])
+  points.get('06').halfWidth = 200
+  assert.equal(alignBranches(points, edges, 1800).get('06'), -700)
+})
+
+test('long parallel prerequisites stay separate until the destination and skirt expanded branches', () => {
+  const { treeWires } = require('../src/renderer/TreeLinks')
+  const points = new Map([
+    ['04', { row: 1, x: 430, halfWidth: 150, top: 100, bottom: 270 }],
+    ['05', { row: 1, x: 730, halfWidth: 150, top: 100, bottom: 290 }],
+    ['08', { row: 1, x: 1030, halfWidth: 150, top: 100, bottom: 280 }],
+    ['09', { row: 1, x: 1330, halfWidth: 150, top: 100, bottom: 310 }],
+    ['06', { row: 2, x: 580, halfWidth: 175, top: 364, bottom: 564 }],
+    ['07', { row: 3, x: 580, halfWidth: 150, top: 618, bottom: 708 }],
+    ['10', { row: 4, x: 580, halfWidth: 150, top: 762, bottom: 852 }],
+  ])
+  const edges = [
+    ...['04', '05', '06'].map(from => ({ from, to: '07' })),
+    ...['07', '08', '09'].map(from => ({ from, to: '10' })),
+  ]
+  const wires = treeWires(points, edges, 1500)
+  assert.match(wires[0].d, /V322 H405 V594/)
+  assert.match(wires[1].d, /V322 H755 V594/)
+  assert.deepEqual(wires.slice(3).map(w => w.d), [
+    'M580 708 V738 H580 V756', 'M1030 280 V738 H580 V756', 'M1330 310 V738 H580 V756',
+  ])
+  assert.deepEqual([...new Set(wires.map(w => w.join))], [594, 738])
+  points.get('06').halfWidth = 150
+  assert.equal(treeWires(points, edges, 1500)[0].d, 'M430 270 V594 H580 V612')
+})
 
 test('groups contract external edges but retain real mixed worker and phase edges inside', () => {
   const props = fixture()
@@ -103,13 +159,136 @@ function renderer(t, props) {
   }
   const click = label => {
     const button = buttons.find(b => b.children === label || b.title === label || b['data-step'] === label ||
-      (b.className?.includes('tree-group-toggle') && b.title.startsWith(label)))
+      (['tree-group-toggle', 'repository-toggle'].some(name => b.className?.includes(name)) && b.title.startsWith(label)))
     assert.ok(button && !button.disabled, label)
     button.onClick()
     return render()
   }
   return { storage, render, click }
 }
+
+test('the skill groups multiple PRs by repository without creating a cycle when work returns to the editor', t => {
+  const { PlanStore } = require('../dist/runtime/server/plan-store')
+  const { TaskStore } = require('../dist/runtime/server/task-store')
+  const { groupPlan } = require('../src/renderer/plan-tree')
+  const dir = mkdtempSync(join(tmpdir(), 'munni-repository-tree-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const tasks = new TaskStore(join(dir, 'tasks.json'))
+  const { id } = tasks.create({ title: '저장 결과 표시', projectId: dir })
+  const plans = new PlanStore(join(dir, 'plans'), tasks, () => {})
+  const skill = readFileSync(join(__dirname, '../skills/munni-terminal/SKILL.md'), 'utf8')
+  const example = JSON.parse(skill.split('### Group the tree by repository')[1].split('```json\n')[1].split('\n```')[0])
+  const prs = example.phases.map(p => ({
+    id: 'pr-' + p.id, title: p.title, purpose: p.title, scope: p.id,
+    repository: ['parse', 'persist'].includes(p.id) ? 'notes-api' : 'editor',
+    commits: [{ id: p.commitIds[0], message: p.title, purpose: p.title, changes: [p.title], plannedFiles: [p.id + '.ts'] }],
+  }))
+  const plan = plans.update(id, { ...example, goal: '저장 결과 표시', approach: '서식 보존', prs, tests: [] })
+  const work = { rootId: id, nodes: [tasks.get(id)] }
+  const { rows, labels } = executionRows([], plannedAgents(plan, work), plan)
+  assert.deepEqual(ids(rows), [['group/examples'], ['group/storage'], ['group/feedback']])
+  assert.deepEqual([...labels.values()], ['01', '02', '03'])
+  assert.deepEqual(ids(rows[1][0].group.schedule.rows), [['phase/parse'], ['phase/persist']])
+  const server = groupPlan(plan, plan.groups[1])
+  assert.equal(server.goal, 'notes-api · 저장 형식을 지원한다')
+  assert.deepEqual(server.prs.map(pr => pr.id), ['pr-parse', 'pr-persist'])
+  const tree = executionRows([], plannedAgents(plan, work), plan, 'repositories')
+  assert.deepEqual(tree.repositories.map(c => [c.title, c.members.map(s => s.id)]), [
+    ['editor', ['phase/fixture', 'phase/display']], ['notes-api', ['phase/parse', 'phase/persist']],
+  ])
+  assert.deepEqual(ids(tree.rows), [['phase/fixture'], ['phase/parse'], ['phase/persist'], ['phase/display']])
+  const edges = treeEdges(tree.rows, ['integration', 'dev'], tree.repositories)
+  assert.deepEqual(edges.slice(2), [
+    { from: 'phase/fixture', to: 'phase/parse' }, { from: 'phase/parse', to: 'phase/persist' },
+    { from: 'phase/persist', to: 'phase/display' }, { from: 'phase/display', to: 'integration' },
+    { from: 'integration', to: 'dev' },
+  ])
+  const assigned = plans.confirm(id, plan.revision, true)
+  assert.deepEqual(assigned.groups, plan.groups)
+  assert.deepEqual(assigned.workers.map(w => w.commitIds), example.phases.map(p => p.commitIds))
+  assert.deepEqual(assigned.workers.at(-1).dependsOn, [assigned.phases[2].taskId])
+  const nodes = assigned.workers.map(worker => ({ ...tasks.get(worker.taskId), worker }))
+  const live = executionRows(nodes, [], assigned, 'repositories')
+  assert.deepEqual(live.repositories.map(c => c.members.map(m => live.labels.get(m.id))), [['01', '04'], ['02', '03']])
+  assert.deepEqual(ids(live.rows), assigned.phases.map(p => [p.taskId]))
+})
+
+test('repository membership uses explicit destinations and keeps ambiguous work visible once', () => {
+  const { plan, work } = fixture()
+  plan.groups[0].repository = '/project/api'
+  plan.groups[0].title = 'client · 작업'
+  plan.groups[1].repository = '/project/api'
+  plan.groups[1].prId = 'repo-pr'
+  plan.prs = [{ id: 'repo-pr', repository: 'team/service', commits: [] }]
+  const schedule = () => executionRows(work.nodes.slice(1), plannedAgents(plan, work), plan, 'repositories')
+  const initial = schedule()
+  assert.deepEqual(initial.repositories.map(c => c.title), ['team/service', '저장소 미지정'])
+  assert.deepEqual(initial.repositories[0].members.map(s => s.id), ['task-a', 'phase/b', 'phase/m', 'phase/c', 'phase/d'])
+  assert.equal(initial.repositories[0].members[2].merge, true)
+  plan.phases[5].title = 'team/service · client'
+  plan.phases[5].commitIds = ['one', 'two']
+  plan.prs.push(...['one', 'two'].map(id => ({ id, repository: id + '/client', commits: [{ id, changes: [] }] })))
+  const mixed = schedule()
+  assert.deepEqual(mixed.repositories.map(c => c.title), ['team/service', '여러 저장소'])
+  assert.deepEqual(mixed.repositories[1].members.map(m => m.id), ['phase/free'])
+  assert.equal(mixed.repositories.flatMap(c => c.members).length, 6)
+})
+
+test('repository toggles preserve task targets and original review groups remain accessible', t => {
+  const props = fixture()
+  props.plan.groups[0].repository = '/repo/api'
+  props.plan.groups[1].repository = '/repo/api'
+  props.plan.phases[1].tabTitle = '인증 처리'
+  const inspected = []
+  props.inspect = id => inspected.push(id)
+  const { click, render } = renderer(t, props)
+  const open = render()
+  assert.equal(open.match(/data-repository="repository\/\/repo\/api"/g).length, 1)
+  assert.match(open, /data-step="task-a".*Codex 모델/)
+  assert.doesNotMatch(open, /tree-group-toggle/)
+  const folded = click('/repo/api')
+  assert.match(folded, /repo-step.*data-step="phase\/b".*인증 처리/)
+  assert.match(folded, /data-step="phase\/free".*Codex 모델/)
+  assert.deepEqual(inspected, [])
+  const review = click('계획 그룹별 보기')
+  assert.match(review, /data-step="group\/api".*data-step="group\/ui"/)
+  assert.match(click('저장소별 보기'), /repo-step/)
+  assert.match(click('phase/b'), /data-step="task-a".*Codex 모델/)
+  assert.deepEqual(inspected, ['phase/b'])
+  assert.doesNotMatch(click('전체 접기'), /Codex 모델/)
+  assert.doesNotMatch(click('전체 펼치기'), /repo-step/)
+})
+
+test('single-member groups keep the saved title verbatim and display the Munni number separately', t => {
+  const { groupPlan } = require('../src/renderer/plan-tree')
+  const { PlanPanel } = require('../src/renderer/PlanPanel')
+  const props = fixture()
+  const group = props.plan.groups[1]
+  const phase = props.plan.phases[3]
+  group.phaseIds = [phase.id]
+  group.title = phase.title = 'P4 · 저장 실패 복구'
+  phase.summary = '실패 시 문서를 복구한다'
+  props.planned = plannedAgents(props.plan, props.work)
+  props.inspect = () => {}
+  const { click, render } = renderer(t, props)
+  const closed = render()
+  assert.match(closed, /aria-label="02 · P4 · 저장 실패 복구 · 대기"/)
+  const open = click('P4 · 저장 실패 복구')
+  assert.equal(open.match(/class="step-number"/g).length, closed.match(/class="step-number"/g).length)
+  assert.equal(open.match(/<strong>P4 · 저장 실패 복구<\/strong>/g).length, 1)
+  assert.match(open, /aria-expanded="true"[^>]*><span class="node-label">[^]*?저장 실패 복구<\/strong><\/span><\/button>/)
+  assert.match(open, /data-step="phase\/c".*하위 에이전트.*배정 대기.*Codex 모델/)
+  const panel = renderToStaticMarkup(createElement(PlanPanel, {
+    ...props, plan: groupPlan(props.plan, group), group, taskId: props.work.rootId,
+  }))
+  assert.match(panel, /<h3>P4 · 저장 실패 복구<\/h3>.*실패 시 문서를 복구한다/)
+  assert.doesNotMatch(panel, /Task order/)
+  assert.equal(phase.title, 'P4 · 저장 실패 복구')
+  props.planned.find(s => s.id === 'phase/c').title = 'P4 · 문서 복원'
+  props.work.nodes[1].title = 'P1 · API 구현'
+  assert.match(render(), /<strong>P4 · 문서 복원<\/strong>/)
+  assert.match(click('서버'), /<strong>P1 · API 구현<\/strong>/)
+})
 
 test('group toggles persist independently and preserve worker controls, feedback and terminal navigation', t => {
   const props = fixture()

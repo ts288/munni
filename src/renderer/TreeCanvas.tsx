@@ -137,9 +137,9 @@ export function TreeCanvas({ preference, counts, actions, overview, children }: 
   }, [])
 
   return <div className="tree-scroll" aria-label="Task tree" onClickCapture={event => {
-    const button = (event.target as Element).closest<HTMLElement>('.tree-group-toggle, .tree-group-actions button')
+    const button = (event.target as Element).closest<HTMLElement>('.tree-group-toggle, .repository-toggle, .tree-group-actions button')
     if (!button || !frame) return
-    if (button.matches('.tree-group-toggle')) {
+    if (zoom !== 'fit' && button.matches('.tree-group-toggle, .repository-toggle')) {
       const { left, top } = button.getBoundingClientRect()
       pinned.current = { button, left, top }
     }

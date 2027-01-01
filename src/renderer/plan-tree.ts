@@ -89,13 +89,18 @@ export type Step = {
   section?: PlanSection
   known: boolean
   merge?: boolean
+  tabTitle?: string
   group?: { title: string; schedule: Schedule }
 }
 
-type Schedule = { rows: Step[][]; labels: Map<string, string>; preview: boolean }
+export type RepositoryColumn = { id: string; title: string; members: Step[] }
+type Schedule = { rows: Step[][]; labels: Map<string, string>; preview: boolean; repositories?: RepositoryColumn[] }
 
 export function stepState(step: Step, waiting: Map<string, string>) {
-  const members = step.group?.schedule.rows.flat() ?? [step]
+  return memberState(step.group?.schedule.rows.flat() ?? [step], waiting)
+}
+
+export function memberState(members: Step[], waiting: Map<string, string>) {
   const statuses = members.map(member => member.node?.status ?? member.section!.status)
   const prompt = members.map(member => waiting.get(member.id)).find(Boolean)
   const status = prompt ? 'waiting' : statuses.includes('blocked') ? 'blocked' :
@@ -103,9 +108,66 @@ export function stepState(step: Step, waiting: Map<string, string>) {
   return { status, prompt } as const
 }
 
+// Visual membership is independent of the execution graph. A path through
+// app -> server -> app must keep all three steps and both real edges.
+function repositoryColumns(plan: Plan, steps: Step[], phaseKeys: Map<string, string>) {
+  const byPr = new Map(plan.prs.map(pr => [pr.id, pr.repository]))
+  const byCommit = new Map(plan.prs.flatMap(pr => pr.commits.map(c => [c.id, pr.repository] as const)))
+  const owners = new Map(steps.map(step => [step.id, new Set<string>()]))
+  function link(id: string, repo?: string) {
+    if (repo) owners.get(id)?.add(repo)
+  }
+  for (const phase of plan.phases) {
+    const key = phaseKeys.get(phase.id)!
+    for (const commit of phase.commitIds ?? []) link(key, byCommit.get(commit))
+  }
+  for (const worker of plan.workers) {
+    for (const commit of worker.commitIds) link(worker.taskId, byCommit.get(commit))
+  }
+  for (const step of steps) {
+    for (const pr of step.section?.prs ?? []) link(step.id, pr.repository)
+  }
+  // A merge worker can have no commits of its own. Resolve its destination
+  // from the group's PR, its unambiguous siblings or the managed Git root.
+  const roots = new Map<string, Set<string>>()
+  for (const group of plan.groups ?? []) {
+    if (!group.repository) continue
+    const names = roots.get(group.repository) ?? new Set<string>()
+    const pr = group.prId && byPr.get(group.prId)
+    if (pr) names.add(pr)
+    for (const phaseId of group.phaseIds) {
+      for (const name of owners.get(phaseKeys.get(phaseId)!) ?? []) names.add(name)
+    }
+    roots.set(group.repository, names)
+  }
+  for (const group of plan.groups ?? []) {
+    const ids = group.phaseIds.map(id => phaseKeys.get(id)!)
+    const names = new Set(ids.flatMap(id => [...(owners.get(id) ?? [])]))
+    const root = group.repository
+    const aliases = root && roots.get(root)
+    const repo = (group.prId && byPr.get(group.prId)) ||
+      (aliases && aliases.size === 1 ? [...aliases][0] : undefined) ||
+      (names.size === 1 ? [...names][0] : root)
+    for (const id of ids) if (!owners.get(id)?.size) link(id, repo)
+  }
+  if (![...owners.values()].some(set => set.size)) return
+  const columns = new Map<string, RepositoryColumn>()
+  for (const step of steps) {
+    const names = owners.get(step.id)!
+    const repo = names.size === 1 ? [...names][0] : undefined
+    const id = repo ? 'repository/' + repo : names.size ? 'other/shared' : 'other/unknown'
+    const title = repo ?? (names.size ? '여러 저장소' : '저장소 미지정')
+    const column = columns.get(id) ?? { id, title, members: [] }
+    column.members.push(step)
+    columns.set(id, column)
+  }
+  return [...columns.values()]
+}
+
 // Use one graph for planned work and live Tasks, keyed by stable phase IDs
 // until the worker is linked. Only real dependency edges advance a stage.
-export function executionRows(nodes: Work['nodes'], sections: PlanSection[], plan?: Plan | null) {
+export function executionRows(nodes: Work['nodes'], sections: PlanSection[], plan?: Plan | null,
+  view: 'groups' | 'repositories' = 'groups'): Schedule {
   const preview = plan && previewOrder(plan)
   const steps = new Map<string, Step>()
   for (const node of nodes) steps.set(node.id, { id: node.id, node, deps: node.worker?.dependsOn ?? [], known: !!node.worker })
@@ -117,6 +179,20 @@ export function executionRows(nodes: Work['nodes'], sections: PlanSection[], pla
       deps: (order ?? []).map(id => phaseKeys.get(id) ?? 'phase/' + id) })
   }
   const ordered = [...new Set([...phaseKeys.values(), ...steps.keys()])].flatMap(id => steps.get(id) ?? [])
+  if (view === 'repositories' && plan) {
+    const repositories = repositoryColumns(plan, ordered, phaseKeys)
+    if (repositories) {
+      for (const phase of plan.phases) {
+        const step = steps.get(phaseKeys.get(phase.id)!)
+        if (step) step.tabTitle ??= phase.tabTitle
+      }
+      for (const group of plan.groups ?? []) {
+        const merge = group.mergePhaseId && steps.get(phaseKeys.get(group.mergePhaseId)!)
+        if (merge) merge.merge = true
+      }
+      return { ...layoutRows(ordered, !!preview), repositories }
+    }
+  }
   if (!plan?.groups?.length) return layoutRows(ordered, !!preview)
 
   // Contract each group into one outer vertex. Its outgoing edges start
@@ -174,11 +250,17 @@ function layoutRows(ordered: Step[], preview: boolean): Schedule {
   return { rows, labels, preview }
 }
 
-export function treeEdges(rows: Step[][], tail: string[] = []) {
+export function treeEdges(rows: Step[][], tail: string[] = [], repositories?: RepositoryColumn[]) {
   const steps = rows.flat()
   const edges: { from?: string; to: string }[] = []
+  const starts = new Map<string, string>()
+  for (const column of repositories ?? []) {
+    const roots = column.members.filter(step => !step.deps.length)
+    if (roots.length) edges.push({ to: column.id })
+    for (const root of roots) starts.set(root.id, column.id)
+  }
   for (const step of steps) {
-    if (!step.deps.length) edges.push({ to: step.id })
+    if (!step.deps.length) edges.push(starts.has(step.id) ? { from: starts.get(step.id), to: step.id } : { to: step.id })
     for (const from of step.deps) edges.push({ from, to: step.id })
   }
   if (tail.length) {
