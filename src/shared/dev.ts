@@ -8,7 +8,16 @@ export interface DevPlan {
   scenarios: string[]
 }
 
-export type DevAction = 'inspect' | 'deploy' | 'logs' | 'verify' | 'manual'
+// Desktop-only status. Never part of the reviewed plan or its revision history.
+export interface DevBuild {
+  state: 'waiting' | 'building' | 'ready' | 'failed' | 'manual'
+  manual: string[]
+  buildOnly?: boolean
+  redirect?: boolean
+  message?: string
+}
+
+export type DevAction = 'build' | 'inspect' | 'deploy' | 'logs' | 'verify' | 'manual'
 
 export interface DevInput {
   taskId: string
@@ -16,8 +25,6 @@ export interface DevInput {
   revision: number
   action: DevAction
   preview?: string
-  initial?: string[]
-  redeploy?: boolean
   service?: string
   scenario?: number
   checked?: boolean
@@ -31,6 +38,7 @@ export interface DevContainer {
 
 export interface DevService extends DevContainer {
   change: 'same' | 'source' | 'image' | 'missing' | 'unknown' | 'workspace'
+  preparedImage?: string
   owner?: string
   builtAt?: number
   failure?: string
@@ -43,7 +51,7 @@ export interface DevStatus {
   label: string
   preview: string
   services: DevService[]
-  lastDeployment?: string[]
+  prepared: boolean
   retained: DevContainer[]
   checks: boolean[]
   logs?: { service: string; text: string }
@@ -90,15 +98,9 @@ export function parseDevPlan(raw: unknown): DevPlan {
   return { project, composeFile, services, scenarios: scenarios.map(s => text(s, 'scenarios')) }
 }
 
-export function deployTargets(services: DevService[], initial: string[] = [], redeploy?: string[]) {
-  const changed = services.filter(s => s.change === 'unknown' ? initial.includes(s.name) : s.change !== 'same')
-  if (changed.length || !redeploy?.length) return changed
-  const previous = services.filter(s => s.change === 'same' && redeploy.includes(s.name))
-  return previous.length === redeploy.length ? previous : []
-}
-
 export function readyForChecks(services: DevService[]) {
   return services.length > 0 && services.every(s => s.change === 'same' && !s.failure &&
+    (!s.preparedImage || s.image === s.preparedImage) &&
     (s.health === 'healthy' || s.health === 'running'))
 }
 

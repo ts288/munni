@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { devBlocker, parseDevPlan, type DevPlan } from '../shared/dev'
 import type { Plan } from '../shared/plan'
 import type { Work } from '../shared/work'
+import { approvedTargets, removeTargets } from './dev-targets'
 import { writeJson } from './json-file'
 
 // Older plans have neither a managed integration checkout nor a Dev block.
@@ -16,6 +17,7 @@ const file = (directory: string, taskId: string) => join(directory, 'dev-links',
 const execute = promisify(execFile)
 
 export function removeDevLink(directory: string, taskId: string) {
+  removeTargets(directory, taskId)
   rmSync(file(directory, taskId), { force: true })
 }
 
@@ -41,7 +43,10 @@ function read(directory: string, plan: Plan): Link | undefined {
 }
 
 export function withLocalDev(directory: string, plan: Plan | null) {
-  if (!plan || plan.dev) return plan
+  if (!plan) return plan
+  const targets = approvedTargets(directory, plan)
+  if (targets?.dev || targets && plan.groups) return { ...plan, dev: targets.dev, devBuild: targets.build }
+  if (plan.dev) return plan
   const link = read(directory, plan)
   return link ? { ...plan, dev: link.dev } : plan
 }
@@ -60,6 +65,20 @@ export async function linkDev(directory: string, plan: Plan, work: Work, raw: un
 
 // Only redirect an existing service to another checkout of the SAME repository.
 export async function localContexts(directory: string, plan: Plan, base: Record<string, { build?: { context: string } }>) {
+  if (plan.groups && plan.dev) {
+    const services = await Promise.all(plan.dev.services.map(async service => {
+      const group = plan.groups!.find(g => g.worktree === service.worktree)
+      const context = base[service.name]?.build?.context
+      if (!group?.repository || !context) throw new Error('Compose 빌드 경로를 확인해 주세요.')
+      const source = await checkout(context)
+      const target = await checkout(service.worktree)
+      if (source.repository !== target.repository || source.repository !== (await checkout(group.repository)).repository) {
+        throw new Error(service.name + '의 Compose 저장소가 계획과 달라요.')
+      }
+      return [service.name, { build: { context: target.root } }]
+    }))
+    return { services: Object.fromEntries(services) }
+  }
   const link = read(directory, plan)
   if (!link || JSON.stringify(link.dev) !== JSON.stringify(plan.dev)) throw new Error('Dev 연결이 변경됐어요. 다시 조회해 주세요.')
   const services = await Promise.all(link.dev.services.map(async (s, i) => {

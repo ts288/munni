@@ -2,19 +2,23 @@
 
 [Munni](../README.md) · [All guides](../README.md#documentation)
 
-Every linked task tree ends with **Dev 환경 배포 및 테스트**, directly below **Integration tests** when present. Select it to see how to configure Dev if the plan or deployment settings are missing. Draft and confirmed plans can deploy once work is complete and the Dev service worktrees are clean and integrated. If any unit or integration test failed, was skipped, has not run or needs retesting, **배포 실행** asks for confirmation. **그래도 배포하기** applies only to that deployment and preserves all test results. **취소** leaves the services unchanged.
+## From an approved plan to a local image
 
-## Configure Docker Compose
+Open **Dev 환경 배포 및 테스트** in Tree to see the local build status. **계획대로 구현** fixes the repositories and services for that implementation request. Munni keeps this choice locally across progress updates and app restarts. Editing the plan invalidates it. Viewing an old plan never starts a build.
 
-Configure `dev.project` with the existing Compose project, `dev.composeFile` with an absolute path and `dev.services` with only services eligible for replacement. Use a build context inside the corresponding final worktree. Include shared files in each affected service's optional `paths`, or omit paths to fingerprint the full context. Existing projects need at least one container. Docker and the Compose plugin must be available.
+- Record each modified repository and final integration worktree in the plan's groups. Multiple groups targeting one checkout share the same build. The main agent explains how to run and deploy repositories without a root Dockerfile.
+- Munni looks for a single existing Compose project with one matching Dockerfile build service per Docker repository. It redirects each build context to the [final integration worktree](git-worktrees.md#prepare-and-integrate-a-group) using a local override after checking Git repository identity. The original Compose file is unchanged.
+- If that mapping is missing or ambiguous, Munni builds images from the Dockerfiles and leaves container replacement unavailable. The main agent explains the remaining steps. Docker and the Compose plugin are required for image builds.
+- For custom Dockerfiles, multiple services in a repository or a specific project, set `dev.project`, an absolute `dev.composeFile` and the full `dev.services` list in the [reviewed plan](../skills/munni-terminal/SKILL.md#group-parallel-agents-for-review). Explicit settings take precedence. The service build contexts must point into the final worktrees. Optional `paths` must cover every input including shared files. Omit them to track the full build context.
 
-For a grouped plan, [prepare and integrate the worktrees](git-worktrees.md#prepare-and-integrate-a-group) before deploying. See the [example plan](../skills/munni-terminal/SKILL.md#group-parallel-agents-for-review) for the shape of the Dev configuration.
+Munni starts building once the plan is confirmed, its tasks are complete, the target worktrees are clean and integrated, and all tests pass. The desktop app can run the build with the Dev panel closed. For a Dockerfile that copies `build/libs/*.jar`, Munni runs the checkout's Gradle wrapper first, using `bootJar` for Spring Boot or `jar` otherwise. A single JAR must be present. A failed build leaves the current containers in place. Review the error and choose **다시 빌드** to retry.
 
-## Preview and deploy
+## Verify and deploy
 
-- After local integration, open **Dev 환경 배포 및 테스트**. Changed services are included automatically. Select first builds individually or use **변경된 서비스 모두 빌드에 포함** to add all first builds at once. Review the build and keep lists. **배포 실행** builds and replaces only the selected or changed services with `up --no-deps`.
-- **배포 중** stays visible while Munni checks the running images and waits for the selected containers to become healthy, or running if they have no health check. **재배포** rebuilds and recreates the last recorded batch. Older records without a batch cannot trigger a forced restart. New changes or first-build selections take priority over repeating the last batch.
-- Review logs and recheck health before recording manual scenarios. If deployment stops halfway, completed replacements stay in place. Check the new preview before retrying. The panel can send a correction to the main agent. No production deployment is involved.
+1. Review the build image IDs, the services to replace and the services to keep. Every approved service is included, even on the first build or when an existing image matches. A previous deployment never selects the next batch.
+2. Choose **배포 실행** to replace the services. If test results have since changed, **그래도 배포하기** applies to this attempt only and preserves the evidence. **취소** leaves services unchanged.
+3. Munni rechecks the plan, build inputs and all private image tags before replacement. It uses `up --no-deps --no-build --pull never --force-recreate` and checks that every resulting container uses the recorded image ID. A mismatch stops further replacement. Completed replacements stay in place. **재배포** uses the verified images again.
+4. Inspect health and logs, then record manual scenarios. Services without a health check show only their running state. Send corrections to the main agent through the panel.
 
 ## Connecting an existing ungrouped plan to Dev
 

@@ -8,19 +8,19 @@ import type { ServerClient } from './server-client'
 
 type ConfirmDeployment = (project: string, warnings: string[]) => Promise<boolean>
 
-export async function runDev(request: ServerClient['request'], manager: Pick<DevManager, 'run'>,
-  input: DevInput, confirmDeployment?: ConfirmDeployment) {
+export async function runDev(request: ServerClient['request'], manager: Pick<DevManager, 'run'> & Partial<Pick<DevManager, 'dataDirectory'>>,
+  input: DevInput, confirmDeployment?: ConfirmDeployment, automatic = false, stillApproved = () => true) {
   const { taskId, planId, revision, action } = input
   async function current() {
-    const plan = withLocalDev(dataDirectory(), await request('plan.show', { taskId }))
-    if (!plan?.dev || plan.id !== planId || plan.revision !== revision) {
+    const plan = withLocalDev(manager.dataDirectory ?? dataDirectory(), await request('plan.show', { taskId }))
+    if (!stillApproved() || !plan?.dev || plan.id !== planId || plan.revision !== revision) {
       throw new Error('최신 계획의 Dev 설정을 확인해 주세요.')
     }
     return plan
   }
   const plan = await current()
   const worktrees = new Set(plan.dev!.services.map(service => resolve(service.worktree)))
-  if (!['inspect', 'deploy', 'verify', 'logs', 'manual'].includes(action)) throw new Error('알 수 없는 Dev 작업이에요.')
+  if (!['inspect', 'build', 'deploy', 'verify', 'logs', 'manual'].includes(action)) throw new Error('알 수 없는 Dev 작업이에요.')
   async function checkReadiness() {
     const latest = await current()
     if (JSON.stringify(latest.dev) !== JSON.stringify(plan.dev)) throw new Error('Dev 설정이 변경됐어요. 다시 조회해 주세요.')
@@ -32,6 +32,11 @@ export async function runDev(request: ServerClient['request'], manager: Pick<Dev
       if (!group.repository || !group.worktree || !worktrees.has(resolve(group.worktree))) continue
       await requireIntegrated(plan, group)
     }
+    if ((automatic || action === 'build' && latest.devBuild?.state === 'building') &&
+        (latest.status !== 'confirmed' || !latest.devBuild || unpassedTests(latest, work).length)) {
+      throw new Error('확정된 계획의 테스트 통과를 기다리고 있어요.')
+    }
+    if (!stillApproved()) throw new Error('Dev 설정이 변경됐어요. 다시 조회해 주세요.')
     return action === 'deploy' ? unpassedTests(latest, work) : []
   }
 
@@ -54,7 +59,7 @@ export async function runDev(request: ServerClient['request'], manager: Pick<Dev
       accepted = warnings
       await validate()
     }
-  } else if (action === 'verify' || action === 'manual') {
+  } else if (action === 'build' || action === 'verify' || action === 'manual') {
     await validate()
   }
   // Recheck after queueing and building, before Compose replaces a running service.

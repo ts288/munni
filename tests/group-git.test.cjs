@@ -314,3 +314,54 @@ test('cleanup retries reconcile removed workers after a Task revision conflict',
   await cleanup()
   assert.deepEqual(nodes.map(n => n.workingDirectory), [null, group.repository, agents.merge.worktree])
 })
+
+test('automatic Dev waits for integration and builds the final checkout using a local Compose override', async t => {
+  const { DevManager } = require('../dist/runtime/main/dev')
+  const { DevBuilds } = require('../dist/runtime/main/dev-builds')
+  const { withLocalDev } = require('../dist/runtime/runtime/dev-link')
+  const { dir, repository, group, plan, run } = fixture(t, true)
+  const composeFile = join(dir, 'compose.yaml')
+  writeFileSync(composeFile, 'untouched')
+  change({ worktree: repository }, 'Dockerfile', 'FROM scratch\nCOPY base /base')
+  const taskId = 'root'
+  Object.assign(plan, { taskId, revision: 1, status: 'draft', history: [{ revision: 1 }], workers: [],
+    phases: [{ id: 'a', status: 'completed' }], tests: [] })
+  const request = async method => {
+    if (method === 'plan.show') return structuredClone(plan)
+    if (method === 'plan.implementAssigned') return
+    assert.equal(method, 'work.show')
+    return { rootId: taskId, nodes: [], checks: [] }
+  }
+  const commands = []
+  const manager = new DevManager(dir, async args => {
+    commands.push(args)
+    if (args[1] === 'ls') return JSON.stringify([{ Name: 'local', ConfigFiles: composeFile }])
+    if (args[0] === 'image') return 'sha256:' + 'a'.repeat(64)
+    if (args[0] === 'ps') return ''
+    const override = args[5] === '--file' && JSON.parse(readFileSync(args[6], 'utf8'))
+    const context = override ? override.services.api.build.context : repository
+    if (args.includes('config')) return JSON.stringify({ name: 'local', services: { api: { build: { context } } } })
+    assert.deepEqual(args.slice(-2), ['build', 'api'])
+    assert.equal(context, group.worktree)
+    assert.equal(readFileSync(join(context, 'base'), 'utf8'), 'integrated code')
+    return ''
+  })
+  const queue = new DevBuilds(request, manager, () => {})
+  await queue.implement({ taskId, planId: plan.id, revision: plan.revision, sessionId: 'main' })
+  assert.equal(withLocalDev(dir, plan).dev.services[0].worktree, group.worktree)
+  assert.equal(existsSync(group.worktree), false)
+  plan.status = 'confirmed'
+  plan.revision++
+  const branch = await run('prepare')
+  change(branch, 'base', 'integrated code')
+  await queue.check()
+  assert.equal(withLocalDev(dir, plan).devBuild.state, 'waiting')
+  assert.equal(commands.some(args => args.includes('build')), false)
+  await run('integrate')
+  await queue.check()
+  assert.equal(withLocalDev(dir, plan).devBuild.state, 'ready', withLocalDev(dir, plan).devBuild.message)
+  assert.equal(commands.filter(args => args.includes('build')).length, 1)
+  assert.equal(commands.some(args => args.includes('up')), false)
+  assert.equal(readFileSync(composeFile, 'utf8'), 'untouched')
+  assert.equal(readFileSync(join(repository, 'base'), 'utf8'), 'start')
+})

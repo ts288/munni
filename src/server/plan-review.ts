@@ -149,7 +149,8 @@ export function requestImplementation(input: PlanTarget, plans: PlanStore, tasks
     '보고를 대조하고 처리한 ID만 munni inbox ack <id> --json 으로 확인해. more가 참이면 남은 보고도 읽어. 보고를 받으려고 메인 터미널에 직접 입력하도록 지시하지 마.',
     '각 담당자가 목표와 작업 범위, 의존성, 완료 조건을 제대로 이해했는지 첫 보고와 실제 결과로 확인해. 차이가 있으면 같은 터미널에 정정 지시해. 검증한 선행 Task는 completed로 기록한 후 다음 작업을 위임해.',
     '단계별 진행 상황을 기록하고 최신 계획에 남아 있는 테스트를 검증해. 결과와 미완료 항목을 보고해. 별도 요청 없이 푸시, PR 생성, 원격 머지, 배포는 하지 마.',
-    ...(plan.dev ? ['통합 테스트 후 Tree의 Dev 환경 배포 및 테스트에서 사용자가 교체 대상을 검토할 수 있도록 안내해. 직접 컨테이너를 교체하지 마.'] : []),
+    '최종 통합과 모든 테스트 통과 후 Munni가 계획의 Docker 대상을 자동 빌드해. Tree의 Dev 환경 배포 및 테스트에서 사용자가 배포하도록 안내해. 직접 컨테이너를 교체하지 마.',
+    'Dockerfile이 없거나 Compose 서비스가 확정되지 않은 저장소는 실행·배포 방법과 확인 절차를 설명해.',
   ].join('\n')
   sessions.sendReview(sessionId, taskId, prompt, 'main', true)
 }

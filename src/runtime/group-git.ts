@@ -137,12 +137,14 @@ async function publish(plan: Plan, group: PlanGroup, pr: Tree, base: string, hea
   return gh('create', '--draft', '--head', branch, ...fields)
 }
 
+export class IntegrationPending extends Error {}
+
 export async function requireIntegrated(plan: Plan, group: PlanGroup) {
   const state = await groupGit(plan, group, 'status')
   if (!state.prepared || !state.integrated || !state.merged || state.dirty || state.operation ||
       state.workspace.dirty || state.workspace.operation ||
       Object.values(state.workers ?? {}).some(w => w.dirty || w.operation)) {
-    throw new Error('최종 worktree에 검증한 변경을 모두 통합해 주세요. ' + group.title)
+    throw new IntegrationPending('최종 worktree에 검증한 변경을 모두 통합해 주세요. ' + group.title)
   }
 }
 

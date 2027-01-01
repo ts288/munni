@@ -252,19 +252,19 @@ async function smoke() {
   await until("document.querySelector('.detail-sidebar')?.textContent.includes('Docker Compose')")
   // Exercise the actual button, IPC and native prompt without touching Git or Docker.
   const { DevManager } = require('../dist/runtime/main/dev')
-  const deployments = [], warnings = []
+  const deployments = [], warnings = [], builds = []
   let confirmStartup
   const startup = new Promise(resolve => { confirmStartup = resolve })
   require('../dist/runtime/runtime/group-git').requireIntegrated = async () => {}
   DevManager.prototype.run = async (plan, input) => {
+    if (input.action === 'build') builds.push(input)
     if (input.action === 'deploy') {
       deployments.push(input)
       await startup
     }
-    const lastDeployment = deployments[0]?.initial
-    return { ...input, preview: 'smoke-' + deployments.length, label: '변경', checks: [], retained: [],
-      lastDeployment, services: ['api', 'worker', 'db'].map(name => ({
-        name, change: name === 'db' || lastDeployment ? 'same' : 'unknown', health: 'running',
+    return { ...input, preview: 'smoke-' + deployments.length, label: '빌드', checks: [], retained: [{ name: 'db' }],
+      prepared: !!builds.length, services: plan.dev.services.map(({ name }) => ({
+        name, change: deployments.length ? 'same' : 'unknown', health: 'running',
       })) }
   }
   dialog.showMessageBox = async (parent, options) => {
@@ -276,18 +276,18 @@ async function smoke() {
     tests: [...preview.tests, { ...preview.tests[0], id: 'title', name: 'Title', type: 'Unit', level: 'unit' }],
     phases: [{ id: 'build', title: 'Build', dependsOn: [] }],
     groups: [{ id: 'api', title: 'API', phaseIds: ['build'], repository: dir, worktree, branch: 'dev', base: 'main' }],
-    dev: { project: 'example', composeFile: join(dir, 'compose.yml'), services: ['api', 'worker', 'db'].map(name => ({ name, worktree })) },
+    dev: { project: 'example', composeFile: join(dir, 'compose.yml'), services: ['api', 'worker'].map(name => ({ name, worktree })) },
   } })
-  await request('plan.phaseStatus', { taskId, phaseId: 'build', status: 'completed', revision: draft.revision })
+  await until("document.querySelector('.attention-row')?.textContent.includes('계획 검토 · Rev.')")
+  const built = await request('plan.phaseStatus', { taskId, phaseId: 'build', status: 'completed', revision: draft.revision })
   const deploy = "document.querySelector('.dev-actions .primary-button:not(:disabled)')"
   await until("document.querySelector('.dev-panel')?.textContent.includes('미실행 · Flow')")
-  await until(deploy + ' !== null')
-  await read(deploy + '.click()')
-  await until("document.querySelector('.dev-panel')?.textContent.includes('하나 이상 선택')")
+  assert.equal(await read(deploy), null)
   assert.equal(warnings.length, 0)
-  await read("[...document.querySelectorAll('.dev-panel button')].find(b => b.textContent.includes('모두 빌드에 포함')).click()")
+  await read("[...document.querySelectorAll('.dev-panel button')].find(b => b.textContent.includes('이미지 빌드')).click()")
   await until(deploy + "?.textContent.includes('(2)')")
-  assert.equal(await read("document.querySelectorAll('.dev-panel article input:checked').length"), 2)
+  assert.equal(builds.length, 1)
+  assert.equal(await read("document.querySelectorAll('.dev-panel article input').length"), 0)
   await read(deploy + '.click()')
   await until("document.querySelector('.dev-panel')?.textContent.includes('배포를 취소했어요.')")
   assert.equal(deployments.length, 0)
@@ -302,14 +302,14 @@ async function smoke() {
   await until(deploy + "?.textContent === '재배포'")
   assert.equal(warnings.length, 2)
   assert.equal(deployments.length, 1)
-  assert.deepEqual(deployments[0].initial, ['api', 'worker'])
+  assert.equal(deployments[0].initial, undefined)
   await read(deploy + '.click()')
   await until(deploy + "?.textContent === '재배포'")
   assert.equal(warnings.length, 3)
   assert.equal(deployments.length, 2)
-  assert.equal(deployments[1].redeploy, true)
+  assert.equal(builds.length, 1)
   // Return to a completed implementation with mixed verification results.
-  const confirmed = await request('plan.confirm', { taskId, revision: (await request('plan.show', { taskId })).revision })
+  const confirmed = await request('plan.confirm', { taskId, revision: built.revision })
   await read(`document.querySelector('[title="Terminal view"]').click()`)
   await until("document.querySelector('.resume-checks')?.textContent.includes('미실행 2')")
   for (const [testId, status] of [['flow', 'passed'], ['title', 'failed']]) {

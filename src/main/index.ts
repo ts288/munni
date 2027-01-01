@@ -6,6 +6,7 @@ import { createLinkedTask, linkTask } from '../shared/task-link'
 import { Worktrees } from './git'
 import type { PlanReview, PlanTarget, TestRemoval } from '../shared/plan'
 import type { DevInput } from '../shared/dev'
+import { DevBuilds } from './dev-builds'
 import { DevManager } from './dev'
 import { runDev } from './plan-dev'
 import { withLocalDev } from '../runtime/dev-link'
@@ -103,18 +104,21 @@ const notifications = new TerminalNotifications(Notification, paneId => {
   publish('settings:notification-error', message)
 })
 
+let builds: DevBuilds | undefined
 const client = new ServerClient(
   status => {
     if (status.status === 'disconnected') {
       watchingLayout.clear()
       screens.clear()
     }
+    if (status.status === 'connected') builds?.schedule()
     publish('server:status', status)
   },
   event => {
     if (event.event === 'quick.changed') quick?.webContents.send('quick:changed', event.sessionId)
     else if (event.event === 'session.output') screens.output(event)
     else {
+      if (['task.changed', 'work.changed', 'plan.changed'].includes(event.event)) builds?.schedule()
       notifications.receive(event)
       if (event.event !== 'shell.state') publish('terminal:changed', event)
     }
@@ -447,7 +451,11 @@ function start(launchInfo?: unknown) {
     handle<[string, number]>('work:evidence', (taskId, seq) => client.request('work.evidence', { taskId, seq }))
     const choices = new WorkerChoices(dataDirectory())
     const dev = new DevManager(dataDirectory())
-    handle<[DevInput]>('plan:dev', input => runDev(client.request.bind(client), dev, input, confirmDevDeployment))
+    const queue = builds = new DevBuilds(client.request.bind(client), dev, ({ taskId, revision }) =>
+      publish('terminal:changed', { event: 'plan.changed', taskId, revision }))
+    if (client.status.status === 'connected') queue.schedule()
+    handle<[DevInput]>('plan:dev', input => input.action === 'build' ? queue.build(input)
+      : runDev(client.request.bind(client), dev, input, confirmDevDeployment))
     handle<[PlanTarget & { body: string }]>('plan:devFix', input => client.request('plan.devFix', input))
     handle<[string]>('plan:choices', taskId => choices.read(taskId))
     handle<[string, string, WorkerExecution | null]>('plan:choose', (taskId, key, value) => choices.set(taskId, key, value))
@@ -461,7 +469,7 @@ function start(launchInfo?: unknown) {
       }
     })
     // An older, protocol-compatible daemon cannot prepare or dispatch a plan.
-    handle<[PlanTarget]>('plan:implement', request => client.request('plan.implementAssigned', request))
+    handle<[PlanTarget]>('plan:implement', request => queue.implement(request))
     handle<[TestRemoval]>('plan:removeTest', request => removePlanTest(client.request.bind(client), request))
     handle<[string]>('plan:show', async taskId => withLocalDev(dataDirectory(), await client.request('plan.show', { taskId })))
     handle('task:list', async () => {

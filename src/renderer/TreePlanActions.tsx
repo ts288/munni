@@ -70,7 +70,7 @@ export function TreePlanActions({ plan, feedback, sessions, connected, completed
       </button>
       {confirming && <button type="button" onClick={() => setConfirm(false)}>취소</button>}
       <button type="button" className={completed || (remaining && !confirm) ? '' : 'preferred'} disabled={disabled || completed}
-        title={completed ? '이미 구현이 완료된 계획이에요.' : '현재 버전을 승인하고 메인 에이전트에게 구현을 요청합니다'} onClick={() => void send('implement')}>
+        title={completed ? '이미 구현이 완료된 계획이에요.' : '현재 버전을 승인하고 구현을 요청합니다. 통합과 테스트 통과 후 Docker 이미지를 자동 빌드합니다. 배포는 직접 실행합니다.'} onClick={() => void send('implement')}>
         <Icon name="play" />{pending === 'implement' ? '전달 중…' :
           confirming ? '의견 제외하고 구현' : '계획대로 구현'}
       </button>

@@ -1,6 +1,6 @@
 import type { TaskStatus } from './types'
 import type { Recommendation } from './worker-execution'
-import type { DevPlan } from './dev'
+import type { DevBuild, DevPlan } from './dev'
 
 export interface CommitPlan {
   id: string
@@ -132,6 +132,7 @@ export interface PlanChange {
 }
 
 export interface Plan extends PlanContent {
+  devBuild?: DevBuild
   id: string
   taskId: string
   status: 'draft' | 'confirmed'

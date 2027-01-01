@@ -142,8 +142,8 @@ export function PlanPanel({ plan, taskId, work, sessions, open, focused, group }
           {plan.phases.find(p => p.id === id)?.title}</li>)}</ul>
       </details>)}
       {!local && plan.dev && <details className="plan-group">
-        <summary>Dev 환경 배포 및 테스트 · {plan.dev.project}</summary>
-        <p className="plan-meta">{plan.dev.composeFile}</p>
+        <summary>Dev 환경 배포 및 테스트 · {plan.devBuild?.buildOnly ? 'Docker 이미지 빌드' : plan.dev.project}</summary>
+        {!plan.devBuild?.buildOnly && <p className="plan-meta">{plan.dev.composeFile}</p>}
         {plan.dev.services.map(s => <p key={s.name}>{s.name} · {s.worktree}</p>)}
         <ol>{plan.dev.scenarios.map((s, i) => <li key={i}>{s}</li>)}</ol>
       </details>}
