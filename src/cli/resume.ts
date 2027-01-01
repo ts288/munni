@@ -2,17 +2,34 @@ import { homedir } from 'node:os'
 import { resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { internalPrompt } from '../shared/quick'
-import { skillCatalog } from './skills'
+import { restoredContext, skillCatalog } from './skills'
 import { claudeTrackingContext } from './requests'
 import type { AgentStart, AgentSignal } from '../shared/types'
 import { readInput, request } from './common'
 
 // Only Claude quick terminals forward chat text. Codex hooks are identity and refresh signals.
 export async function sessionStart(provider: AgentStart['provider'], input: NodeJS.ReadableStream) {
-  const { MUNNI_SESSION_ID: sessionId, MUNNI_PANE_ID: paneId } = process.env
-  if (!sessionId || !paneId) return
+  let { MUNNI_SESSION_ID: sessionId, MUNNI_PANE_ID: paneId } = process.env
+  const groupId = provider === 'codex' && process.env.MUNNI_CODEX_GROUP
+  if (!groupId && (!sessionId || !paneId)) return
   const event = JSON.parse(await readInput(input))
   if (!event?.session_id || event.agent_id) return
+  if (groupId) {
+    // App Server hooks can precede thread/start or run without any pane IDs.
+    // They never establish a binding. The verified launcher supplies context.
+    if (process.env.CODEX_THREAD_ID && process.env.CODEX_THREAD_ID !== event.session_id) return
+    if (event.hook_event_name === 'SessionStart' && event.source !== 'compact') return
+    const pane = await request('agent.lookup', { provider, conversationId: event.session_id, groupId })
+    if (!pane || (sessionId && sessionId !== pane.sessionId) || (paneId && paneId !== pane.paneId)) return
+    if (event.hook_event_name === 'SessionStart') {
+      const additionalContext = skillCatalog()
+      if (additionalContext) return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } }
+      return
+    }
+    sessionId = pane.sessionId
+    paneId = pane.paneId
+  }
+  if (!sessionId || !paneId) return
   const quick = provider === 'claude' && process.env.MUNNI_QUICK_SESSION === '1'
   const transcriptPath = quick && typeof event.transcript_path === 'string' ? event.transcript_path : undefined
   if (event.hook_event_name !== 'SessionStart') {
@@ -40,7 +57,7 @@ export async function sessionStart(provider: AgentStart['provider'], input: Node
     const quickText = quick && typeof message === 'string' ? message.slice(0, 100_000) : undefined
     const question = signal === 'permission' && event.tool_name === 'AskUserQuestion' ? true : undefined
     const recording = await request('agent.signal', {
-      ...caller, signal, question, quickText, transcriptPath, internal,
+      ...caller, signal, groupId: groupId || undefined, question, quickText, transcriptPath, internal,
     }).catch(() => undefined)
     if (signal !== 'submit' || !recording || typeof event.prompt !== 'string' || !event.prompt.trim()) return
     // Munni-generated hand-offs already have their own plan and activity records.
@@ -73,7 +90,7 @@ export async function sessionStart(provider: AgentStart['provider'], input: Node
   const context: string[] = []
   if (catalog && result?.includeSkills) context.push(catalog)
   if (result?.status === 'restored') {
-    context.push(`Munni restored Task ${result.taskId}. Before resuming assigned work, check munni context show ${result.taskId} --json for current decisions, plan revision, dependencies and tests. Verify the working directory before editing. Restoring a Task does not authorize work.`)
+    context.push(restoredContext(result.taskId))
   }
   if (context.length) return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context.join('\n') } }
 }

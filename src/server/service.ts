@@ -2,7 +2,9 @@ import { workerDirectory } from '../runtime/group-git'
 import { readCommit } from '../runtime/git-status'
 import type { RegisterCommit, RequestCaller, RequestStart } from '../shared/requests'
 import { QuickChat } from './quick-chat'
-import { CodexRuntime } from './codex-runtime'
+import { restoredContext, skillCatalog } from '../cli/skills'
+import { CodexAppError } from '../runtime/codex-app'
+import { CodexRuntime, type CodexSession } from './codex-runtime'
 import { RequestStore } from './request-store'
 import { createServer, type Socket } from 'node:net'
 import { launchWorker } from './worker-launch'
@@ -10,7 +12,7 @@ import { constants, copyFileSync, realpathSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { buildVersion, readMessages, sendMessage } from '../runtime/socket'
-import { protocolVersion, type Request, type ServerEvent } from '../shared/protocol'
+import { protocolVersion, type CodexInvocation, type Request, type ServerEvent } from '../shared/protocol'
 import type { Activity } from '../shared/work'
 import type { AgentIdentity, LayoutFocus } from '../shared/types'
 import { Layout } from './layout'
@@ -28,6 +30,30 @@ import { TaskStore } from './task-store'
 import { WorkerChoices } from '../runtime/worker-choices'
 import { removeDevLink } from '../runtime/dev-link'
 
+export function codexThreadParams(input: CodexInvocation, tabId: string, taskId?: string, groupMarker?: string) {
+  const { sessionId, paneId, mode, threadId, cwd, model, effort, approval, sandbox, roots } = input
+  return {
+    ...(mode !== 'start' && { threadId }),
+    cwd, model, approvalPolicy: approval, sandbox,
+    ...(roots.length && { runtimeWorkspaceRoots: [cwd, ...roots] }),
+    config: {
+      model_reasoning_effort: effort,
+      shell_environment_policy: { set: {
+        MUNNI_SESSION_ID: sessionId, MUNNI_PANE_ID: paneId, MUNNI_TAB_ID: tabId, MUNNI_TASK_ID: taskId ?? '',
+        ...(groupMarker && { MUNNI_CODEX_GROUP: groupMarker }),
+      } },
+    },
+  }
+}
+
+export async function injectContext(runtime: CodexRuntime, member: CodexSession, text: string) {
+  // 0.180.0 can only attach its TUI once the rollout exists. Persist the
+  // actual Munni developer context without creating a dummy user turn.
+  await runtime.request(member, 'thread/inject_items', {
+    items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }],
+  })
+}
+
 export function createTerminalServer(dataDirectory: string) {
   const info = { protocolVersion, buildVersion, pid: process.pid, startedAt: Date.now() }
   const clients = new Map<Socket, Set<string>>()
@@ -43,19 +69,34 @@ export function createTerminalServer(dataDirectory: string) {
     }
   }
   const requests = new RequestStore(join(dataDirectory, 'requests'), emit)
+  // A saved group can be relaunched. Hooks must also belong to this server
+  // generation, so a delayed Stop cannot finish a later resume of the same ID.
+  const hookGroups = new Map<number, string>()
   let watchingCodex = false
   const codex = new CodexRuntime({
     onActive(active) {
       watchingCodex = active
       watchAgents()
     },
-    onDisconnect({ sessionId }) {
-      if (!stopping) emit({ event: 'quick.changed', sessionId })
+    onDisconnect({ sessionId, generation }) {
+      hookGroups.delete(generation)
+      if (stopping) return
+      sessions.suspendCodex(sessionId)
+      agents.prune()
+      quick.remove(sessionId)
+      emit({ event: 'quick.changed', sessionId })
     },
   })
-  function releaseCodex(id: string) {
-    const session = codex.session(id)
-    if (session) void codex.release(session)
+  function releaseCodex(id: string, member = codex.session(id)) {
+    if (!member) return
+    void codex.release(member)
+    if (!sessions.list().some(s => codex.session(s.id)?.generation === member.generation))
+      hookGroups.delete(member.generation)
+  }
+
+  function matchesGroup(id: string, marker: string | undefined) {
+    const member = codex.owner(id)
+    return !!marker && !!member && hookGroups.get(member.generation) === marker
   }
   function observeActivity(activity: Activity) {
     try { requests.observe(activity) }
@@ -175,7 +216,7 @@ export function createTerminalServer(dataDirectory: string) {
   const agents = new AgentLinks(sessions, layout, tasks, conversations, () => {
     for (const id of requests.activeSessions()) if (!sessions.foreground(id)) endRequest(id, true)
     layoutEvent({ event: 'layout.changed' })
-  })
+  }, codex)
   const quick = new QuickChat(sessions, layout, agents, sessionId => emit({ event: 'quick.changed', sessionId }))
   inbox = new Inbox(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), tasks, sessions, agents)
   const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations, requests)
@@ -250,6 +291,93 @@ export function createTerminalServer(dataDirectory: string) {
     return requests.register(input.link.tabId, input.link.sessionId, { ...commit, ...owner })
   }
 
+  function workerOwner(taskId?: string) {
+    const parent = taskId && tasks.get(taskId).parentTaskId
+    const plan = parent && plans.show(parent)
+    const worker = plan && plan.status === 'confirmed' && plan.workers.find(w => w.taskId === taskId)
+    if (!parent || !worker || worker.dependsOn.some(id => tasks.get(id).status !== 'completed'))
+      throw new Error('Worker assignment is no longer available.')
+    const root = work.show(parent).nodes.find(node => node.id === parent)
+    const ref = root?.mainRef
+    const main = ref && sessions.list().find(s => s.taskId === parent && agents.reference(s.id, 'codex') === ref)
+    const owner = main && codex.session(main.id)
+    if (!owner || !owner.threadId) throw new Error('Open the original plan author’s Codex terminal first.')
+    codex.bindTask(owner, parent)
+    return owner
+  }
+
+  async function launchCodex(socket: Socket, input: CodexInvocation) {
+    const { sessionId, paneId, purpose, mode, threadId, cwd, executable } = input
+    const { taskId, tabId } = layout.current(sessionId)
+    if (!tabId || (mode !== 'start' && (!threadId || !/^[a-f0-9-]{36}$/i.test(threadId))))
+      throw new Error('Select a conversation and an open Munni terminal.')
+    const lease = sessions.reserveCodex(input)
+    let member: CodexSession | undefined
+    const close = () => {
+      socket.off('close', close)
+      if (member) releaseCodex(sessionId, member)
+      lease.close()
+    }
+    socket.once('close', close)
+    try {
+      if (mode === 'resume' && threadId) {
+        const owner = codex.owner(threadId) ?? agents.lookup({ provider: 'codex', conversationId: threadId })
+        if (owner) throw new Error('Conversation already open. Return to Munni terminal ' + owner.sessionId + '.')
+      }
+      const group = (mode === 'resume' && threadId && conversations.codexGroup(threadId)) || randomUUID()
+      const marker = randomUUID()
+      const env: NodeJS.ProcessEnv = { ...process.env, PATH: input.path, MUNNI_CLI: join(__dirname, '../../../bin/munni'),
+        TERM_PROGRAM: 'munni', MUNNI_CODEX_GROUP: marker }
+      if (input.home) env.HOME = input.home
+      if (input.codexHome) env.CODEX_HOME = input.codexHome
+      else delete env.CODEX_HOME
+      delete env.MUNNI_CODEX_LAUNCH
+      delete env.MUNNI_CODEX_PURPOSE
+      member = purpose === 'worker' ? codex.join(sessionId, workerOwner(taskId ?? undefined))
+        : codex.start(sessionId, { executable, cwd, env }, group)
+      if (!hookGroups.has(member.generation)) hookGroups.set(member.generation, marker)
+      const remote = await member.ready
+      const restore = sessions.restoring(sessionId)
+      const saved = mode === 'resume' && threadId
+        ? conversations.get(conversationKey({ provider: 'codex', conversationId: threadId })) : undefined
+      const restored = saved && tasks.has(saved.taskId) ? saved.taskId : undefined
+      if (restore && restored !== restore.taskId) throw new Error('The saved Task changed. Check the original terminal.')
+      const independent = purpose !== 'worker' && (mode === 'fork' ||
+        (mode === 'start' && taskId && conversations.forTask(taskId).length > 0))
+      const params = codexThreadParams(input, tabId, restored ?? (independent ? undefined : taskId ?? undefined),
+        hookGroups.get(member.generation))
+      const opened = await codex.openThread(member, `thread/${mode}`, params)
+      const id = opened.thread?.id
+      if (!id || member.threadId !== id || (mode === 'fork' && threadId === id)) {
+        throw new Error('Could not verify the selected Codex conversation.')
+      }
+      const agent = { provider: 'codex' as const, conversationId: id, sessionId, paneId, cwd,
+        source: mode === 'start' ? 'startup' as const : mode }
+      conversationKey(agent)
+      const skills = skillCatalog() ?? 'You are running in a Munni terminal.'
+      const hash = createHash('sha256').update(skills).digest('hex')
+      // Forks inherit the original history. Mark the new ID as delivered
+      // without appending a second copy of the same developer message.
+      const history = mode === 'fork' && threadId ? { ...agent, conversationId: threadId } : agent
+      const include = mode === 'start' || conversations.needsSkills(history, hash)
+      const context = [include && skills, restored && restoredContext(restored)].filter(Boolean).join('\n')
+      if (context) await injectContext(codex, member, context)
+      const current = layout.current(sessionId)
+      if (socket.destroyed || codex.session(sessionId) !== member || current.taskId !== taskId ||
+          current.paneId !== paneId || current.tabId !== tabId || sessions.restoring(sessionId) !== restore)
+        throw new Error('The calling terminal changed during launch.')
+      lease.activate()
+      if (independent && taskId) layout.assignTask(sessionId, undefined, taskId)
+      agents.fromRuntime(member, agent)
+      if (include || mode === 'fork') conversations.includeSkills(agent, hash, false)
+      quick.bind(agent)
+      return { remote, threadId: id }
+    } catch (error) {
+      close()
+      throw error
+    }
+  }
+
   const server = createServer(socket => {
     const attached = new Set<string>()
     const composing = new Set<string>()
@@ -275,6 +403,11 @@ export function createTerminalServer(dataDirectory: string) {
       try {
         if (stopping) throw new Error('Terminal server is stopping')
         switch (request.method) {
+          case 'codex.launch':
+            return void launchCodex(socket, request.params).then(respond, error => sendMessage(socket, {
+              id: request.id, ok: false, error: error instanceof Error && !(error instanceof CodexAppError)
+                ? error.message : 'Could not open the Codex conversation. Check its original terminal.',
+            }))
           case 'session.list':
             agents.prune()
             return respond(sessions.list().map(session => {
@@ -325,8 +458,12 @@ export function createTerminalServer(dataDirectory: string) {
             sessions.refreshAgents(request.params.sessionId)
             quick.send(request.params)
             return respond()
-          case 'agent.lookup':
+          case 'agent.lookup': {
+            const { groupId, provider, conversationId } = request.params
+            if (groupId !== undefined && (provider !== 'codex' || !matchesGroup(conversationId, groupId)))
+              return respond(null)
             return respond(agents.lookup(request.params))
+          }
           case 'agent.pair':
             return respond(agents.request(request.params))
           case 'agent.accept':
@@ -335,6 +472,8 @@ export function createTerminalServer(dataDirectory: string) {
             return respond(sessions.seen(request.params.sessionId, request.params.version))
           case 'agent.signal': {
             const { sessionId, paneId, signal } = request.params
+            if (sessions.managedCodex(sessionId) && !matchesGroup(request.params.conversationId, request.params.groupId))
+              return respond()
             if (signal === 'submit' && request.params.provider !== 'claude') return respond()
             const link = agents.lookup(request.params)
             if (link?.sessionId === sessionId && link.paneId === paneId &&
@@ -356,6 +495,8 @@ export function createTerminalServer(dataDirectory: string) {
           }
           case 'agent.bind': {
             const agent = request.params
+            if (sessions.managedCodex(agent.sessionId) ||
+                (agent.provider === 'codex' && codex.owner(agent.conversationId))) return respond()
             const previous = agents.caller(agent.sessionId)
             const same = previous && conversationKey(previous) === conversationKey(agent) && agent.source !== 'clear'
             const result = agents.fromHook(agent)
@@ -429,7 +570,8 @@ export function createTerminalServer(dataDirectory: string) {
             return respond(layout.listPanes(request.params.tabId))
           case 'pane.current': {
             const bound = request.params.agent && agents.lookup(request.params.agent)
-            if (bound && bound.sessionId !== request.params.sessionId) {
+            if ((sessions.managedCodex(request.params.sessionId) && !bound) ||
+                (bound && bound.sessionId !== request.params.sessionId)) {
               throw new Error('Conversation and shell identify different terminals. Check the caller.')
             }
             const pane = layout.current(request.params.sessionId)

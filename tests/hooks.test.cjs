@@ -142,3 +142,31 @@ test('a running local package keeps its matching hook CLI while the checkout is 
   assert.equal(run('/untrusted/bin/munni'), dir)
   assert.equal(run(bin), dir)
 })
+test('u-binding: upgrade a legacy Codex installation without replacing user or Claude hooks', t => {
+  const { command, codex, claude } = setup(t)
+  const bin = join(__dirname, '../bin/munni').replaceAll("'", "'\\''")
+  const old = { type: 'command', timeout: 5,
+    command: 'if [ -n "$MUNNI_SESSION_ID" ] && [ -n "$MUNNI_PANE_ID" ]; then exec \'' + bin + '\' pane hook codex; fi' }
+  const user = { type: 'command', command: 'echo keep' }
+  writeFileSync(codex, JSON.stringify({ hooks: { SessionStart: [{ hooks: [old, user] }], UserPromptSubmit: [{ hooks: [user, old] }] } }))
+  writeFileSync(claude, '{}')
+  for (let i = 0; i < 2; i++) assert.equal(command('install', 'codex').status, 0)
+  const hooks = JSON.parse(readFileSync(codex)).hooks
+  assert.deepEqual(hooks.UserPromptSubmit, [{ hooks: [user] }])
+  assert.equal(hooks.SessionStart.length, 1)
+  const [managed, other] = hooks.SessionStart[0].hooks
+  assert.match(managed.command, /MUNNI_CODEX_GROUP/)
+  assert.deepEqual(other, user)
+  const run = env => spawnSync('/bin/sh', ['-c', managed.command], {
+    env: { PATH: process.env.PATH, ...env }, input: '{', encoding: 'utf8',
+  })
+  assert.equal(run({}).stdout, '')
+  assert.equal(run({ MUNNI_SESSION_ID: 's' }).stdout, '')
+  for (const env of [{ MUNNI_SESSION_ID: 's', MUNNI_PANE_ID: 'p' }, { MUNNI_CODEX_GROUP: 'test-group' }])
+    assert.match(JSON.parse(run(env).stdout).systemMessage, /could not link/)
+  assert.equal(command('remove', 'codex').status, 0)
+  assert.deepEqual(JSON.parse(readFileSync(codex)).hooks, {
+    SessionStart: [{ hooks: [user] }], UserPromptSubmit: [{ hooks: [user] }],
+  })
+  assert.equal(readFileSync(claude, 'utf8'), '{}')
+})

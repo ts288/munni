@@ -12,6 +12,7 @@ execFileSync('cc', ['-O2', source, '-o', 'dist/runtime/server/terminate-pty'], {
 // Remove obsolete compiler output when a source moves. Include relative paths
 // and nested runtime modules in the server build ID.
 const hash = createHash('sha256').update(readFileSync(source)).update(readFileSync('src/runtime/vt.cc'))
+for (const launcher of ['bin/codex', 'bin/zsh/.zshenv']) hash.update(readFileSync(launcher))
 for (const dir of ['server', 'shared', 'runtime', 'main', 'preload', 'cli']) {
   const root = 'dist/runtime/' + dir
   if (!existsSync(root)) continue

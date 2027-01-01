@@ -24,8 +24,11 @@ function prepare(name) {
   if (name === 'claude') events.push('UserPromptSubmit', 'PreToolUse', 'StopFailure')
   // Outside Munni the shell exits before starting Node or reading any input.
   const quotedBin = "'" + bin.replaceAll("'", "'\\''") + "'"
-  const command = 'if [ -n "$MUNNI_SESSION_ID" ] && [ -n "$MUNNI_PANE_ID" ]; then exec ' + quotedBin + ' pane hook ' + name + '; fi'
-  const matches = hook => hook?.type === 'command' && hook.command === command
+  const local = '[ -n "$MUNNI_SESSION_ID" ] && [ -n "$MUNNI_PANE_ID" ]'
+  const invoke = '; then exec ' + quotedBin + ' pane hook ' + name + '; fi'
+  const legacy = 'if ' + local + invoke
+  const command = name === 'codex' ? 'if [ -n "$MUNNI_CODEX_GROUP" ] || { ' + local + '; }' + invoke : legacy
+  const matches = hook => hook?.type === 'command' && (hook.command === command || hook.command === legacy)
   const enabled = []
   let changed = false
   // Previous Codex installations included a submit hook. Retire just this
@@ -36,6 +39,18 @@ function prepare(name) {
     const groups = value === undefined ? [] : value
     if (!Array.isArray(groups) || groups.some(g => !Array.isArray(g?.hooks))) {
       throw new Error('Unexpected ' + event + ' configuration in ' + file)
+    }
+    if (action === 'install' && !retired && name === 'codex') {
+      for (const group of groups) {
+        const hadCurrent = group.hooks.some(hook => hook?.type === 'command' && hook.command === command)
+        group.hooks = group.hooks.filter(hook => {
+          if (!matches(hook) || hook.command !== legacy) return true
+          changed = true
+          if (hadCurrent) return false
+          hook.command = command
+          return true
+        })
+      }
     }
     const present = groups.some(group => group.hooks.some(matches))
     if (action === 'install' && !retired && !present) {

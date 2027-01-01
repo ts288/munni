@@ -27,7 +27,28 @@ export function checkServer(info: ServerInfo | undefined) {
   return info
 }
 
+// Internal PTY launcher only. Prompts stay with the TUI, never in server requests.
+export interface CodexInvocation {
+  sessionId: string
+  paneId: string
+  capability: string
+  purpose: 'direct' | 'worker' | 'quick' | 'restore'
+  executable: string
+  path: string
+  home?: string
+  codexHome?: string
+  cwd: string
+  mode: 'start' | 'resume' | 'fork'
+  threadId?: string
+  model?: string
+  effort?: string
+  approval?: string
+  sandbox?: string
+  roots: string[]
+}
+
 export interface Methods {
+  'codex.launch': [CodexInvocation, { remote: string; threadId: string }]
   'inbox.send': [InboxCaller & { text: string; key?: string }, Report]
   'inbox.read': [InboxCaller & { unread?: boolean; after?: number }, InboxPage]
   'inbox.wait': [InboxCaller & { timeout: number }, InboxPage]
@@ -67,7 +88,7 @@ export interface Methods {
   'workspace.open': [{ taskId: string }, WorkspaceResult]
   'pane.list': [{ tabId?: string }, PaneInfo[]]
   'pane.current': [{ sessionId: string; agent?: AgentIdentity }, CurrentPane]
-  'agent.lookup': [AgentIdentity, CurrentPane | null]
+  'agent.lookup': [AgentIdentity & { groupId?: string }, CurrentPane | null]
   'agent.pair': [AgentIdentity & { cwd: string }, PairRequest]
   'agent.accept': [{ link: PaneLink; code: string }, undefined]
   'quick.create': [{ tabId: string; agent: QuickAgent }, PaneInfo]
@@ -76,7 +97,7 @@ export interface Methods {
   'chat.stop': [ChatStop & { main: boolean }, undefined]
   'quick.show': [QuickTarget, QuickSnapshot]
   'quick.send': [QuickSend, undefined]
-  'agent.signal': [AgentStart & { signal: AgentSignal; internal?: boolean; question?: boolean; turnId?: string; quickText?: string; transcriptPath?: string }, { ticket?: string; contextTask?: string } | undefined]
+  'agent.signal': [AgentStart & { signal: AgentSignal; groupId?: string; internal?: boolean; question?: boolean; turnId?: string; quickText?: string; transcriptPath?: string }, { ticket?: string; contextTask?: string } | undefined]
   'commit.register': [RegisterCommit, CommitLink]
   'requests.show': [{ tabId: string }, RequestBoard]
   'requests.change': [BoardChange, RequestBoard]

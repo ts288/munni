@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { terminalName } from '../shared/layout'
 import type { RestoreTarget, SavedAgent } from '../runtime/layout-store'
 import { spawn as spawnProcess } from 'node:child_process'
@@ -7,8 +8,8 @@ import { basename, delimiter, dirname, isAbsolute, resolve } from 'node:path'
 import { spawn, type IPty } from 'node-pty'
 import type { AgentIdentity, Attachment, ReplaySize, TerminalSession, WaitKind } from '../shared/types'
 import { conversationKey } from '../runtime/conversation-store'
-import type { ServerEvent } from '../shared/protocol'
-import { CodexResume } from './codex-resume'
+import type { CodexInvocation, ServerEvent } from '../shared/protocol'
+import { CodexResume, CodexSwitch } from './codex-resume'
 import { AgentActivity, screenCue, titleCue } from './agent-activity'
 import { ShellActivity } from './shell-activity'
 import { Screen, type ProgramStatus } from '../runtime/screen'
@@ -24,6 +25,9 @@ const mouseReports = /^(?:\x1b\[(?:<\d+;\d+;\d+[Mm]|\d+;\d+;\d+M|M[ -\u07ff]{3})
 export type QuickLaunch = { start?: AgentIdentity['provider']; resume?: SavedAgent }
 interface Session {
   worker?: boolean
+  launcher?: string
+  launch?: { purpose: CodexInvocation['purpose']; worker?: WorkerExecution; resume?: string }
+  managed?: { active: boolean; suspended: boolean; switching: CodexSwitch }
   firstInput?: boolean
   quickStart?: AgentIdentity['provider']
   quickResume?: SavedAgent
@@ -60,20 +64,36 @@ function loginShell() {
 
 // Only a new PTY may launch a saved conversation. The identity validator
 // excludes flags and shell syntax. No text is written into a running shell.
-function loginArgs(resume?: AgentIdentity, worker?: WorkerExecution, start?: AgentIdentity['provider']) {
+function loginArgs(env: NodeJS.ProcessEnv, resume?: AgentIdentity, worker?: WorkerExecution, start?: AgentIdentity['provider']) {
+  const shell = basename(env.SHELL!)
+  let login = 'exec "$SHELL" -l'
+  if (shell === 'zsh') {
+    // Preserve the user's startup directory. For a managed launch install
+    // the interactive shell integration only when the foreground CLI exits.
+    if (env.ZDOTDIR !== undefined) env.MUNNI_USER_ZDOTDIR = env.ZDOTDIR
+    else delete env.MUNNI_USER_ZDOTDIR
+    if (start || worker || resume) login = 'export ZDOTDIR="${MUNNI_CLI%/*}/zsh"\n' + login
+    else env.ZDOTDIR = resolve(dirname(env.MUNNI_CLI!), 'zsh')
+  } else if (shell === 'bash') {
+    // Run after the login profile and preserve any inherited prompt command.
+    const restore = 'case "$PATH:" in "${MUNNI_CLI%/*}:"*) ;; *) export PATH="${MUNNI_CLI%/*}:$PATH" ;; esac'
+    env.PROMPT_COMMAND = [env.PROMPT_COMMAND, restore].filter(Boolean).join('\n')
+  }
+  const codex = (purpose: string) => env.MUNNI_CODEX_LAUNCH
+    ? 'MUNNI_CODEX_PURPOSE=' + purpose + ' "${MUNNI_CLI%/*}/codex"' : 'codex --no-daemon'
   if (start) {
-    const command = start === 'codex' ? 'codex --no-daemon' : 'claude'
-    return ['-l', '-i', '-c', command + '\nexec "$SHELL" -l']
+    const command = start === 'codex' ? codex('quick') : 'claude'
+    return ['-l', '-i', '-c', command + '\n' + login]
   }
   if (worker) {
     // Only the validated enum values can reach this login shell, never plan text.
     const { model, effort } = execution(worker)
-    return ['-l', '-i', '-c', `codex --no-daemon --model ${model} -c 'model_reasoning_effort="${effort}"'\nexec "$SHELL" -l`]
+    return ['-l', '-i', '-c', `${codex('worker')} --model ${model} -c 'model_reasoning_effort="${effort}"'\n${login}`]
   }
   if (!resume) return ['-l']
   conversationKey(resume)
-  const cli = resume.provider === 'codex' ? 'codex --no-daemon resume' : 'claude --resume'
-  return ['-l', '-i', '-c', cli + " '" + resume.conversationId + "'\nexec \"$SHELL\" -l"]
+  const cli = resume.provider === 'codex' ? codex('restore') + ' resume' : 'claude --resume'
+  return ['-l', '-i', '-c', cli + " '" + resume.conversationId + "'\n" + login]
 }
 
 function shellNodeBin() {
@@ -143,7 +163,7 @@ export class SessionManager {
   // per running state, and leave any input in the terminal composer alone.
   stopVersion(id: string) {
     const session = this.get(id)
-    if (session.activity?.state === 'running' && session.agentVersion !== session.interruptedVersion &&
+    if (!session.managed?.suspended && session.activity?.state === 'running' && session.agentVersion !== session.interruptedVersion &&
         !session.draftInput && !session.composing?.size) return session.agentVersion
   }
 
@@ -158,6 +178,7 @@ export class SessionManager {
   finishRestore(id: string) {
     const session = this.get(id)
     session.firstInput = false
+    session.launch = undefined
     session.restoring = undefined
     session.codexResume = undefined
     session.quickStart = undefined
@@ -175,7 +196,62 @@ export class SessionManager {
 
   foreground(id: string) {
     const session = this.sessions.get(id)
-    return session?.info.processStatus === 'running' ? foregroundAgent(session.pty) : undefined
+    if (session?.info.processStatus !== 'running') return
+    return session.managed?.active ? 'codex' : foregroundAgent(session.pty)
+  }
+
+  // The capability belongs to the PTY shell. A session/pane ID alone cannot
+  // reserve an execution server. Never expose it on TerminalSession or a child.
+  reserveCodex(input: CodexInvocation) {
+    const session = this.get(input.sessionId)
+    const { info, launch } = session
+    if (!session.launcher || session.launcher !== input.capability || session.managed ||
+        info.processStatus !== 'running' || info.paneId !== input.paneId ||
+        input.purpose !== (launch?.purpose ?? 'direct') || !usableDirectory(input.cwd) ||
+        !isAbsolute(input.executable) || !input.path || !['start', 'fork', 'resume'].includes(input.mode)) {
+      throw new Error('Cannot verify this Munni launcher.')
+    }
+    if (launch && (realpathSync(info.initialCwd) !== realpathSync(input.cwd) ||
+        (launch.resume ? input.mode !== 'resume' || launch.resume !== input.threadId : input.mode !== 'start') ||
+        (launch.worker && (input.model !== launch.worker.model || input.effort !== launch.worker.effort)))) {
+      throw new Error('Codex invocation does not match the assigned terminal.')
+    }
+    session.launch = undefined
+    const lease = { active: false, suspended: false, switching: new CodexSwitch() }
+    session.managed = lease
+    return {
+      activate: () => {
+        if (session.managed !== lease || info.processStatus !== 'running' || this.sessions.get(info.id) !== session)
+          throw new Error('Codex launch was cancelled.')
+        lease.active = true
+        session.codexResume = undefined
+        this.refreshAgents(info.id)
+      },
+      close: () => {
+        if (session.managed !== lease) return
+        session.managed = undefined
+        if (!this.sessions.has(info.id)) return
+        if (lease.active && session.agent === 'codex') this.track(session, undefined)
+        this.finishRestore(info.id)
+        this.emit({ event: 'layout.changed' })
+      },
+    }
+  }
+
+  managedCodex(id: string) {
+    return !!this.sessions.get(id)?.managed
+  }
+
+  codexSuspended(id: string) {
+    return !!this.sessions.get(id)?.managed?.suspended
+  }
+
+  suspendCodex(id: string) {
+    const managed = this.sessions.get(id)?.managed
+    if (!managed?.active || managed.suspended) return
+    managed.suspended = true
+    this.onAgentExit?.(id)
+    this.emit({ event: 'layout.changed' })
   }
 
   private track(session: Session, agent: TerminalSession['agent']) {
@@ -189,6 +265,7 @@ export class SessionManager {
       session.codexResume = undefined
     }
     const previous = session.agent
+    if (agent && !session.managed) session.launch = undefined
     session.agent = agent
     session.firstInput = agent === 'codex' && !session.restoring && !session.quickResume && !session.worker &&
       (!session.info.quick || session.quickStart === 'codex')
@@ -231,10 +308,10 @@ export class SessionManager {
     let changed = false
     for (const session of this.sessions.values()) {
       if (onlyId && session.info.id !== onlyId) continue
-      const agent = session.info.processStatus === 'running' ? foregroundAgent(session.pty) : undefined
+      const agent = this.foreground(session.info.id)
       // A failed CLI launch may fall back to the login shell before the
       // first poll. Don't reserve that shell for a future unrelated CLI.
-      if ((session.restoring || session.quickResume || session.quickStart) && !agent && Date.now() - session.info.createdAt > 15_000 && !session.agent) {
+      if (!session.managed && (session.restoring || session.quickResume || session.quickStart) && !agent && Date.now() - session.info.createdAt > 15_000 && !session.agent) {
         this.finishRestore(session.info.id)
         this.emit({ event: 'layout.changed' })
         changed = true
@@ -290,8 +367,16 @@ export class SessionManager {
     const bin = resolve(__dirname, '../../../bin')
     env.PATH = [bin, shellNodeBin(), env.PATH].filter(Boolean).join(delimiter)
     env.MUNNI_CLI = resolve(bin, 'munni')
+    delete env.MUNNI_CODEX_PURPOSE
+    delete env.MUNNI_CODEX_GROUP
+    // Default cutover belongs to the final compatibility phase.
+    if (env.MUNNI_CODEX_MANAGED === '1') env.MUNNI_CODEX_LAUNCH = randomUUID()
+    else delete env.MUNNI_CODEX_LAUNCH
+    // Launchers such as Codex disable color for their own output. Each new
+    // interactive PTY should start in truecolor and honor its shell's settings.
     if (quick) env.MUNNI_QUICK_SESSION = '1'
     else delete env.MUNNI_QUICK_SESSION
+    delete env.NO_COLOR
     // A server can outlive the agent or pane that started it. A new terminal
     // must not claim the launcher's conversation when resolving its caller.
     delete env.CODEX_THREAD_ID
@@ -304,7 +389,7 @@ export class SessionManager {
     const screen = new Screen(true)
     let pty: IPty
     try {
-      pty = spawn(shell, loginArgs(restoring?.agent ?? quick?.resume, worker, quick?.start), { name: 'xterm-256color', cwd, cols, rows, env })
+      pty = spawn(shell, loginArgs(env, restoring?.agent ?? quick?.resume, worker, quick?.start), { name: 'xterm-256color', cwd, cols, rows, env })
     } catch (error) {
       screen.dispose()
       throw error
@@ -319,6 +404,11 @@ export class SessionManager {
       if (!foregroundAgent(pty)) this.emit({ event: 'shell.state', sessionId: id, paneId, name: info.name, state })
     })
     const session: Session = { info, pty, screen, shellActivity, agentVersion: 0, sequence: 0, chunks: [], bytes: 0 }
+    session.launcher = env.MUNNI_CODEX_LAUNCH
+    const resume = restoring?.agent ?? quick?.resume
+    if (worker) session.launch = { purpose: 'worker', worker }
+    else if (quick?.start === 'codex') session.launch = { purpose: 'quick' }
+    else if (resume?.provider === 'codex') session.launch = { purpose: 'restore', resume: resume.conversationId }
     session.worker = !!worker
     session.quickStart = quick?.start
     session.quickResume = quick?.resume
@@ -331,7 +421,7 @@ export class SessionManager {
     const onStatus = (status: ProgramStatus, app: string, kind?: WaitKind) => {
       // The first report can arrive before the first foreground poll. Never
       // let arbitrary terminal output establish an agent's identity.
-      const agent = foregroundAgent(pty)
+      const agent = this.foreground(id)
       const provider = app === 'claude-code' ? 'claude' : app
       if (!agent || (provider && provider !== agent)) return
       if (agent !== session.agent) {
@@ -431,7 +521,7 @@ export class SessionManager {
   quickState(id: string, provider: AgentIdentity['provider']) {
     const session = this.get(id)
     const { info, screen, activity } = session
-    if ((!info.quick && provider !== 'codex') || this.foreground(id) !== provider || session.agent !== provider || !activity ||
+    if (session.managed?.suspended || (!info.quick && provider !== 'codex') || this.foreground(id) !== provider || session.agent !== provider || !activity ||
         session.restoring || session.quickResume || info.cols * info.rows > 50000) return 'unavailable'
     const frame = screen.frame()
     const cue = titleCue(provider, screen.title()) ?? screenCue(frame, 'composer')
@@ -445,6 +535,7 @@ export class SessionManager {
   sendReview(id: string, taskId: string, prompt: string, recipient: 'main' | 'worker' = 'main', implementation = false) {
     const session = this.get(id)
     const agent = this.foreground(id)
+    if (session.managed?.suspended) throw new Error('Reopen the selected Codex conversation to verify this terminal.')
     if (session.info.taskId !== taskId || !agent || session.agent !== agent) {
       throw new Error(`Select a live ${recipient} Codex or Claude terminal for this workspace.`)
     }
@@ -481,7 +572,7 @@ export class SessionManager {
     const { info, screen } = session
     this.refreshAgents(info.id)
     const { agent, activity } = session
-    if (!agent || !activity || session.restoring || session.draftInput || session.composing?.size ||
+    if (session.managed?.suspended || !agent || !activity || session.restoring || session.draftInput || session.composing?.size ||
         info.cols * info.rows > 50000) return
     if (activity.settling) return 'settling'
     // Even a reported idle state doesn't prove that it is safe to paste text.
@@ -512,6 +603,8 @@ export class SessionManager {
     const cue = entered && session.info.cols * session.info.rows <= 50000 ? screenCue(session.screen.frame()) : undefined
     const submitted = entered && session.activity?.state !== 'waiting' && cue !== 'waiting' &&
       (!session.firstInput || (cue === 'ready' && (!!session.draftInput || data.length > 1)))
+    if (typed && session.managed?.active && !session.managed.suspended &&
+        session.managed.switching.input(data, () => session.screen.frame())) this.suspendCodex(id)
     const retry = typed && session.codexResume?.userInput(data, session.sequence)
     session.pty.write(data)
     if (session.agent) {

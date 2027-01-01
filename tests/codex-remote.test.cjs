@@ -1,0 +1,147 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
+const { once } = require('node:events')
+const { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = require('node:fs')
+const { createServer } = require('node:http')
+const { delimiter, join } = require('node:path')
+const { setTimeout: delay } = require('node:timers/promises')
+const { spawn } = require('node-pty')
+const { CodexRuntime } = require('../dist/runtime/server/codex-runtime')
+const { remoteArgs } = require('../dist/runtime/cli/codex')
+const { codexThreadParams, injectContext } = require('../dist/runtime/server/service')
+const { skillCatalog } = require('../dist/runtime/cli/skills')
+const { Screen } = require('../dist/runtime/runtime/screen')
+
+// This check requires an installed 0.180.0 CLI. Never use the developer's
+// account, config, runtime or provider. Only the two fixed commands below
+// can be returned by the loopback Responses fixture.
+test('u-remote: an empty thread accepts the TUI and broadcasts the same approval', {
+  skip: !process.argv.includes('--live'),
+  timeout: 35000,
+}, async t => {
+  const root = realpathSync(mkdtempSync('/tmp/mc-'))
+  const cwd = join(root, 'work')
+  mkdirSync(cwd)
+  const previous = process.env.MUNNI_RUNTIME_DIR
+  process.env.MUNNI_RUNTIME_DIR = root
+  let tui, provider
+  const runtime = new CodexRuntime()
+  const screen = new Screen(true)
+  const exited = Promise.withResolvers()
+  t.after(async () => {
+    if (tui) {
+      tui.kill()
+      await exited.promise
+    }
+    await runtime.stop()
+    screen.dispose()
+    provider?.close()
+    provider?.closeAllConnections()
+    if (previous === undefined) delete process.env.MUNNI_RUNTIME_DIR
+    else process.env.MUNNI_RUNTIME_DIR = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+  mkdirSync(join(root, 'tmp'))
+  const env = { HOME: root, CODEX_HOME: root, TMPDIR: join(root, 'tmp'), PATH: process.env.PATH, SHELL: '/bin/sh',
+    TERM: 'xterm-256color', LANG: 'en_US.UTF-8', NO_PROXY: '127.0.0.1,localhost',
+    HTTPS_PROXY: 'http://127.0.0.1:1', HTTP_PROXY: 'http://127.0.0.1:1' }
+  const executable = env.PATH.split(delimiter).map(dir => join(dir, 'codex'))
+    .find(file => existsSync(file) && !existsSync(join(file, '..', 'zsh/.zshenv')))
+  const version = execFileSync(executable, ['--version'], { cwd, env, encoding: 'utf8' }).trim()
+  console.log(version)
+  assert.match(version, /\b0\.180\.0$/)
+  let skills
+  let calls = 0
+  let shell
+  provider = createServer(async (req, res) => {
+    if (!req.url.endsWith('/responses')) return res.writeHead(404).end()
+    let body = ''
+    for await (const part of req) body += part
+    const { input, tools } = JSON.parse(body)
+    const tool = input.find(item => item.type === 'function_call_output' && item.call_id === 'call1')
+    if (tool) shell = tool.output
+    const main = tools?.some(item => item.name === 'exec_command')
+    if (main) skills ??= JSON.stringify(input).split('You are running in a verified Munni terminal.').length - 1
+    const step = main && !input.some(item => item.call_id === 'call2') ? tool ? 2 : 1 : 3
+    const response = { id: 'r' + ++calls, status: 'in_progress', output: [] }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    const send = data => res.write('data: ' + JSON.stringify(data) + '\n\n')
+    send({ type: 'response.created', response })
+    if (step <= 2) {
+      const args = step === 1
+        ? { cmd: 'printf "%s/%s/%s" "$MUNNI_SESSION_ID" "$MUNNI_PANE_ID" "$CODEX_THREAD_ID"' }
+        : { cmd: 'echo munni-remote-probe', sandbox_permissions: 'require_escalated', justification: 'Allow munni-remote-probe?' }
+      const item = { type: 'function_call', id: 'fc' + step, name: 'exec_command', call_id: 'call' + step, arguments: JSON.stringify(args) }
+      send({ type: 'response.output_item.done', output_index: 0, item })
+    }
+    send({ type: 'response.completed', response: { ...response, status: 'completed' } })
+    res.end()
+  })
+  provider.listen(0, '127.0.0.1')
+  await once(provider, 'listening')
+  writeFileSync(join(root, 'config.toml'), [
+    'model="gpt-5.4"', 'model_provider="fixture"', 'check_for_update_on_startup=false',
+    'approval_policy="on-request"', 'sandbox_mode="workspace-write"', 'analytics.enabled=false',
+    'features.memories=false', 'features.apps=false', 'features.plugins=false',
+    '[projects."' + cwd + '"]', 'trust_level="trusted"', '[model_providers.fixture]',
+    'name="fixture"', 'wire_api="responses"', 'base_url="http://127.0.0.1:' + provider.address().port + '/v1"',
+  ].join('\n'))
+  screen.resize(130, 45, 8, 16)
+  const member = runtime.start('s', { executable, cwd, env })
+  const events = []
+  runtime.subscribe(member, event => events.push(event))
+  const remote = await member.ready
+  const extra = join(root, 'extra')
+  mkdirSync(extra)
+  const params = codexThreadParams({ cwd, mode: 'start', sessionId: 's', paneId: 'p', roots: [extra],
+    model: 'gpt-5.4', effort: 'medium', approval: 'on-request', sandbox: 'workspace-write' }, 'tab', 'task')
+  const opened = await runtime.openThread(member, 'thread/start', params)
+  assert.equal(opened.cwd, cwd)
+  assert.ok(opened.runtimeWorkspaceRoots.includes(extra))
+  assert.ok(opened.sandbox.writableRoots.includes(extra), 'additional writable root is active')
+  assert.equal(opened.model, params.model)
+  assert.equal(opened.reasoningEffort, 'medium')
+  assert.equal(opened.approvalPolicy, 'on-request')
+  assert.equal(opened.thread.turns.length, 0)
+  const id = member.threadId
+  await injectContext(runtime, member, skillCatalog())
+  assert.ok(existsSync(opened.thread.path))
+  tui = spawn(executable, remoteArgs(remote, id, []), { cwd, env, cols: 130, rows: 45 })
+  let closed = false
+  tui.onExit(() => { closed = true; exited.resolve() })
+  tui.onData(data => {
+    const reply = screen.write(data)
+    if (reply) tui.write(reply)
+  })
+  const page = () => screen.frame().lines.map(row => row.map(run => run.text).join('').trimEnd()).join('\n')
+  async function waitFor(check, stage) {
+    for (let i = 0; i < 160; i++) {
+      if (check(page())) return
+      if (closed) break
+      await delay(45)
+    }
+    assert.fail(stage + ' (provider calls ' + calls + ', TUI closed ' + closed + ')' +
+      ' events ' + events.slice(-12).map(e => e.method).join(', '))
+  }
+  await waitFor(text => /›|❯/.test(text), 'composer')
+  tui.write('/status')
+  await delay(180)
+  tui.write('\r')
+  await waitFor(text => text.includes('Session status') && text.includes(remote), 'remote socket')
+  tui.write('\x1b[C\x1b[C')
+  await waitFor(text => text.replace(/\s/g, '').includes(id), 'pre-turn thread ID')
+  tui.write('\x1b')
+  await delay(250)
+  assert.equal(calls, 0)
+  console.log('TUI and Munni agree before turn 1')
+  await runtime.request(member, 'turn/start', { input: [{ type: 'text', text: 'probe' }] })
+  const approval = () => events.find(e => e.method === 'item/commandExecution/requestApproval')
+  await waitFor(text => approval() && text.includes('munni-remote-probe') && /yes|approve/i.test(text), 'approval')
+  assert.equal(approval().params.threadId, id)
+  assert.match(approval().params.command, /munni-remote-probe/)
+  assert.equal(skills, 1, 'Munni developer context arrives exactly once')
+  assert.ok(shell?.includes('s/p/' + id), 'shell IDs match the subscribed thread')
+  console.log('shell IDs verified and same approval visible on both clients')
+  await runtime.respond(member, approval(), { decision: 'decline' })
+})

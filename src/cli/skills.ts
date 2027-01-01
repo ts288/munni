@@ -18,6 +18,10 @@ function readSkill(name: string) {
   if (description && body) return { name, file, description, body }
 }
 
+export function restoredContext(taskId: string) {
+  return `Munni restored Task ${taskId}. Before resuming assigned work, check munni context show ${taskId} --json for current decisions, plan revision, dependencies and tests. Verify the working directory before editing. Restoring a Task does not authorize work.`
+}
+
 export function skillCatalog() {
   if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return
   const entries = []

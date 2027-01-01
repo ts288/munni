@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import type { AgentIdentity, AgentResume, AgentStart, PairRequest, PaneLink } from '../shared/types'
 import { ConversationStore, conversationKey } from '../runtime/conversation-store'
+import type { CodexRuntime, CodexSession } from './codex-runtime'
 import type { Layout } from './layout'
 import type { RestoreTarget, SavedAgent } from '../runtime/layout-store'
 import type { SessionManager } from './session-manager'
@@ -12,6 +13,7 @@ type LiveAgent = SavedAgent & { sessionId: string }
 // A live caller is tied to a running PTY. Its saved Task belongs to the
 // conversation and survives the loss of both the PTY and the workspace.
 export class AgentLinks {
+  private readonly leases = new WeakMap<LiveAgent, CodexSession>()
   private readonly bound = new Map<string, LiveAgent>()
   // The agent can exit to the shell between two /resume calls. Retain only
   // ownership of the displayed Task, never the ability to act as that caller.
@@ -19,12 +21,33 @@ export class AgentLinks {
   private readonly pending = new Map<string, { agent: AgentIdentity; request: PairRequest }>()
 
   constructor(private sessions: SessionManager, private layout: Layout, private tasks: TaskStore,
-    private store: ConversationStore, private changed: () => void) {}
+    private store: ConversationStore, private changed: () => void, private codex?: CodexRuntime) {}
+
+  private owns(agent: AgentIdentity, sessionId: string) {
+    if (!this.sessions.managedCodex(sessionId)) return true
+    const member = this.codex?.session(sessionId)
+    return !!member && !this.sessions.codexSuspended(sessionId) && agent.provider === 'codex' &&
+      member.threadId === agent.conversationId && this.codex?.owner(agent.conversationId) === member
+  }
+
+  // Only the lease that opened this exact thread can establish a managed
+  // binding. Neither a hook nor a manually supplied ID may switch it.
+  fromRuntime(member: CodexSession, agent: AgentStart) {
+    if (!this.codex || this.codex.session(agent.sessionId) !== member || !this.owns(agent, agent.sessionId) ||
+        !this.sessions.managedCodex(agent.sessionId)) throw new Error('Codex launch no longer owns this terminal.')
+    const result = this.connect(agent)
+    if (result?.status === 'conflict') throw new Error('Resume this conversation in a free terminal.')
+    if (this.lookup(agent)?.sessionId !== member.sessionId) throw new Error('Codex terminal could not be verified.')
+    this.store.rememberGroup(agent.conversationId, member.groupId)
+    return result
+  }
 
   prune() {
     let unbound = false
     for (const [id, link] of this.bound) {
-      if (this.sessions.foreground(link.sessionId) !== link.provider) {
+      const member = this.leases.get(link)
+      if ((member && this.codex?.session(link.sessionId) !== member) ||
+          this.sessions.foreground(link.sessionId) !== link.provider || !this.owns(link, link.sessionId)) {
         this.bound.delete(id)
         unbound = true
       }
@@ -128,7 +151,7 @@ export class AgentLinks {
     if (existing && existing.sessionId !== sessionId && this.layout.current(existing.sessionId).tabId) {
       throw new Error('This conversation is already paired with a different live terminal.')
     }
-    if (this.sessions.foreground(sessionId) !== agent.provider || this.sessions.info(sessionId).paneId !== paneId) {
+    if (!this.owns(agent, sessionId) || this.sessions.foreground(sessionId) !== agent.provider || this.sessions.info(sessionId).paneId !== paneId) {
       throw new Error('Select the terminal running the matching agent.')
     }
   }
@@ -141,7 +164,11 @@ export class AgentLinks {
     const cwd = typeof agent.cwd === 'string' && isAbsolute(agent.cwd) ? agent.cwd : undefined
     const transcriptPath = agent.provider === 'claude' && this.sessions.info(sessionId).quick && typeof agent.transcriptPath === 'string' &&
       isAbsolute(agent.transcriptPath) ? agent.transcriptPath : undefined
-    this.bound.set(id, { sessionId, provider: agent.provider, conversationId: agent.conversationId, cwd, transcriptPath })
+    // Keep the lease out of enumerable identity fields returned to callers.
+    const live: LiveAgent = { sessionId, provider: agent.provider, conversationId: agent.conversationId, cwd, transcriptPath }
+    const member = this.codex?.session(sessionId)
+    if (member) this.leases.set(live, member)
+    this.bound.set(id, live)
     this.pending.delete(id)
     this.changed()
   }
@@ -151,6 +178,10 @@ export class AgentLinks {
   caller(sessionId: string, link?: Pick<PaneLink, 'paneId' | 'agent'>, target?: string | null) {
     this.prune()
     const current = this.current(sessionId)
+    if (!current && this.sessions.managedCodex(sessionId)) {
+      if (link) throw new Error('The active Codex conversation has not been verified.')
+      return
+    }
     if (link?.agent) {
       this.verify(link.agent, sessionId, link.paneId)
       if (current && conversationKey(current) !== conversationKey(link.agent)) {
@@ -187,6 +218,13 @@ export class AgentLinks {
   }
 
   fromHook(agent: AgentStart): AgentResume | undefined {
+    if (this.sessions.managedCodex(agent.sessionId) ||
+        (agent.provider === 'codex' && this.codex?.owner(agent.conversationId)))
+      throw new Error('Managed Codex conversations use the verified launch connection.')
+    return this.connect(agent)
+  }
+
+  private connect(agent: AgentStart): AgentResume | undefined {
     const { sessionId, paneId } = agent
     this.verify(agent, sessionId, paneId)
     const target = this.restoring(sessionId)

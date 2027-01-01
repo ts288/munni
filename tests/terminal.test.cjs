@@ -151,6 +151,28 @@ test('reattachment restores a long-running full-screen UI after the raw output l
   assert.deepEqual(shell.writes, ['\x1b[200~ok\x1b[201~'])
 })
 
+test('new shells and resumed Codex sessions ignore the launcher’s NO_COLOR setting', async t => {
+  const { dir, shells, restart } = fixture(t)
+  const original = process.env.NO_COLOR
+  t.after(() => {
+    if (original === undefined) delete process.env.NO_COLOR
+    else process.env.NO_COLOR = original
+  })
+  process.env.NO_COLOR = '1'
+  const task = await request('task.create', { title: 'Colors', projectId: dir })
+  const pane = await request('tab.create', { taskId: task.id })
+  shells[0].process = 'codex'
+  await hook(pane, 'codex', 'color-test', 'startup')
+  restart()
+  assert.match(shells[1].args.at(-1), /codex --no-daemon resume/)
+  for (const { options: { env } } of shells) {
+    assert.equal(Object.hasOwn(env, 'NO_COLOR'), false)
+    assert.equal(env.COLORTERM, 'truecolor')
+    assert.equal(env.TERM, 'xterm-256color')
+  }
+  assert.equal(process.env.NO_COLOR, '1')
+})
+
 test('server restart preserves layout but fresh shells without conversation IDs have no active Task', async t => {
   const { dir, shells, restart } = fixture(t)
   const subdir = join(dir, 'api')

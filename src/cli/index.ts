@@ -11,6 +11,7 @@ import { taskCommand } from './task'
 
 async function main(args: string[]) {
   const [group, command, ...rest] = args
+  if (group === '_codex' && command) return (await import('./codex.js')).launchCodex(command, rest)
   if (group === 'commit') return commitCommand(command, rest)
   if (group === 'request') return requestCommand(command, rest)
   if (group === 'inbox') return inboxCommand(command, rest)

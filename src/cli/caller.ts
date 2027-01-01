@@ -26,7 +26,13 @@ export async function currentPane(): Promise<CurrentPane> {
   const { MUNNI_SESSION_ID: sessionId, MUNNI_PANE_ID: paneId } = process.env
   let pane: CurrentPane | null = null
   const agent = agentIdentity()
-  if (sessionId) pane = await request('pane.current', { sessionId, agent })
+  const groupId = process.env.MUNNI_CODEX_GROUP
+  if (groupId) {
+    if (agent?.provider !== 'codex') throw new UsageError('Missing managed Codex identity.')
+    pane = await request('agent.lookup', { ...agent, groupId })
+    if (!pane || (sessionId && pane.sessionId !== sessionId))
+      throw new UsageError('Codex conversation does not match this terminal.')
+  } else if (sessionId) pane = await request('pane.current', { sessionId, agent })
   else if (paneId) {
     const match = (await request('pane.list', {})).find(p => p.paneId === paneId)
     if (match) pane = await request('pane.current', { sessionId: match.sessionId, agent })

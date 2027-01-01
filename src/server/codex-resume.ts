@@ -61,3 +61,40 @@ export class CodexResume {
       .finally(() => { this.checking = false })
   }
 }
+
+// A shared server doesn't identify which TUI requested an in-app switch.
+// Losing eligibility is safe. PTY text must never select the next thread.
+export class CodexSwitch {
+  private prefix: string | undefined = ''
+  private hasArgument = false
+  private readonly commands = ['/resume', '/fork', '/new', '/clear']
+
+  input(data: string, frame: () => TerminalFrame) {
+    const text = data.replace(/\x1b\[20[01]~/g, '')
+    for (const key of text) {
+      if (key === '\x03' || key === '\x15') {
+        this.prefix = ''
+        this.hasArgument = false
+      } else if (key === '\x7f' || key === '\b') {
+        if (!this.hasArgument) this.prefix = this.prefix?.slice(0, -1)
+      } else if (key === '\r' || key === '\n') {
+        const typed = this.commands.includes(this.prefix ?? '')
+        this.prefix = ''
+        this.hasArgument = false
+        if (typed) return true
+        const rows = frame().lines
+        const composer = rows.findLast(row => /^\s*[›❯]/u.test(row.map(run => run.text).join('')))
+        if (composer && /^\s*[›❯]\s*\/(?:resume|fork|new|clear)(?:\s|$)/u.test(composer.map(run => run.text).join('')))
+          return true
+      } else if (this.prefix !== undefined && !this.hasArgument) {
+        if (key === ' ' && this.commands.includes(this.prefix)) {
+          this.hasArgument = true
+          continue
+        }
+        const next = this.prefix + key
+        this.prefix = this.commands.some(command => command.startsWith(next)) ? next : undefined
+      }
+    }
+    return false
+  }
+}

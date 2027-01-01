@@ -21,6 +21,16 @@ export class ConversationStore {
   private entries = new Map<string, SavedLink>()
   private loadError?: Error
 
+  // Runtime associations are process-local. Never write a socket, PTY or
+  // launch credential to the durable conversation index.
+  private readonly groups = new Map<string, string>()
+
+  codexGroup(id: string) { return this.groups.get(id) }
+
+  rememberGroup(id: string, group: string) {
+    this.groups.set(id, group)
+  }
+
   constructor(directory: string) {
     this.file = join(directory, 'conversation-links.json')
     this.deliveryFile = join(directory, 'codex-instructions.json')
@@ -44,7 +54,7 @@ export class ConversationStore {
 
   // Bound the receipt cache and retain only opaque hashes, even for unlinked
   // sessions. A cache failure can repeat instructions but cannot break a bind.
-  includeSkills(agent: AgentIdentity, hash: string, reset: boolean) {
+  needsSkills(agent: AgentIdentity, hash: string) {
     if (!/^[a-f0-9]{64}$/.test(hash)) return false
     const key = createHash('sha256').update(conversationKey(agent)).digest('hex')
     if (!this.deliveries) {
@@ -57,10 +67,17 @@ export class ConversationStore {
         }
       } catch { /* first use or unavailable cache */ }
     }
-    if (this.deliveries.get(key) === hash) return reset
-    this.deliveries.set(key, hash)
-    if (this.deliveries.size > 2048) this.deliveries.delete(this.deliveries.keys().next().value!)
-    try { writeJson(this.deliveryFile, Object.fromEntries(this.deliveries)) } catch { /* memory only */ }
+    return this.deliveries.get(key) !== hash
+  }
+
+  includeSkills(agent: AgentIdentity, hash: string, reset: boolean) {
+    if (!/^[a-f0-9]{64}$/.test(hash)) return false
+    if (!this.needsSkills(agent, hash)) return reset
+    const key = createHash('sha256').update(conversationKey(agent)).digest('hex')
+    const deliveries = this.deliveries!
+    deliveries.set(key, hash)
+    if (deliveries.size > 2048) deliveries.delete(deliveries.keys().next().value!)
+    try { writeJson(this.deliveryFile, Object.fromEntries(deliveries)) } catch { /* memory only */ }
     return true
   }
 

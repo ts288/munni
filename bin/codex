@@ -1,0 +1,54 @@
+#!/bin/sh
+# Only interactive sessions need the hooks to inherit this pane's identity.
+# Parse a copy of the arguments so quoting, empty arguments and prompts survive.
+interactive_codex() {
+  [ "$TERM_PROGRAM" = munni ] && [ -n "$MUNNI_SESSION_ID" ] && [ -n "$MUNNI_PANE_ID" ] || return 1
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --no-daemon|--remote|--remote=*|--cloud|--help|-h|--version|-V) return 1 ;;
+      --) return 0 ;;
+      -c|--config|--enable|--disable|--remote-auth-token-env|--env|-i|--image|-m|--model|\
+      --local-provider|-p|--profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval)
+        [ "$#" -gt 1 ] || return 1
+        shift ;;
+      -*) ;;
+      agents|exec|e|review|login|logout|mcp|mcp-server|plugin|app-server|remote-control|app|\
+      completion|update|doctor|sandbox|debug|queue|archive|delete|migrate-rollouts|migrate-nfs-db|\
+      unarchive|exec-server|features|help|apply|a|cloud|tcp-tunnel|git-credential|execpolicy|responses-api-proxy) return 1 ;;
+      *) break ;;
+    esac
+    shift
+  done
+  # The interactive subcommands also accept flags after their name or prompt.
+  for arg do
+    case "$arg" in
+      --) break ;;
+      --no-daemon|--remote|--remote=*|--cloud|--help|-h|--version|-V) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+# Find the CLI selected by the current shell (including nvm). Skip every
+# occurrence of this launcher, including symlinks. Keep PATH intact for hooks.
+remaining=$PATH:
+while [ -n "$remaining" ]; do
+  dir=${remaining%%:*}
+  remaining=${remaining#*:}
+  cli=${dir:-.}/codex
+  [ -f "$cli" ] && [ -x "$cli" ] || continue
+  [ "$cli" -ef "$0" ] && continue
+  [ -f "$dir/munni" ] && [ -f "$dir/zsh/.zshenv" ] && continue
+  if interactive_codex "$@"; then
+    # Only a new, opted-in PTY has a launcher capability. Older shells keep
+    # their original local invocation even after a build or app update.
+    if [ -n "$MUNNI_CODEX_LAUNCH" ] && [ -x "$MUNNI_CLI" ]; then
+      exec "$MUNNI_CLI" _codex "$cli" "$@"
+    fi
+    set -- --no-daemon "$@"
+  fi
+  unset MUNNI_CODEX_LAUNCH MUNNI_CODEX_PURPOSE
+  exec "$cli" "$@"
+done
+echo 'munni: codex executable not found on PATH' >&2
+exit 127
