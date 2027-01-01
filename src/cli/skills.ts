@@ -37,6 +37,7 @@ export function skillCatalog() {
   return [
     'You are running in a verified Munni terminal. These local skills apply only in this Munni session. Read the relevant SKILL.md when needed. Ignore this catalog outside Munni.',
     ...entries,
+    'For workspace session inspection or closure, read munni-session-close before taking action.',
     'For each direct user exchange, including status questions, check the current Task via munni pane current --json. If linked, immediately before replying record it once with munni context turn TASK --question TEXT --answer TEXT. Skip automated messages, delegation, secrets and tool logs. Never import API history.',
     workflow ?? '',
   ].join('\n')

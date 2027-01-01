@@ -26,6 +26,7 @@ import { saveLayout } from '../runtime/layout-store'
 import { PlanRouting, requestDevFix, requestReview, requestRevision, requestImplementation } from './plan-review'
 import { PlanStore } from './plan-store'
 import type { Plan } from '../shared/plan'
+import { SessionClosures } from './session-close'
 import { SessionManager } from './session-manager'
 import { WorkStore } from './work-store'
 import { WorkerReports } from './worker-reports'
@@ -66,6 +67,7 @@ export function createTerminalServer(dataDirectory: string) {
   const clients = new Map<Socket, Set<string>>()
   const layoutViewers = new Set<Socket>()
   let stopping = false
+  let closures: SessionClosures
   let reports: WorkerReports
   let invalidateCompletions: (() => void) | undefined
   const emit = (event: ServerEvent) => {
@@ -100,7 +102,9 @@ export function createTerminalServer(dataDirectory: string) {
   })
   function releaseCodex(id: string, member = codex.session(id)) {
     if (!member) return
-    void codex.release(member)
+    const reviewed = closures?.releasing(id)
+    const released = codex.release(member, reviewed)
+    if (reviewed) reviewed.released = released
     if (!sessions.list().some(s => codex.session(s.id)?.generation === member.generation))
       hookGroups.delete(member.generation)
   }
@@ -146,6 +150,7 @@ export function createTerminalServer(dataDirectory: string) {
   function layoutEvent(event: ServerEvent) {
     if (!stopping) {
       if (event.event === 'session.exited' || event.event === 'session.removed') {
+        closures?.forget(event.sessionId)
         releaseCodex(event.sessionId)
         quick.remove(event.sessionId)
         endRequest(event.sessionId, true)
@@ -291,6 +296,7 @@ export function createTerminalServer(dataDirectory: string) {
     // guard is specific to its reply, separate from free-form chat sends.
     return ['ready', 'running', 'waiting', 'done', 'error'].includes(sessions.quickState(owner.sessionId, 'codex', true))
   })
+  closures = new SessionClosures(layout, sessions, agents, work, interactions, matchesGroup)
   const quick = new QuickChat(sessions, layout, agents, changed, codex, interactions,
     (member, taskId) => routing.completedWorkers(member, taskId))
   reports = new WorkerReports(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), sessions, routing)
@@ -547,6 +553,10 @@ export function createTerminalServer(dataDirectory: string) {
               id: request.id, ok: false, error: error instanceof Error && !(error instanceof CodexAppError)
                 ? error.message : 'Could not open the Codex conversation. Check its original terminal.',
             }))
+          case 'session.inspect':
+            return respond(closures.inspect(request.params.source))
+          case 'session.close':
+            return complete(closures.close(request.params))
           case 'session.list':
             agents.prune()
             return respond(sessions.list().map(session => {

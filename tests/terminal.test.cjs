@@ -4480,6 +4480,244 @@ async function boundary(t) {
   return { a, b, ...fixture }
 }
 
+test('reviewed close binds the caller, ignores later tabs, and never grants general control', async t => {
+  const { a, b, dir } = await boundary(t)
+  // These are fixture-only PTYs with synthetic PIDs.
+  t.mock.method(SessionManager.prototype, 'terminate', ({ pty }) => { setImmediate(() => pty.exit({ signal: 9 })) })
+  const source = a.main.source
+  const inspect = () => cliRequest('session.inspect', { source })
+  const close = (review, ...sessionIds) => cliRequest('session.close', { source, review, sessionIds })
+  const split = await request('pane.split', { target: { paneId: a.pane.paneId }, direction: 'down', cwd: dir })
+  const elsewhere = await request('tab.create', { cwd: dir })
+  await assert.rejects(cliRequest('session.inspect', { source: { ...source, groupId: 'wrong' } }))
+  await assert.rejects(cliRequest('session.inspect', { source: { ...source, agent: b.main.agent } }))
+  b.worker.turn('inProgress')
+  b.worker.event('item/commandExecution/requestApproval', { turnId: 'shared', itemId: 'c', command: 'pwd' }, 7)
+  const list = await inspect()
+  assert.equal(list.caller, source.sessionId)
+  assert.deepEqual(list.candidates.map(s => s.sessionId).sort(),
+    [a.worker.sessionId, b.main.sessionId, b.worker.sessionId, split.sessionId].sort())
+  assert.ok(list.candidates.find(s => s.sessionId === split.sessionId).split)
+  assert.equal(list.candidates.find(s => s.sessionId === split.sessionId).role, 'terminal')
+  assert.match(list.candidates.find(s => s.sessionId === b.worker.sessionId).warnings.join(), /승인/)
+  assert.match(list.candidates.find(s => s.sessionId === b.main.sessionId).warnings.join(), /작업자/)
+  for (const invalid of [source.sessionId, elsewhere.sessionId, split.sessionId, '1']) {
+    await assert.rejects(close((await inspect()).review, split.sessionId, invalid), /Selection/)
+  }
+  const review = (await inspect()).review
+  const late = await request('tab.addPage', { tabId: a.pane.tabId, cwd: dir })
+  const control = { source, fromSessionId: source.sessionId, sessionId: b.worker.sessionId }
+  for (const method of ['session.write', 'session.read', 'session.kill'])
+    await assert.rejects(cliRequest(method, { ...control, data: 'x' }), /assigned workers/)
+  const result = await close(review, split.sessionId, b.worker.sessionId, b.main.sessionId)
+  assert.deepEqual(result.closed, [split.sessionId, b.worker.sessionId, b.main.sessionId])
+  assert.deepEqual(result.retained.sort(), [a.main.sessionId, a.worker.sessionId, late.sessionId].sort())
+  assert.ok((await request('session.list')).some(s => s.id === elsewhere.sessionId))
+  assert.equal((await request('plan.show', { taskId: b.target.taskId })).id, b.target.planId)
+  await assert.rejects(close(review, a.worker.sessionId), /expired/)
+})
+
+test('reviewed close rechecks foreground jobs, shell prompts and drafts without exposing text', async t => {
+  const { dir, shells } = fixture(t)
+  t.mock.method(SessionManager.prototype, 'terminate', ({ pty }) => { setImmediate(() => pty.exit({ signal: 9 })) })
+  const pane = await request('tab.create', { cwd: dir })
+  const { sessionId } = await request('tab.addPage', { tabId: pane.tabId, cwd: dir })
+  const agent = { provider: 'codex', conversationId: 'reviewer' }
+  shells[0].process = 'codex'
+  await request('agent.bind', { ...pane, ...agent, source: 'startup' })
+  const source = { ...pane, agent }
+  const inspect = () => cliRequest('session.inspect', { source })
+  const close = ({ review }) => cliRequest('session.close', { source, review, sessionIds: [sessionId] })
+  const shell = shells[1]
+  shell.process = shell.options.env.SHELL
+  const idle = await inspect()
+  shell.process = 'sleep'
+  await assert.rejects(close(idle), /changed/)
+  const busy = await inspect()
+  assert.ok(busy.candidates[0].warnings.includes('작업 중'))
+  shell.process = shell.options.env.SHELL
+  shell.output('\x1b]133;C\x07private output [y/n]')
+  const waiting = await inspect()
+  assert.match(waiting.candidates[0].warnings.join(), /입력 대기/)
+  assert.doesNotMatch(JSON.stringify(waiting), /private output/)
+  shell.output('\x1b]133;D\x07')
+  const ready = await inspect()
+  await request('session.write', { sessionId, data: 'private draft' })
+  await assert.rejects(close(ready), /changed/)
+  const typing = await inspect()
+  assert.match(typing.candidates[0].warnings.join(), /입력 중/)
+  assert.doesNotMatch(JSON.stringify(typing), /private draft/)
+})
+
+test('reviewed close rejects a replacement turn, unfinished composition and agent draft', async t => {
+  const { a, desktop } = await boundary(t)
+  t.mock.method(SessionManager.prototype, 'terminate', ({ pty }) => { setImmediate(() => pty.exit({ signal: 9 })) })
+  const source = a.main.source
+  const { sessionId } = a.worker
+  const inspect = () => cliRequest('session.inspect', { source })
+  const close = ({ review }) => cliRequest('session.close', { source, review, sessionIds: [sessionId] })
+  a.worker.turn('inProgress')
+  const first = await inspect()
+  a.worker.turn('completed')
+  a.worker.turn('inProgress', 'next')
+  await assert.rejects(close(first), /changed/)
+  a.worker.turn('completed', 'next')
+  await desktop.request('session.attach', { sessionId })
+  const idle = await inspect()
+  await desktop.request('session.composition', { sessionId, active: true })
+  await assert.rejects(close(idle), /changed/)
+  const composing = await inspect()
+  assert.match(composing.candidates.find(s => s.sessionId === sessionId).warnings.join(), /입력 중/)
+  await desktop.request('session.composition', { sessionId, active: false })
+  const ready = await inspect()
+  await desktop.request('session.write', { sessionId, data: 'unsubmitted draft' })
+  await assert.rejects(close(ready), /changed/)
+  const draft = await inspect()
+  assert.doesNotMatch(JSON.stringify(draft), /unsubmitted draft/)
+  await desktop.request('session.write', { sessionId, data: ' continued' })
+  await assert.rejects(close(draft), /changed/)
+})
+
+test('reviewed close limits requests to their terminal and notices a replacement approval', async t => {
+  const { dir, shells } = fixture(t)
+  t.mock.method(SessionManager.prototype, 'terminate', ({ pty }) => { setImmediate(() => pty.exit({ signal: 9 })) })
+  const { id: taskId } = await request('task.create', { title: 'Shared', projectId: dir })
+  const pane = await request('tab.create', { cwd: dir })
+  const target = await request('pane.split', { target: { paneId: pane.paneId }, direction: 'right', taskId, cwd: dir })
+  const other = await request('tab.create', { taskId, cwd: dir })
+  const agent = { provider: 'codex', conversationId: 'reviewer' }
+  shells[0].process = 'codex'
+  await request('agent.bind', { ...pane, ...agent, source: 'startup' })
+  const source = { ...pane, agent }
+  const inspect = () => cliRequest('session.inspect', { source })
+  const approval = { taskId, kind: 'approval', summary: 'Ready?' }
+  await request('work.add', { ...approval, sessionId: other.sessionId })
+  assert.doesNotMatch((await inspect()).candidates[0].warnings.join(), /승인/)
+  const first = await request('work.add', { ...approval, sessionId: target.sessionId })
+  const { candidates, review } = await inspect()
+  assert.match(candidates[0].warnings.join(), /승인 요청 미해결/)
+  await request('work.add', { taskId, kind: 'resolution', resolves: first.seq, summary: 'Yes' })
+  await request('work.add', { ...approval, sessionId: target.sessionId })
+  await assert.rejects(cliRequest('session.close', { source, review, sessionIds: [target.sessionId] }), /changed/)
+})
+
+test('reviewed close invalidates an approval list even if its first prompt is unchanged', async t => {
+  const { a } = await boundary(t)
+  t.mock.method(SessionManager.prototype, 'terminate', () => {})
+  a.worker.turn('inProgress')
+  const ask = id => a.worker.event('item/commandExecution/requestApproval',
+    { turnId: 'shared', itemId: 'cmd-' + id, command: 'pwd' }, id)
+  const source = a.main.source
+  ask(1)
+  const { review } = await cliRequest('session.inspect', { source })
+  ask(2)
+  await assert.rejects(cliRequest('session.close', { source, review, sessionIds: [a.worker.sessionId] }), /changed/)
+  assert.equal((await request('session.list')).length, 4)
+})
+
+test('reviewed close cancels the entire selection when a selected terminal changes', async t => {
+  const { a, b } = await boundary(t)
+  const source = a.main.source
+  const { review } = await cliRequest('session.inspect', { source })
+  await request('session.rename', { sessionId: b.main.sessionId, name: 'changed' })
+  await assert.rejects(cliRequest('session.close', {
+    source, review, sessionIds: [a.worker.sessionId, b.main.sessionId],
+  }), /changed/)
+  assert.equal((await request('session.list')).length, 4)
+})
+
+test('reviewed close removes a completed main but keeps its plan, results and activity on restart', async t => {
+  const { dir, shells, restart } = fixture(t)
+  t.mock.method(SessionManager.prototype, 'terminate', ({ pty }) => { setImmediate(() => pty.exit({ signal: 9 })) })
+  const { id: taskId, revision } = await request('task.create', { title: 'Done', projectId: dir })
+  const pane = await request('tab.create', { cwd: dir })
+  const main = await request('pane.split', { target: { paneId: pane.paneId }, taskId, direction: 'down', cwd: dir })
+  const agent = { provider: 'codex', conversationId: 'reviewer' }
+  shells[0].process = 'codex'
+  await request('agent.bind', { ...pane, ...agent, source: 'startup' })
+  const source = { ...pane, agent }
+  const draft = await request('plan.update', { taskId, plan: {
+    goal: 'Review', approach: 'Keep results', phases: [], prs: [],
+    tests: [{ id: 'test', name: 'Unit', level: 'unit', type: 'unit', given: 'a', when: 'b', then: 'c', purpose: 'test' }],
+  } })
+  const plan = await request('plan.confirm', { taskId, revision: draft.revision })
+  const show = () => request('work.show', { taskId })
+  await request('test.record', { planTaskId: taskId, testId: 'test', revision: plan.revision, source: 'command',
+    command: ['test'], exitCode: 0, status: 'passed', cwd: dir, since: (await show()).cursor })
+  await request('task.update', { taskId, revision, patch: { status: 'completed' } })
+  const { review, candidates } = await cliRequest('session.inspect', { source })
+  assert.equal(candidates[0].status, 'completed')
+  assert.equal(candidates[0].role, 'main')
+  const closed = await cliRequest('session.close', { source, review, sessionIds: [main.sessionId] })
+  assert.deepEqual(closed.closed, [main.sessionId])
+  restart()
+  assert.equal((await request('plan.show', { taskId })).id, plan.id)
+  assert.equal((await show()).checks[0].status, 'passed')
+  assert.ok((await show()).events.some(event => event.kind === 'test'))
+})
+
+test('reviewed close reports a partial error separately from excluded and closed sessions', async t => {
+  const { a, b } = await boundary(t)
+  t.mock.method(SessionManager.prototype, 'terminate', ({ pty }) => { setImmediate(() => pty.exit({ signal: 9 })) })
+  const { Layout } = require('../dist/runtime/server/layout')
+  const kill = Layout.prototype.killSession
+  t.mock.method(Layout.prototype, 'killSession', function (id) {
+    if (id === b.worker.sessionId) throw new Error('fixture failure')
+    kill.call(this, id)
+  })
+  const source = a.main.source
+  const { review } = await cliRequest('session.inspect', { source })
+  const result = await cliRequest('session.close', { source, review, sessionIds: [b.worker.sessionId, a.worker.sessionId] })
+  assert.deepEqual(result.closed, [a.worker.sessionId])
+  assert.deepEqual(result.failed.map(r => r.sessionId), [b.worker.sessionId])
+  assert.deepEqual(result.retained.sort(), [source.sessionId, b.main.sessionId].sort())
+})
+
+test('reviewed close waits for PTY exit and interrupts only the reviewed turn on a shared server', async t => {
+  const { a, b, calls } = await boundary(t)
+  const started = Promise.withResolvers()
+  t.mock.method(SessionManager.prototype, 'terminate', () => { started.resolve() })
+  a.worker.turn('inProgress', 'same-id')
+  a.main.turn('inProgress', 'same-id')
+  b.worker.turn('inProgress', 'same-id')
+  const source = a.main.source
+  const { review } = await cliRequest('session.inspect', { source })
+  const sessionIds = [a.worker.sessionId]
+  let responded = false
+  const closing = cliRequest('session.close', { source, review, sessionIds }).then(result => {
+    responded = true
+    return result
+  })
+  await started.promise
+  const late = await request('tab.addPage', { tabId: a.pane.tabId, cwd: a.main.shell.options.cwd })
+  await delay(15)
+  assert.equal(responded, false)
+  a.worker.shell.exit({ signal: 9 })
+  const result = await closing
+  assert.deepEqual(result.closed, sessionIds)
+  assert.deepEqual(calls.filter(c => c.method === 'turn/interrupt').map(c => c.params),
+    [{ threadId: a.worker.threadId, turnId: 'same-id' }])
+  assert.deepEqual(calls.filter(c => c.method === 'thread/unsubscribe').map(c => c.params.threadId), [a.worker.threadId])
+  assert.deepEqual(result.retained.sort(), [a.main.sessionId, b.main.sessionId, b.worker.sessionId, late.sessionId].sort())
+})
+
+test('reviewed close never reports a removed PTY with unconfirmed exit as closed', async t => {
+  const { dir, shells } = fixture(t)
+  t.mock.method(SessionManager.prototype, 'terminate', () => {})
+  const pane = await request('tab.create', { cwd: dir })
+  const target = await request('tab.addPage', { tabId: pane.tabId, cwd: dir })
+  const agent = { provider: 'codex', conversationId: 'check-exit' }
+  shells[0].process = 'codex'
+  await request('agent.bind', { ...pane, ...agent, source: 'startup' })
+  const source = { ...pane, agent }
+  const { review } = await cliRequest('session.inspect', { source })
+  const result = await cliRequest('session.close', { source, review, sessionIds: [target.sessionId] })
+  assert.deepEqual(result.closed, [])
+  assert.equal(result.failed[0].sessionId, target.sessionId)
+  assert.match(result.failed[0].reason, /exit could not be confirmed/)
+  assert.deepEqual(result.retained, [pane.sessionId])
+})
+
 test('u-boundary: worker reports enter only the owner conversation through the same App Server', { timeout: 15000 }, async t => {
   const { a, b, handlers, desktop, shells, last, dir, texts, events } = await boundary(t)
   const { sessionId } = a.main

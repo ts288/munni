@@ -222,6 +222,7 @@ interface Group {
   generation: number
   taskId?: string
   members: Set<Member>
+  retiring?: Promise<void>
   server: ReturnType<typeof launch>
   early: Map<string, CodexEvent[]>
 }
@@ -417,7 +418,7 @@ export class CodexRuntime {
     if (!this.sessions.size) this.options.onActive?.(false)
   }
 
-  async release(session: CodexSession) {
+  async release(session: CodexSession, reviewed?: { turnId?: string }) {
     if (this.sessions.get(session.sessionId) !== session) return
     const { group, member } = this.current(session)
     this.remove(group, member)
@@ -426,8 +427,19 @@ export class CodexRuntime {
       const threadId = member.threadId
       try {
         const live = await group.server.ready
-        if (!this.threads.has(threadId)) await live.request('thread/unsubscribe', { threadId })
+        if (group.retiring) return group.retiring
+        // Removing a PTY doesn't stop an active turn on a shared App Server.
+        // Only interrupt the exact turn reviewed for this departing member.
+        const signal = reviewed && AbortSignal.timeout(3000)
+        if (reviewed?.turnId) {
+          if (this.threads.has(threadId)) throw failure('thread-resumed')
+          await live.request('turn/interrupt', { threadId, turnId: reviewed.turnId }, signal)
+        }
+        if (!this.threads.has(threadId)) await live.request('thread/unsubscribe', { threadId }, signal)
       } catch {
+        // The last selected member may already have stopped this entire group.
+        if (group.retiring) return group.retiring
+        if (reviewed) throw new Error('Could not confirm shutdown of the selected Codex thread')
         // Other workers still own this connection. Never retry after a resume.
       }
     }
@@ -438,7 +450,7 @@ export class CodexRuntime {
     const members = [...group.members]
     for (const member of members) this.remove(group, member)
     group.early.clear()
-    const done = group.server.stop()
+    const done = group.retiring = group.server.stop()
     this.closing.add(done)
     void done.then(() => this.closing.delete(done))
     if (failed) for (const member of members) this.options.onDisconnect?.(member)

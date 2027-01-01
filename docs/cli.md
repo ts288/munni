@@ -39,6 +39,12 @@ An agent can control only its assigned workers within its plan. For managed conv
 
 `send` writes text as supplied and does not append Enter. Use `--stdin` for piped or redirected input and `--paste` for interactive programs that support bracketed paste. `read` returns a recent bounded history even when the desktop app is closed. Text mode strips common ANSI sequences and treats carriage returns as line boundaries. `--raw` retains the terminal control sequences within the selected output. For full-screen applications, use the terminal view to inspect the active screen.
 
+### Close selected sessions in a conversation
+
+In a verified Munni conversation, [munni-session-close](../skills/munni-session-close/SKILL.md) uses `munni session inspect --json` to list every other terminal in that workspace, including split panes and earlier workers. Review the names, statuses and warnings before choosing. Closing ends the processes and discards terminal buffers. Saved Tasks, plans, test results and activity remain. A saved Task does not guarantee the conversation can resume.
+
+After your decision, the agent runs `munni session close --review REVIEW_ID SESSION_ID ... --json` with only the selected IDs and checks the remaining sessions. The server rechecks the caller, workspace and targets before closing any of them. A changed selection, a second inspection or a server restart requires another review. This single use does not grant permission to read or write those terminals.
+
 ## Workspaces and panes
 
 The CLI uses `munni tab` to manage workspaces. The `--tab` option, `tabId` field and `MUNNI_TAB_ID` variable refer to a workspace ID.

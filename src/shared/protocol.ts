@@ -1,6 +1,7 @@
 import type { ChatResponse, ChatStop, QuickAgent, QuickSnapshot, QuickTarget, QuickSend, RequestTarget } from './quick'
 import type { CommitLink, RegisterCommit, BoardChange, RequestBoard, RequestCaller, RequestCatalog, RequestStart, RequestUpdate } from './requests'
 import type { Activity, Evidence, Note, TestReport, Work } from './work'
+import type { SessionReview, SessionCaller, CloseSelection, CloseResult } from './session-close'
 import type { WorkerReport } from './inbox'
 import type { Plan, TestPlan } from './plan'
 import type { WorkerExecution } from './worker-execution'
@@ -69,6 +70,8 @@ export interface Methods {
   'plan.confirmAssigned': [{ taskId: string; revision: number; dependencies?: Record<string, string[]> }, Plan]
   'plan.phaseStatus': [{ taskId: string; phaseId: string; status: TaskStatus; revision: number }, Plan]
   'plan.commitStatus': [{ taskId: string; commitId: string; status: TaskStatus; revision: number }, Plan]
+  'session.inspect': [{ source: SessionCaller }, SessionReview]
+  'session.close': [CloseSelection, CloseResult]
   'session.list': [undefined, TerminalSession[]]
   'session.create': [TerminalOptions & { taskId?: string; openInGui?: boolean; shellKey?: string }, TerminalSession]
   'session.rename': [SessionControl & { name: string }, undefined]

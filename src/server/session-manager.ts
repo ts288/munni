@@ -47,6 +47,8 @@ interface Session {
   interruptedVersion?: number
   implementationSentAt?: number
   pty: IPty
+  exited: PromiseWithResolvers<void>
+  cleanup?: Promise<void>
   screen: Screen
   sequence: number
   chunks: { data: string; bytes: number; cols: number; rows: number }[]
@@ -197,6 +199,23 @@ export class SessionManager {
   layoutSessions() {
     return Array.from(this.sessions.values(), ({ info, agent, activity, agentVersion }) =>
       agent ? { ...info, agent, agentState: activity?.state, agentWait: activity?.wait, agentVersion } : info)
+  }
+
+  // Keep foreground process names and draft state local to the review check.
+  closeState(id: string) {
+    const { info, agent, pty, shellActivity, draftInput, composing, inputVersion } = this.get(id)
+    if (info.processStatus !== 'running') return
+    const shell = agent ? undefined : shellActivity.review
+    let foreground: string | undefined
+    if (shell) {
+      try { foreground = basename(pty.process || '').replace(/^-/, '') || undefined }
+      catch { /* The PTY may have exited since the last poll. */ }
+    }
+    return {
+      foreground, inputVersion, commandVersion: shell?.version,
+      running: !!shell?.running || (!!foreground && foreground !== basename(info.shell)),
+      waiting: !!shell?.waiting, draft: !!(draftInput || shell?.editing), composing: !!composing?.size,
+    }
   }
 
   foreground(id: string) {
@@ -433,7 +452,8 @@ export class SessionManager {
       // An agent can take over the PTY before the next process poll.
       if (!foregroundAgent(pty)) this.emit({ event: 'shell.state', sessionId: id, paneId, name: info.name, state })
     })
-    const session: Session = { info, pty, screen, shellActivity, agentVersion: 0, inputVersion: 0, sequence: 0, chunks: [], bytes: 0 }
+    const session: Session = { info, pty, screen, shellActivity, agentVersion: 0, inputVersion: 0, sequence: 0, chunks: [], bytes: 0,
+      exited: Promise.withResolvers<void>() }
     session.launcher = env.MUNNI_CODEX_LAUNCH
     const resume = restoring?.agent ?? quick?.resume
     if (worker) session.launch = { purpose: 'worker', worker }
@@ -483,6 +503,7 @@ export class SessionManager {
       if (!signal && exitCode === 0 && this.sessions.has(id)) this.beforeCleanExit?.(info.paneId)
       screen.dispose()
       info.processStatus = 'exited'
+      session.exited.resolve(session.cleanup)
       this.track(session, undefined)
       info.exitCode = signal ? null : exitCode
       if (!this.sessions.has(id)) return
@@ -688,6 +709,12 @@ export class SessionManager {
     Object.assign(info, { cols, rows })
   }
 
+  // Capture before removal. A removed session is no longer in the live map,
+  // but the PTY may still be exiting and its job cleanup helper is asynchronous.
+  exitConfirmation(id: string) {
+    return this.get(id).exited.promise
+  }
+
   private terminate({ info, pty }: Session) {
     if (info.processStatus !== 'running') return
     const fallback = () => {
@@ -700,7 +727,10 @@ export class SessionManager {
         stdio: [master, 'ignore', 'inherit'],
       })
       helper.once('error', error => console.error('Could not start PTY cleanup:', error))
-      helper.once('close', fallback)
+      return new Promise<void>(resolve => helper.once('close', () => {
+        fallback()
+        resolve()
+      }))
     } catch (error) {
       console.error('Could not start PTY cleanup:', error)
       fallback()
@@ -709,7 +739,7 @@ export class SessionManager {
 
   kill(id: string) {
     const session = this.get(id)
-    this.terminate(session)
+    session.cleanup = this.terminate(session)
     this.sessions.delete(id)
     session.screen.dispose()
     this.emit({ event: 'session.removed', sessionId: id })

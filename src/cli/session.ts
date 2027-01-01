@@ -6,6 +6,8 @@ import { boolean, maxInput, parse, pathOption, readInput, request, string, Usage
 
 const usage = {
   list: 'list [--json]',
+  inspect: 'inspect [--json]  Review sessions in this conversation’s workspace.',
+  close: 'close --review <review-id> <session-id> ... [--json]',
   create: 'create [--name <name>] [--cwd <directory>] [--task <task-id>] [--json]',
   rename: 'rename <session-id> <name>',
   send: 'send <session-id> [--paste] [--enter] <text> | send <session-id> --stdin [--paste] [--enter]\n  Use --paste for bracketed paste and --enter to submit in one write.',
@@ -67,7 +69,8 @@ export async function sessionCommand(command: string | undefined, rest: string[]
   const help = usage[command as keyof typeof usage]
   const options = {
     help: boolean,
-    ...(command === 'list' || command === 'create' ? { json: boolean } : {}),
+    ...(['list', 'create', 'inspect', 'close'].includes(command) ? { json: boolean } : {}),
+    ...(command === 'close' ? { review: string } : {}),
     ...(command === 'create' ? { name: string, cwd: string, task: string } : {}),
     ...(command === 'send' ? { stdin: boolean, paste: boolean, enter: boolean } : {}),
     ...(command === 'read' ? { lines: string, raw: boolean } : {}),
@@ -75,6 +78,29 @@ export async function sessionCommand(command: string | undefined, rest: string[]
   const { values, positionals } = parse(rest, options)
   if (values.help) {
     console.log(`Usage: munni session ${help}`)
+    return
+  }
+
+  if (command === 'inspect' || command === 'close') {
+    if (command === 'inspect' ? positionals.length : !values.review || !positionals.length)
+      throw new UsageError(`Usage: munni session ${help}`)
+    const caller = await source()
+    if (!('source' in caller) || !caller.source?.agent) throw new UsageError('Use a verified Munni conversation.')
+    if (command === 'inspect') {
+      const result = await request('session.inspect', { source: caller.source })
+      if (values.json) return console.log(JSON.stringify(result))
+      console.log(result.workspace, '· 보호', result.caller, '· review', result.review)
+      console.log(result.impact)
+      result.candidates.forEach((s, i) => console.log(i + 1, s.page, s.split ? '분할 ' + s.pane : '',
+        s.sessionId, s.name, s.task ?? s.cwd, s.role, s.status ?? '', s.agentState ?? s.processStatus,
+        s.warnings.length ? '⚠ ' + s.warnings.join(' · ') : ''))
+      return
+    }
+    const result = await request('session.close', {
+      source: caller.source, review: values.review as string, sessionIds: positionals,
+    })
+    console.log(JSON.stringify(result, null, values.json ? undefined : 2))
+    if (result.failed.length) process.exitCode = 1
     return
   }
 

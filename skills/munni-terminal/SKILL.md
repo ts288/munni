@@ -216,7 +216,7 @@ For a child reporting to a parent, use [a worker report](#report-to-the-parent-t
 
 5. Read short recent tails, increasing the line count only when needed. If a full-screen prompt is ambiguous, inspect the GUI or use `munni session read "$id" --lines 20 --raw` for the buffered control sequences. The text view summarizes output and can miss screen redraws. Check reported results against the task before deciding what to send next. Use `munni session key` for `escape`, `ctrl+c`, `tab`, or `up`/`down`/`left`/`right` when directing the current prompt.
 
-A successful command confirms that Munni accepted it. A running terminal indicates the Shell process is alive. Judge agent progress and completion from the agent's output and deliverables. Keep sessions available when work finishes. Use `munni session kill "$id"` only for an explicitly authorized session after checking its ID and ownership. If the socket is unavailable, confirm that the Munni server is running and that the CLI uses the same `MUNNI_RUNTIME_DIR` as the GUI.
+A successful command confirms that Munni accepted it. A running terminal indicates the Shell process is alive. Judge agent progress and completion from the agent's output and deliverables. Keep sessions available when work finishes. For user requests to inspect or end tabs and sessions, follow [munni-session-close](../munni-session-close/SKILL.md). Use the reviewed workspace selection even for ordinary terminals and past workers. If the socket is unavailable, confirm that the Munni server is running and that the CLI uses the same `MUNNI_RUNTIME_DIR` as the GUI.
 
 ## Place standalone terminals
 

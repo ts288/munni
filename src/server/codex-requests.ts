@@ -338,6 +338,14 @@ export class CodexRequests {
     return recent.reverse()
   }
 
+  // Bind the review to every outstanding request. Two prompts may have the
+  // same kind and timestamp. Opaque references stay on this server.
+  closeState(sessionId: string) {
+    const owner = this.runtime.session(sessionId)
+    const state = owner && this.current(owner) && this.threads.get(owner)
+    if (state) return { turnId: state.turn, requests: [...state.pending.keys()] }
+  }
+
   // Non-blocking questions and standalone approvals may have no live
   // turn signal. Keep their contents out of the layout snapshot.
   pendingWait(sessionId: string) {

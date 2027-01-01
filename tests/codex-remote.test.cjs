@@ -57,6 +57,8 @@ test('u-remote: a shared App Server delivers approvals, worker instructions and 
   let receivedAnswer = false
   let workerStep = 0
   let workerOutput
+  let closingStream
+  let disconnected = false
   provider = createServer(async (req, res) => {
     if (!req.url.endsWith('/responses')) return res.writeHead(404).end()
     let body = ''
@@ -72,6 +74,11 @@ test('u-remote: a shared App Server delivers approvals, worker instructions and 
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     const send = data => res.write('data: ' + JSON.stringify(data) + '\n\n')
     send({ type: 'response.created', response })
+    if (isWorker && JSON.stringify(input).includes('close worker probe')) {
+      closingStream = res
+      res.once('close', () => { disconnected = true })
+      return // Hold the turn open until the selected worker is interrupted.
+    }
     if (isWorker && tools?.length !== 0) {
       receivedAnswer ||= input.some(item => item.role === 'user' &&
         JSON.stringify(item).includes('send_user_message_question_reply') && JSON.stringify(item).includes('보라'))
@@ -225,6 +232,16 @@ test('u-remote: a shared App Server delivers approvals, worker instructions and 
   assert.ok((await routing.history(member, matches)).received)
   assert.equal((await routing.history(worker, matches)).received, undefined)
   console.log('worker dispatch and return report verified in two threads on one App Server')
+
+  const active = await runtime.request(worker, 'turn/start', { input: [{ type: 'text', text: 'close worker probe' }] })
+  await waitFor(() => closingStream && requests.closeState('w')?.turnId === active.turn.id, 'active worker stream')
+  assert.equal(disconnected, false)
+  await runtime.release(worker, { turnId: active.turn.id })
+  await waitFor(() => disconnected, 'selected worker interrupted')
+  assert.equal(runtime.owner(worker.threadId), undefined)
+  assert.equal(runtime.owner(id), member)
+  assert.ok((await routing.history(member, matches)).received)
+  console.log('active worker stream stopped and the main still reads its own history')
 
   // Reuse the isolated PTY and App Server. Exercise both editors without
   // reading or changing any installed terminal's composer.

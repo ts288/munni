@@ -10,9 +10,17 @@ export class ShellActivity {
   private running = false
   private waiting = false
   private inspected = -1
+  private version = 0
   private alternate = false
 
   constructor(private readonly notify: (state: 'done' | 'waiting') => void) {}
+
+  // Track command changes without retaining text or invalidating
+  // a review on every new line of output from the same job.
+  get review() {
+    return { editing: this.editing, running: this.running || this.alternate,
+      waiting: this.waiting, version: this.version }
+  }
 
   input(data: string) {
     if (data.includes('\x03')) {
@@ -32,6 +40,7 @@ export class ShellActivity {
   }
 
   reset() {
+    this.version++
     this.tail = ''
     this.editing = this.submitted = this.running = this.waiting = this.alternate = false
   }
@@ -47,6 +56,7 @@ export class ShellActivity {
       }
       if (this.alternate) continue
       if (match[3] === 'C' || (match[2] === 'l' && this.submitted)) {
+        if (!this.running) this.version++
         this.running = true
         this.submitted = false
       } else if (this.running && (match[3] === 'D' || match[2] === 'h')) {
