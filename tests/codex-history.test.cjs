@@ -253,6 +253,66 @@ test('an exited server is replaced once on demand and shutdown prevents late rel
   assert.equal(children.length, 2)
 })
 
+test('a standalone question reply shows only the assistant answer live and after resume', async t => {
+  const { projectTurns } = require('../dist/runtime/server/chat-history')
+  const pane = { sessionId: 's', tabId: 'tab', paneId: 'p' }
+  const agent = { ...pane, provider: 'codex', conversationId: first, source: 'resume' }
+  const sessions = {
+    info: () => ({ quick: true, processStatus: 'running' }), foreground: () => 'codex',
+    quickStart() {}, quickState: () => 'ready', codexSuspended: () => false,
+  }
+  const member = { ...pane, generation: 1, threadId: first }
+  let emit
+  let page = []
+  const runtime = {
+    session: () => member,
+    subscribe(_, listener) {
+      emit = (method, params) => listener({ method, params: { ...params, threadId: first } })
+      return () => {}
+    },
+    request: async () => ({ data: page }),
+  }
+  const chat = new QuickChat(sessions, { current: () => pane }, { caller: () => agent }, () => {}, runtime)
+  t.after(() => chat.dispose())
+  chat.bind(agent)
+  await flush()
+  const text = '<send_user_message_question_reply>\n[{"answer":"private","question":"Q","questionItemId":"secret"}]\n</send_user_message_question_reply>'
+  const reply = { id: 'reply', type: 'userMessage', clientId: 'private-id', content: [{ type: 'text', text }] }
+  const answer = { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: '선택을 반영했어요.' }
+  const turnId = 'follow-up'
+  const done = { id: turnId, status: 'completed', items: [reply, answer] }
+  const check = () => {
+    const snapshot = chat.show(pane)
+    assert.deepEqual(snapshot.messages.map(m => [m.role, m.text]), [['assistant', answer.text]])
+    assert.equal(snapshot.complete, undefined)
+    assert.doesNotMatch(JSON.stringify(snapshot), /private|secret|question_reply/)
+  }
+  emit('turn/started', { turn: { id: turnId, status: 'inProgress', items: [] } })
+  emit('item/completed', { turnId, item: reply })
+  assert.deepEqual(chat.show(pane).messages, [])
+  emit('item/completed', { turnId, item: answer })
+  check()
+  assert.equal(await chat.recordingTurn(pane.sessionId, first), undefined)
+  emit('turn/completed', { turn: done })
+  check()
+  chat.remove(pane.sessionId)
+  page = [done]
+  chat.bind(agent)
+  await flush()
+  check()
+  assert.equal(projectTurns(page).direct, false)
+  assert.equal(projectTurns(page).complete, undefined)
+  assert.deepEqual(projectTurns(page).messages, chat.show(pane).messages)
+
+  const prompt = { id: 'q', type: 'userMessage', content: [{ type: 'text', text: '원래 질문' }] }
+  const steer = { id: 'active', status: 'completed', items: [prompt, reply, answer] }
+  emit('turn/completed', { turn: steer })
+  assert.deepEqual(chat.show(pane).messages.map(m => m.text), [answer.text, '원래 질문', answer.text])
+  assert.deepEqual(projectTurns([steer]).messages.map(m => m.text), ['원래 질문', answer.text])
+  const internal = { ...prompt, content: [{ type: 'text', text: '<munni worker-reports="batch">내부 보고' }] }
+  assert.deepEqual(projectTurns([{ ...steer, items: [internal, reply, answer] }]).messages, [])
+})
+
 test('u-history: both views share live items through delayed pages, tab switches and replacement', async t => {
   const { children } = fixture(t)
   const pane = { sessionId: 's', tabId: 'tab', paneId: 'p' }
@@ -285,7 +345,7 @@ test('u-history: both views share live items through delayed pages, tab switches
   assert.equal(show(false).conversation, token)
   const event = (method, params, threadId = first) => listeners[0]({ method, params: { threadId, ...params } })
   const notice = turn('notice', '내부 답변')
-  notice.items[0].content[0].text = '<munni inbox>내부 알림'
+  notice.items[0].content[0].text = '<munni worker-reports="batch">내부 알림'
   event('turn/completed', { turn: notice })
   event('turn/completed', { turn: turn('elsewhere', '다른 작업자') }, second)
   const done = turn('latest', '최종 답변')

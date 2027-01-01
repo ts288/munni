@@ -1,5 +1,4 @@
 import type { CodexRuntime, CodexSession } from './codex-runtime'
-import type { CodexEvent } from '../runtime/codex-live'
 import type { CodexRequests } from './codex-requests'
 import { HistoryClient, LiveHistory, readHistory, readTurns } from './chat-history'
 import type { ChatResponse, ChatSource, ChatStop, RequestTarget } from '../shared/quick'
@@ -20,25 +19,6 @@ type Live = {
   version: number
   stopping?: string
   checking?: boolean
-}
-
-// A reply steered into an existing turn must not hide the original prompt
-// or become a prompt itself. The request registry sees the unfiltered items.
-type HistoryTurn = Awaited<ReturnType<typeof readTurns>>[number]
-function chatItem(item?: HistoryTurn['items'][number]) {
-  return item?.type !== 'userMessage' ||
-    !item.content?.some(part => part.type === 'text' && part.text?.trimStart().startsWith('<send_user_message_question_reply>'))
-}
-function chatTurn(turn: HistoryTurn) {
-  return { ...turn, items: (turn.items ?? []).filter(chatItem) }
-}
-function chatEvent(event: CodexEvent) {
-  const { params, method } = event
-  if (method === 'turn/started' || method === 'turn/completed') {
-    if (params.turn) return { ...event, params: { ...params, turn: chatTurn(params.turn as HistoryTurn) } }
-  } else if ((method === 'item/started' || method === 'item/completed') &&
-      !chatItem(params.item as HistoryTurn['items'][number])) return
-  return event
 }
 
 type Chat = {
@@ -197,7 +177,7 @@ export class QuickChat {
       (params, signal) => this.codex!.request(live.member, 'thread/turns/list', params, signal))
       .then(turns => {
         if (!this.current(chat, live)) return
-        live.history.fill(turns.map(chatTurn))
+        live.history.fill(turns)
         this.requests?.history(live.member, turns)
         chat.failed = false
       })
@@ -210,9 +190,8 @@ export class QuickChat {
 
   private attach(chat: Chat, member: CodexSession) {
     const history = new LiveHistory(chat.source!)
-    const unsubscribe = this.codex!.subscribe(member, raw => {
-      const event = chatEvent(raw)
-      if (!event || !this.current(chat, live) || !history.receive(event)) return
+    const unsubscribe = this.codex!.subscribe(member, event => {
+      if (!this.current(chat, live) || !history.receive(event)) return
       // Coalesce token bursts without delaying lifecycle or user events.
       if (event.method === 'item/agentMessage/delta') {
         chat.timer ??= setTimeout(() => {
@@ -618,7 +597,7 @@ export class QuickChat {
       (params, signal) => this.codex!.request(live.member, 'thread/turns/list', params, signal))
       .then(turns => {
         if (!expected || chat.unconfirmed !== expected || !this.current(chat, live)) return
-        const turn = turns.map(chatTurn).find(t => t.items.some(i => i.type === 'userMessage' && i.clientId === expected))
+        const turn = turns.find(t => t.items?.some(i => i.type === 'userMessage' && i.clientId === expected))
         if (!turn) return
         if (turn.id === turns[0]?.id && before === chat.latest && !live.history.ended(turn.id)) {
           live.history.receive({

@@ -15,6 +15,15 @@ const logs = new Map([
   ['webSearch', '검색'],
 ])
 
+// An asynchronous reply can steer a prompt or start a turn of its own.
+// Keep only its presence so a standalone assistant answer stays visible.
+function redactReply(item: Item): Item {
+  if (item.type === 'userMessage' &&
+      item.content?.some(c => c.type === 'text' && c.text?.trimStart().startsWith('<send_user_message_question_reply>')))
+    return { id: item.id, type: 'questionReply' }
+  return item
+}
+
 // Input is newest first. Replace item updates by ID within each turn only.
 export function projectTurns(data: Turn[]) {
   const messages: QuickMessage[] = []
@@ -23,7 +32,7 @@ export function projectTurns(data: Turn[]) {
   const latest = data[0]
   let complete: { turnId: string; version: string } | undefined
   for (const turn of [...turns.values()].reverse()) {
-    const items = [...new Map(turn.items.map((item, i) => [item.id || '#' + i, item])).values()]
+    const items = [...new Map(turn.items.map((item, i) => [item.id || '#' + i, redactReply(item)])).values()]
     const prompts = items
       .filter((i) => i.type === 'userMessage')
       .map((i) => ({
@@ -34,7 +43,8 @@ export function projectTurns(data: Turn[]) {
             .map((c) => c.text)
             .join('\n') ?? '',
       }))
-    if (!prompts.length || prompts.some((p) => !p.text.trim() || internalPrompt(p.text))) continue
+    if (!prompts.length && !items.some(i => i.type === 'questionReply')) continue
+    if (prompts.some((p) => !p.text.trim() || internalPrompt(p.text))) continue
     // A steer can follow a partial answer within the same turn.
     const group: QuickMessage[] = []
     const users = new Map(prompts.map(p => [p.id, p]))
@@ -59,10 +69,11 @@ export function projectTurns(data: Turn[]) {
         final: i.phase === 'final_answer',
       })
     }
-    const answer = group.at(-1)!
+    const answer = group.at(-1)
+    if (!answer) continue
     if (answer.final && turn.status === 'completed') {
       answer.confirmed = true
-      if (turn === latest && group.every((m) => m.itemId)) {
+      if (turn === latest && prompts.length && group.every((m) => m.itemId)) {
         complete = { turnId: turn.id, version: createHash('sha256').update(JSON.stringify(group)).digest('hex') }
       }
     }
@@ -179,7 +190,7 @@ export class LiveHistory {
     for (const raw of items) {
       if (!raw?.id || !(logs.has(raw.type) || raw.type === 'userMessage' || raw.type === 'agentMessage')) continue
       const old = merged.get(raw.id)
-      let item = visibleItem(raw)
+      let item = visibleItem(redactReply(raw))
       if (old && (this.final.has(old) || source === 'started' ||
           (source === 'page' && turn.status === 'inProgress' && old.text))) item = old
       if (source === 'completed' || (source === 'page' && turn.status !== 'inProgress')) this.final.add(item)

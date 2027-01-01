@@ -33,7 +33,14 @@ export function rememberPosition(token: string, el: HTMLElement) {
   if (positions.size > 128) positions.delete(positions.keys().next().value!)
 }
 
-export function restorePosition(positionKey: string, el: HTMLElement) {
+export function restorePosition(positionKey: string, el: HTMLElement, pendingKey?: string) {
+  // The first submit can render before the provider assigns its conversation
+  // reference. Consume that token's position once, even if a saved one wins.
+  if (pendingKey && pendingKey !== positionKey) {
+    const pending = positions.get(pendingKey)
+    positions.delete(pendingKey)
+    if (pending && !positions.has(positionKey)) positions.set(positionKey, pending)
+  }
   const saved = positions.get(positionKey)
   const anchor = saved?.anchor
   const item = anchor && el.querySelector(`[data-chat-item="${CSS.escape(anchor.key)}"]`)
@@ -230,7 +237,8 @@ export function QuickChat({
 
   const version = chat?.complete?.version
   const token = chat?.conversation
-  const positionKey = chat?.conversationRef ? sessionId + '/' + chat.conversationRef : token
+  const pendingKey = token && sessionId + '/pending/' + token
+  const positionKey = chat?.conversationRef ? sessionId + '/' + chat.conversationRef : pendingKey
   useEffect(() => {
     if (terminal && active && version) refreshFrame?.(version)
   }, [version, active, terminal, refreshFrame])
@@ -309,8 +317,8 @@ export function QuickChat({
   useLayoutEffect(() => {
     const el = history.current
     if (!el || !positionKey || !hasHistory) return
-    restorePosition(positionKey, el)
-  }, [positionKey, terminal, hasHistory])
+    restorePosition(positionKey, el, pendingKey)
+  }, [positionKey, pendingKey, terminal, hasHistory])
   useLayoutEffect(() => {
     if (!showSent.current) return
     showSent.current = false

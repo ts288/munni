@@ -986,3 +986,49 @@ test('u-card: a stale quick button cannot answer after terminal resolution, turn
   assert.deepEqual((await open('main')).requests, [])
   assert.deepEqual(writes, [])
 })
+
+test('u-history: first binding carries the pending scroll position only to its own conversation', t => {
+  require('./helpers/register-renderer.cjs')
+  const previous = global.window
+  t.after(() => {
+    if (previous === undefined) delete global.window
+    else global.window = previous
+  })
+  global.window = { munni: {} }
+  const { rememberPosition, restorePosition } = require('../src/renderer/QuickChat')
+  // The pending bubble has no item anchor and the browser clamps its top
+  // to zero. The first answer makes the same viewport scrollable.
+  const viewport = (overflow, top = 0) => ({
+    clientHeight: 240, scrollHeight: 240 + overflow,
+    get scrollTop() { return top },
+    set scrollTop(value) { top = Math.min(overflow, Math.max(0, value)) },
+    getBoundingClientRect: () => ({ top: 0 }),
+    querySelector: () => null,
+  })
+  const pending = viewport(0)
+  restorePosition('s/pending/first', pending)
+  assert.equal(pending.scrollTop, 0)
+  const answer = viewport(2393.5)
+  restorePosition('s/ref-a', answer, 's/pending/first')
+  assert.equal(answer.scrollTop, 0)
+  const other = viewport(600)
+  restorePosition('s/ref-b', other, 's/pending/first')
+  assert.equal(other.scrollTop, 600, 'the temporary entry is consumed only once')
+
+  rememberPosition('s/ref-a', viewport(800, 230))
+  rememberPosition('s/pending/reconnect', viewport(800, 50))
+  restorePosition('s/ref-a', answer, 's/pending/reconnect')
+  assert.equal(answer.scrollTop, 230, 'the existing stable position wins')
+  restorePosition('s/ref-c', other, 's/pending/reconnect')
+  assert.equal(other.scrollTop, 600, 'a discarded temporary entry cannot leak')
+  restorePosition('s/ref-b', answer, 's/pending/new')
+  assert.equal(answer.scrollTop, 600, 'other conversations keep their positions')
+
+  rememberPosition('s/pending/another', viewport(800, 120))
+  restorePosition('other/ref-a', answer, 'other/pending/another')
+  assert.equal(answer.scrollTop, 2393.5, 'a different session opens at the bottom')
+  restorePosition('s/ref-d', answer, 's/pending/another')
+  assert.equal(answer.scrollTop, 120, 'nonzero temporary positions also transfer')
+  restorePosition('s/ref-d', other, 's/pending/reopened')
+  assert.equal(other.scrollTop, 120, 'reconnecting with a new token restores the stable key')
+})
