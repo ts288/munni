@@ -1,7 +1,7 @@
 import { hasPhaseDetail, type Plan, type PlanContent, type PlanTarget, type TestPlan, type WorkerPlan } from './plan'
 import type { TaskStatus, TaskView, TerminalSession } from './types'
 
-export const noteKinds = ['discussion', 'decision', 'change', 'deviation', 'progress', 'question', 'approval'] as const
+export const noteKinds = ['outcome', 'discussion', 'decision', 'change', 'deviation', 'progress', 'question', 'approval'] as const
 export type NoteKind = typeof noteKinds[number]
 export type ActivityKind = NoteKind | 'turn' | 'resolution' | 'implementation' | 'plan' | 'task' | 'commit' | 'test'
 export interface Evidence {
@@ -11,8 +11,13 @@ export interface Evidence {
   git?: { cwd: string; branch: string; head: string; status: string; diff: string }
 }
 export interface Note {
+  planId?: string
+  planRevision?: number
+  conversationRef?: string
+  workspaceId?: string
   taskId: string
   kind: NoteKind | 'resolution' | 'turn'
+  planning?: true
   question?: string
   action?: string
   summary: string
@@ -71,6 +76,8 @@ export interface WorkNode extends TaskView {
   planRevision?: number
   planStatus?: Plan['status']
   planBoundary?: number
+  mainRef?: string
+  outcome?: Activity
   implementation?: Activity
   lastUpdate?: Activity
   lastDecision?: Activity

@@ -1,11 +1,11 @@
 import { nextAction, noteKinds, type NoteKind } from '../shared/work'
 import { boolean, parse, request, string, UsageError } from './common'
 import { evidence, evidenceOptions } from './evidence'
-import { activitySessionId } from './caller'
+import { activitySessionId, currentLink } from './caller'
 
 const usage = [
   'munni context show TASK [--since SEQ] [--before SEQ] [--json]',
-  'munni context turn TASK --question TEXT --answer TEXT [--action TEXT] [--json]',
+  'munni context turn TASK --question TEXT --answer TEXT [--action TEXT] [--planning] [--json]',
   'munni context add TASK --kind ' + noteKinds.join('|') + ' --summary TEXT',
   'munni context resolve TASK SEQ --summary TEXT',
   'munni context evidence TASK SEQ [--json]',
@@ -22,7 +22,7 @@ export async function contextCommand(command: string | undefined, args: string[]
   const write = command === 'add' || command === 'resolve'
   const { positionals, values } = parse(args, {
     json: boolean, ...(command === 'show' ? { since: string, before: string } : {}),
-    ...(command === 'turn' ? { question: string, answer: string, action: string } : {}),
+    ...(command === 'turn' ? { question: string, answer: string, action: string, planning: boolean } : {}),
     ...(command === 'add' ? { kind: string } : {}),
     ...(write ? { summary: string, reason: string, next: string, ...evidenceOptions } : {}),
   })
@@ -37,17 +37,23 @@ export async function contextCommand(command: string | undefined, args: string[]
   if (command === 'evidence') return print(await request('work.evidence', { taskId, seq: sequence(seq) }))
   if (command === 'turn') {
     if (!values.question || !values.answer) throw new UsageError(usage)
+    const link = await currentLink().catch(() => undefined)
     return print(await request('work.add', {
-      taskId, kind: 'turn', question: values.question as string, summary: values.answer as string,
-      action: values.action as string | undefined, sessionId: await activitySessionId(),
+      link,
+      taskId, kind: 'turn', planning: values.planning ? true : undefined, question: values.question as string, summary: values.answer as string,
+      action: values.action as string | undefined, sessionId: link?.sessionId ?? await activitySessionId(),
     }))
   }
   if (!write || !values.summary || (command === 'add' && !noteKinds.includes(values.kind as NoteKind))) throw new UsageError(usage)
+  const outcome = values.kind === 'outcome'
+  const link = outcome ? await currentLink() : await currentLink().catch(() => undefined)
+  const plan = outcome ? await request('plan.show', { taskId }) : undefined
   const result = await request('work.add', {
+    link, planId: plan?.id, planRevision: plan?.history.at(-1)?.revision,
     taskId, kind: command === 'resolve' ? 'resolution' : values.kind as NoteKind,
     resolves: command === 'resolve' ? sequence(seq) : undefined,
     summary: values.summary as string, reason: values.reason as string | undefined, next: values.next as string | undefined,
-    sessionId: await activitySessionId(), evidence: evidence(values, process.cwd()),
+    sessionId: link?.sessionId ?? await activitySessionId(), evidence: evidence(values, process.cwd()),
   })
   print(result)
 }

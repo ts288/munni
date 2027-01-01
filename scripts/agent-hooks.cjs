@@ -20,28 +20,31 @@ function prepare(name) {
   try { config = JSON.parse(raw ?? '{}') }
   catch { throw new Error('Invalid JSON in ' + file) }
   if (!object(config) || ('hooks' in config && !object(config.hooks))) throw new Error('Invalid config in ' + file)
-  const events = ['SessionStart', 'UserPromptSubmit', 'PermissionRequest', 'Stop', 'Interrupt']
-  if (name === 'claude') events.push('PreToolUse', 'StopFailure')
+  const events = ['SessionStart', 'PermissionRequest', 'Stop', 'Interrupt']
+  if (name === 'claude') events.push('UserPromptSubmit', 'PreToolUse', 'StopFailure')
   // Outside Munni the shell exits before starting Node or reading any input.
   const quotedBin = "'" + bin.replaceAll("'", "'\\''") + "'"
   const command = 'if [ -n "$MUNNI_SESSION_ID" ] && [ -n "$MUNNI_PANE_ID" ]; then exec ' + quotedBin + ' pane hook ' + name + '; fi'
   const matches = hook => hook?.type === 'command' && hook.command === command
   const enabled = []
   let changed = false
-  for (const event of events) {
+  // Previous Codex installations included a submit hook. Retire just this
+  // checkout's exact command, even in a mixed group of user hooks.
+  for (const event of name === 'codex' ? [...events, 'UserPromptSubmit'] : events) {
+    const retired = !events.includes(event)
     const value = config.hooks?.[event]
     const groups = value === undefined ? [] : value
     if (!Array.isArray(groups) || groups.some(g => !Array.isArray(g?.hooks))) {
       throw new Error('Unexpected ' + event + ' configuration in ' + file)
     }
     const present = groups.some(group => group.hooks.some(matches))
-    if (action === 'install' && !present) {
+    if (action === 'install' && !retired && !present) {
       config.hooks ??= {}
       const match = event === 'PreToolUse' ? { matcher: '^AskUserQuestion$' } : {}
       groups.push({ ...match, hooks: [{ type: 'command', command, timeout: 5 }] })
       config.hooks[event] = groups
       changed = true
-    } else if (action === 'remove' && present) {
+    } else if ((action === 'remove' || (action === 'install' && retired)) && present) {
       config.hooks[event] = groups.filter(group => {
         if (!group.hooks.some(matches)) return true
         group.hooks = group.hooks.filter(hook => !matches(hook))
@@ -51,7 +54,8 @@ function prepare(name) {
       if (!Object.keys(config.hooks).length) delete config.hooks
       changed = true
     }
-    if (action === 'install' || (action === 'check' && present)) enabled.push(event)
+    if (retired && action === 'check' && present) console.warn('Legacy Codex submit hook. Run npm run hooks:install -- codex to update.')
+    if (!retired && (action === 'install' || (action === 'check' && present))) enabled.push(event)
   }
   return () => {
     if (changed) {

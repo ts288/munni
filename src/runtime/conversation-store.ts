@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AgentIdentity } from '../shared/types'
@@ -15,11 +16,14 @@ export function conversationKey({ provider, conversationId }: AgentIdentity) {
 // target for a resume. Task data and conversation transcripts stay in place.
 export class ConversationStore {
   private readonly file: string
+  private readonly deliveryFile: string
+  private deliveries?: Map<string, string>
   private entries = new Map<string, SavedLink>()
   private loadError?: Error
 
   constructor(directory: string) {
     this.file = join(directory, 'conversation-links.json')
+    this.deliveryFile = join(directory, 'codex-instructions.json')
     try {
       const data = JSON.parse(readFileSync(this.file, 'utf8'))
       if (data?.version !== 1 || !Array.isArray(data.links)) throw new Error('Invalid conversation index')
@@ -36,6 +40,28 @@ export class ConversationStore {
       this.loadError = new Error(`Cannot load conversation links from ${this.file}: ${(error as Error).message}`)
       console.error(this.loadError.message)
     }
+  }
+
+  // Bound the receipt cache and retain only opaque hashes, even for unlinked
+  // sessions. A cache failure can repeat instructions but cannot break a bind.
+  includeSkills(agent: AgentIdentity, hash: string, reset: boolean) {
+    if (!/^[a-f0-9]{64}$/.test(hash)) return false
+    const key = createHash('sha256').update(conversationKey(agent)).digest('hex')
+    if (!this.deliveries) {
+      this.deliveries = new Map()
+      try {
+        const entries = JSON.parse(readFileSync(this.deliveryFile, 'utf8'))
+        for (const [id, version] of Object.entries(entries).slice(-2048)) {
+          if (/^[a-f0-9]{64}$/.test(id) && typeof version === 'string' && /^[a-f0-9]{64}$/.test(version))
+            this.deliveries.set(id, version)
+        }
+      } catch { /* first use or unavailable cache */ }
+    }
+    if (this.deliveries.get(key) === hash) return reset
+    this.deliveries.set(key, hash)
+    if (this.deliveries.size > 2048) this.deliveries.delete(this.deliveries.keys().next().value!)
+    try { writeJson(this.deliveryFile, Object.fromEntries(this.deliveries)) } catch { /* memory only */ }
+    return true
   }
 
   get(id: string) {

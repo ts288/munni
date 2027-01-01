@@ -1,19 +1,29 @@
-const { mkdirSync, realpathSync, symlinkSync } = require('node:fs')
+const { execFileSync } = require('node:child_process')
+const { lstatSync, readlinkSync, realpathSync, unlinkSync } = require('node:fs')
 const { homedir } = require('node:os')
-const { join } = require('node:path')
+const { join, resolve } = require('node:path')
 
-const source = realpathSync(join(__dirname, '../skills/munni-terminal'))
-const directory = join(homedir(), '.agents', 'skills')
-const target = join(directory, 'munni-terminal')
-try {
-  mkdirSync(directory, { recursive: true })
-  try {
-    symlinkSync(source, target, 'dir')
-  } catch (error) {
-    if (error.code !== 'EEXIST' || realpathSync(target) !== source) throw error
+// Older releases linked this checkout into every Codex session. Never remove a
+// user-owned directory or a registration from another installation.
+function removeLegacyLink() {
+  const directory = join(homedir(), '.agents', 'skills')
+  const target = join(directory, 'munni-terminal')
+  const stat = lstatSync(target, { throwIfNoEntry: false })
+  if (!stat) return
+  if (!stat.isSymbolicLink() ||
+      resolve(directory, readlinkSync(target)) !== realpathSync(join(__dirname, '../skills/munni-terminal'))) {
+    console.warn('Unrelated global skill left in place at ' + target)
+    return
   }
-  console.log('Registered munni-terminal at ' + target + '. Restart Codex and check /skills.')
+  unlinkSync(target)
+  console.log('Removed legacy global link at ' + target)
+}
+
+try {
+  execFileSync(process.execPath, [join(__dirname, 'agent-hooks.cjs'), 'install', 'codex'], { stdio: 'inherit' })
+  removeLegacyLink()
+  console.log('Open Codex in Munni to load its session skills.')
 } catch (error) {
-  console.error('Could not register munni-terminal. No existing skill was replaced.', error.message)
+  console.error('Could not finish Munni skill setup.', error.message)
   process.exitCode = 1
 }

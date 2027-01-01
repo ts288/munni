@@ -21,6 +21,7 @@ export type TaskView = Task & { effectiveWorkingDirectory: string }
 export type TaskSummary = Pick<TaskView, 'id' | 'title' | 'effectiveWorkingDirectory'>
 export type TaskChoice = TaskSummary & Pick<Task, 'projectId' | 'parentTaskId' | 'updatedAt' | 'status'> & {
   openTabId?: string
+  historyOnly?: boolean
 }
 export type WorkspaceResult = { tabId: string; restored: boolean; warnings: string[] }
 export type PaneLink = Pick<PaneInfo, 'sessionId' | 'paneId' | 'tabId'> & { agent?: AgentIdentity }

@@ -104,7 +104,7 @@ export function TaskPicker({ pane, terminal, initialCwd = '', linked, openWorksp
     } finally { if (mounted.current) setBusy(false) }
   }
   const query = search.trim().toLowerCase()
-  const matches = tasks?.filter(t => [t.title, t.projectId, t.effectiveWorkingDirectory, t.id]
+  const matches = tasks?.filter(t => (mode !== 'link' || !t.historyOnly) && [t.title, t.projectId, t.effectiveWorkingDirectory, t.id]
     .some(value => value.toLowerCase().includes(query)))
 
   return <section className="task-picker" aria-label="Saved workspaces">
@@ -129,7 +129,7 @@ export function TaskPicker({ pane, terminal, initialCwd = '', linked, openWorksp
           <strong>{task.title}</strong>{mode === 'open' && <small className={task.openTabId ? 'open' : ''}>
             {task.openTabId ? 'Switch' : 'Restore'}
           </small>}
-          <span>{task.projectId.split('/').pop() || '/'} · {task.status.replace('_', ' ')} · {task.id.slice(0, 8)}</span>
+          <span>{task.projectId.split('/').pop() || '/'} · {task.historyOnly ? '작업 기록' : task.status.replace('_', ' ') + ' · ' + task.id.slice(0, 8)}</span>
         </button>
       </li>)}</ul>
     </>}

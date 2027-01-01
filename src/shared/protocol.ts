@@ -32,8 +32,8 @@ export interface Methods {
   'inbox.read': [InboxCaller & { unread?: boolean; after?: number }, InboxPage]
   'inbox.wait': [InboxCaller & { timeout: number }, InboxPage]
   'inbox.ack': [InboxCaller & { ids: number[] }, { acked: number[] }]
-  'work.show': [{ taskId: string; since?: number; before?: number }, Work]
-  'work.add': [Note, Activity]
+  'work.show': [{ taskId: string; since?: number; before?: number; scope?: { workspaceId:string; conversationRef:string } }, Work]
+  'work.add': [Note & { link?: PaneLink }, Activity]
   'work.evidence': [{ taskId: string; seq: number }, Evidence]
   'test.record': [TestReport, Activity]
   'plan.devFix': [import('./plan').PlanTarget & { body: string }, undefined]
@@ -76,9 +76,15 @@ export interface Methods {
   'chat.stop': [ChatStop & { main: boolean }, undefined]
   'quick.show': [QuickTarget, QuickSnapshot]
   'quick.send': [QuickSend, undefined]
-  'agent.signal': [AgentStart & { signal: AgentSignal; question?: boolean; turnId?: string; quickText?: string; transcriptPath?: string }, undefined]
+  'agent.signal': [AgentStart & { signal: AgentSignal; internal?: boolean; question?: boolean; turnId?: string; quickText?: string; transcriptPath?: string }, { ticket?: string; contextTask?: string } | undefined]
+  'commit.register': [RegisterCommit, CommitLink]
+  'requests.show': [{ tabId: string }, RequestBoard]
+  'requests.change': [BoardChange, RequestBoard]
+  'requests.list': [RequestCaller, RequestCatalog | { enabled: false }]
+  'requests.start': [RequestStart, { id: string }]
+  'requests.update': [RequestUpdate, undefined]
   'agent.seen': [{ sessionId: string; version: number }, undefined]
-  'agent.bind': [AgentStart & { transcriptPath?: string }, AgentResume | undefined]
+  'agent.bind': [AgentStart & { transcriptPath?: string; instructionsHash?: string }, ((AgentResume | { status: 'bound' }) & { includeSkills?: boolean }) | undefined]
   'agent.remember': [AgentIdentity & { taskId: string }, undefined]
   'pane.split': [PaneSplit, PaneInfo]
   'pane.focus': [{ paneId: string; reopen?: boolean }, boolean]
@@ -94,7 +100,7 @@ export interface Methods {
   'task.list': [{ projectId?: string }, TaskView[]]
   'task.get': [{ taskId: string }, TaskView]
   'task.show': [{ taskId: string }, { task: TaskView; children: TaskView[]; sessions: TerminalSession[] }]
-  'task.create': [TaskCreate & { link?: PaneLink }, TaskView]
+  'task.create': [TaskCreate & { link?: PaneLink; requestId?: string }, TaskView]
   'task.update': [{ taskId: string; patch: TaskPatch; revision?: number }, TaskView]
   'task.delete': [{ taskId: string }, undefined]
   'task.attach': [{ taskId: string; sessionId: string; link?: PaneLink }, undefined]
@@ -113,6 +119,7 @@ export type Response =
 
 export type ServerEvent =
   | { event: 'quick.changed'; sessionId: string }
+  | { event: 'requests.changed'; tabId: string }
   | { event: 'plan.changed'; taskId: string; revision: number }
   | { event: 'task.changed' }
   | { event: 'work.changed'; taskId: string }

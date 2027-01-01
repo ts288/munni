@@ -1,5 +1,6 @@
+import type { RequestStore } from './request-store'
 import { randomUUID } from 'node:crypto'
-import { readFileSync, rmSync } from 'node:fs'
+import { readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { taskLabel, terminalPanes } from '../shared/layout'
@@ -16,7 +17,8 @@ import type { TaskStore } from './task-store'
 // remains the list of visible workspaces to restore on a server restart.
 export class Workspaces {
   constructor(private directory: string, private layout: Layout, private sessions: SessionManager,
-    private tasks: TaskStore, private agents: AgentLinks, private conversations: ConversationStore) {}
+    private tasks: TaskStore, private agents: AgentLinks, private conversations: ConversationStore,
+    private requests: RequestStore) {}
 
   private file(root: string) {
     return join(this.directory, 'closed-workspaces', encodeURIComponent(root) + '.json')
@@ -38,10 +40,40 @@ export class Workspaces {
 
   list(): TaskChoice[] {
     const open = this.openTabs()
-    return this.tasks.list().filter(task => !task.parentTaskId)
+    const choices: TaskChoice[] = this.tasks.list().filter(task => !task.parentTaskId)
       .map(({ id, title, projectId, effectiveWorkingDirectory, updatedAt, parentTaskId, status }) =>
         ({ id, title, projectId, effectiveWorkingDirectory, updatedAt, parentTaskId, status, openTabId: open.get(id) }))
-      .sort((a, b) => b.updatedAt - a.updatedAt)
+    const visible = new Set(this.layout.listTabs().map(tab => tab.tabId))
+    for (const { id, tab, updatedAt } of this.savedHistories()) {
+      if (visible.has(tab.id)) continue
+      const projectId = this.firstDirectory(tab)
+      choices.push({ id, title: tab.name, projectId, effectiveWorkingDirectory: projectId,
+        updatedAt, status: 'pending', parentTaskId: null, historyOnly: true })
+    }
+    return choices.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  private firstDirectory(tab: SavedTab) {
+    let leaf = tab.pages[0]
+    while (leaf.kind === 'split') leaf = leaf.first
+    return leaf.cwd
+  }
+
+  private *savedHistories() {
+    let files
+    try { files = readdirSync(join(this.directory, 'closed-workspaces')) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    for (const file of files) {
+      if (!/^history-[0-9a-f-]{36}\.json$/i.test(file)) continue
+      const id = file.slice(0, -5)
+      try {
+        const tab = this.read(id)
+        if (tab && tab.pages.length && id === 'history-' + tab.id) yield { id, tab, updatedAt: statSync(this.file(id)).mtimeMs }
+      } catch { /* A damaged layout must not hide other saved workspaces. */ }
+    }
   }
 
   capture(tabId: string) {
@@ -51,21 +83,34 @@ export class Workspaces {
     const byId = new Map(sessions.map(s => [s.id, s]))
     const firstTask = tab.taskId ?? tab.pages.flatMap(p => [...terminalPanes(p)])
       .map(p => byId.get(p.sessionId)?.taskId ?? this.agents.restoring(p.sessionId)?.taskId).find(Boolean)
-    const root = this.layout.rootTask(firstTask)
-    if (root) {
-      const saved = saveTab(tab, byId, (id, taskId) => this.agents.capture(id, taskId))
-      if (saved.pages.length) writeJson(this.file(root), { version: 1, root, tab: saved })
-    }
+    const task = this.layout.rootTask(firstTask)
+    const history = 'history-' + tabId
+    if (!task && !this.requests.hasHistory(tabId)) return
+    const root = task ?? history
+    const saved = saveTab(tab, byId, (id, taskId) => this.agents.capture(id, taskId))
+    if (saved.pages.length) writeJson(this.file(root), { version: 1, root, tab: saved })
   }
 
   // The last pane can also be closed directly from the terminal tab strip.
-  captureLast(paneId: string) {
+  captureLast(paneId: string, historyOnly = false) {
     const last = this.layout.listTabs().find(tab => tab.panes.length === 1 && tab.panes[0].paneId === paneId)
-    if (last) this.capture(last.tabId)
+    if (last && (!historyOnly || this.requests.hasHistory(last.tabId))) this.capture(last.tabId)
   }
 
   openSession(sessionId: string, tabId?: string) {
     const pane = this.layout.current(sessionId)
+    if (!pane.tabId && !pane.taskId) {
+      // A Task-less workspace owns its recording setting and board by tab ID.
+      // Recover only an exact saved pane, never another tab with the same cwd.
+      const contains = (page: SavedTab['pages'][number]): boolean => page.kind === 'terminal'
+        ? page.id === pane.paneId
+        : contains(page.first) || contains(page.second)
+      for (const { id, tab } of this.savedHistories()) {
+        if (!tab.pages.some(contains)) continue
+        const restored = this.open(id)
+        return this.layout.openSession(sessionId, restored.tabId)
+      }
+    }
     if (!pane.tabId && pane.taskId) {
       const root = this.layout.rootTask(pane.taskId)!
       const open = this.openTabs().get(root)
@@ -148,8 +193,9 @@ export class Workspaces {
   }
 
   open(taskId: string): WorkspaceResult {
-    const root = this.layout.rootTask(this.tasks.get(taskId).id)!
-    const open = this.openTabs().get(root)
+    const history = /^history-[0-9a-f-]{36}$/i.test(taskId)
+    const root = history ? taskId : this.layout.rootTask(this.tasks.get(taskId).id)!
+    const open = history ? this.layout.listTabs().find(t => root === 'history-' + t.tabId)?.tabId : this.openTabs().get(root)
     if (open) return { tabId: open, restored: false, warnings: [] }
 
     const warnings: string[] = []
@@ -162,6 +208,7 @@ export class Workspaces {
       warnings.push('Could not read the saved workspace. Only the Task was opened.')
       saved = { id: randomUUID(), name: 'Workspace', pages: [] }
     }
+    if (history && (!saved || root !== 'history-' + saved.id)) throw new Error('Saved workspace is unavailable')
     saved ??= this.fromTasks(root, running, warnings)
     if (this.layout.listTabs().some(t => t.tabId === saved.id)) saved.id = randomUUID()
     const claimed = new Set<string>()
@@ -232,7 +279,7 @@ export class Workspaces {
       return { kind: 'terminal' as const, id: paneId, sessionId }
     }
     let tab = restoreTab(saved, start)
-    if (!hasTask) {
+    if (!hasTask && !history) {
       const task = this.tasks.show(root)
       const leaf = start({ kind: 'terminal', id: randomUUID(), name: '1', taskId: root, cwd: task.effectiveWorkingDirectory })
       if (leaf) {
@@ -247,6 +294,7 @@ export class Workspaces {
       if (leaf) tab.pages.push(leaf)
     }
     this.layout.restoreWorkspace(tab)
+    if (history) this.remove(root)
     return { tabId: tab.id, restored: true, warnings }
   }
 }

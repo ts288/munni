@@ -1,12 +1,17 @@
+import { workerDirectory } from '../runtime/group-git'
+import { readCommit } from '../runtime/git-status'
+import type { RegisterCommit, RequestCaller, RequestStart } from '../shared/requests'
 import { QuickChat } from './quick-chat'
+import { RequestStore } from './request-store'
 import { createServer, type Socket } from 'node:net'
 import { launchWorker } from './worker-launch'
-import { constants, copyFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { constants, copyFileSync, realpathSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { buildVersion, readMessages, sendMessage } from '../runtime/socket'
 import { protocolVersion, type Request, type ServerEvent } from '../shared/protocol'
-import type { LayoutFocus } from '../shared/types'
+import type { Activity } from '../shared/work'
+import type { AgentIdentity, LayoutFocus } from '../shared/types'
 import { Layout } from './layout'
 import { AgentLinks } from './agent-links'
 import { Workspaces } from './workspaces'
@@ -36,6 +41,16 @@ export function createTerminalServer(dataDirectory: string) {
       sendMessage(socket, event)
     }
   }
+  const requests = new RequestStore(join(dataDirectory, 'requests'), emit)
+  function observeActivity(activity: Activity) {
+    try { requests.observe(activity) }
+    catch (error) { console.error('Could not save request observation', error) }
+    return activity
+  }
+  function endRequest(sessionId: string, interrupted = false) {
+    try { requests.finish(sessionId, interrupted) }
+    catch (error) { console.error('Could not save request status', error) }
+  }
   let recoveryCopy: string | undefined
   function persistLayout() {
     try {
@@ -50,8 +65,14 @@ export function createTerminalServer(dataDirectory: string) {
     } catch (error) { console.error('Could not save workspace layout', error) }
   }
   function layoutEvent(event: ServerEvent) {
-    if (!stopping && (event.event === 'session.exited' || event.event === 'session.removed')) {
-      quick.remove(event.sessionId)
+    if (!stopping) {
+      if (event.event === 'session.exited' || event.event === 'session.removed') {
+        quick.remove(event.sessionId)
+        endRequest(event.sessionId, true)
+      }
+      if (event.event === 'agent.state' && (event.state === 'done' || event.state === 'error')) {
+        endRequest(event.sessionId, event.state === 'error')
+      }
     }
     // Shutdown also causes PTY exit callbacks. Keep the pre-shutdown layout.
     if (event.event === 'agent.state' || event.event === 'shell.state') {
@@ -75,7 +96,19 @@ export function createTerminalServer(dataDirectory: string) {
     if (saved && !agents.caller(id)) agents.fromHook({ ...saved, sessionId: id, paneId, source: 'resume' })
     const agent = agents.caller(id)
     if (agent) quick.bind({ ...agent, paneId, sessionId: id, source: 'resume' })
-  }, id => inbox.input(id))
+  }, (id, submitted) => {
+    inbox.input(id)
+    if (submitted) quick.input(id)
+  }, paneId => {
+    if (stopping) return
+    try { workspaces.captureLast(paneId, true) }
+    catch (error) { console.error('Could not save workspace history', error) }
+  }, id => {
+    if (stopping) return
+    quick.remove(id)
+    agents.prune()
+    endRequest(id, true)
+  })
   let agentTimer: NodeJS.Timeout | undefined
   function watchLayout(socket: Socket, watch: boolean) {
     if (watch) {
@@ -116,10 +149,84 @@ export function createTerminalServer(dataDirectory: string) {
   }
   const conversations = new ConversationStore(dataDirectory)
   const layout = new Layout(sessions, tasks, layoutEvent, dataDirectory, conversations, plans)
-  const agents = new AgentLinks(sessions, layout, tasks, conversations, () => layoutEvent({ event: 'layout.changed' }))
+  const agents = new AgentLinks(sessions, layout, tasks, conversations, () => {
+    for (const id of requests.activeSessions()) if (!sessions.foreground(id)) endRequest(id, true)
+    layoutEvent({ event: 'layout.changed' })
+  })
   const quick = new QuickChat(sessions, layout, agents, sessionId => emit({ event: 'quick.changed', sessionId }))
   inbox = new Inbox(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), tasks, sessions, agents)
-  const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations)
+  const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations, requests)
+  async function codexRequest(params: RequestCaller, start: RequestStart | undefined,
+    agent: AgentIdentity, taskId: string | null) {
+    const { sessionId, tabId, paneId } = params.link
+    if (params.ticket !== undefined) throw new Error('Codex uses the current user turn')
+    const board = requests.show(tabId)
+    if (!board.enabled) {
+      if (start) throw new Error('Request recording is off')
+      return { enabled: false }
+    }
+    sessions.refreshAgents(sessionId)
+    const turnId = await quick.recordingTurn(sessionId, agent.conversationId)
+    // The PTY, Task or workspace may have changed during the App Server read.
+    const current = agents.lookup(agent)
+    if (!turnId || !current || current.sessionId !== sessionId || current.paneId !== paneId ||
+        current.tabId !== tabId || current.taskId !== taskId || !requests.show(tabId).enabled) {
+      throw new Error('No verified active user turn in a recording workspace')
+    }
+    if (!start) {
+      const pending = requests.prepare(tabId, sessionId, agent, turnId)
+      if (!pending) throw new Error('This turn is already recorded')
+      return requests.list(sessionId, pending.ticket, taskId)
+    }
+    const ticket = requests.reviewedTicket(sessionId, turnId)
+    if (!requests.owns(sessionId, agent, tabId)) throw new Error('Request does not belong to this conversation')
+    const directory = agents.directory(sessionId, agent.provider) ?? current.initialCwd
+    return requests.start({ ...start, ticket }, taskId, directory, agent.provider)
+  }
+
+  function commitSource(input: RegisterCommit) {
+    const { link, requestId, taskId } = input
+    const { sessionId, tabId } = link
+    const agent = agents.caller(sessionId, link)
+    const pane = agent && agents.lookup(agent)
+    if (!agent || !pane || pane.sessionId !== sessionId || pane.tabId !== tabId || pane.paneId !== link.paneId ||
+        (requestId !== undefined) === (taskId !== undefined) || typeof (requestId ?? taskId) !== 'string' || !(requestId ?? taskId)) {
+      throw new Error('Invalid commit caller or owner')
+    }
+    requests.checkCommit(tabId, sessionId, requestId, pane.taskId)
+    const cwd = agents.directory(sessionId, agent.provider) ?? pane.initialCwd
+    const directories = [cwd]
+    if (requestId) {
+      if (!requests.owns(sessionId, agent, tabId)) throw new Error('This request belongs to another conversation')
+      // A coordinator can work across the repositories in its own confirmed plan.
+      const plan = pane.taskId && plans.show(pane.taskId)
+      if (plan && plan.status === 'confirmed') {
+        for (const group of plan.groups ?? []) if (group.repository) directories.push(group.repository)
+      }
+    } else {
+      if (!taskId || pane.taskId !== taskId) throw new Error('Expected the assigned Task')
+      const task = tasks.get(taskId)
+      const plan = task.parentTaskId ? plans.show(task.parentTaskId) : null
+      const worker = plan?.workers.find(w => w.taskId === taskId)
+      const phase = plan?.phases.find(p => p.taskId === taskId)
+      const group = plan?.groups?.find(g => phase && g.phaseIds.includes(phase.id))
+      if (plan?.status !== 'confirmed' || !worker || !phase || !group?.repository ||
+          workerDirectory(plan, group, phase.id, task.workingDirectory) !== realpathSync(cwd) ||
+          (worker.worktree && realpathSync(worker.worktree) !== realpathSync(cwd))) {
+        throw new Error('Expected a confirmed worker in its assigned worktree')
+      }
+    }
+    return { directories, conversation: conversationKey(agent), taskId: pane.taskId }
+  }
+
+  async function registerCommit(input: RegisterCommit) {
+    const source = commitSource(input)
+    const commit = await readCommit(source.directories, input.worktreeId, input.sha)
+    if (stopping || JSON.stringify(source) !== JSON.stringify(commitSource(input))) throw new Error('Commit caller changed')
+    const owner = input.requestId ? { requestId: input.requestId } : { taskId: input.taskId! }
+    return requests.register(input.link.tabId, input.link.sessionId, { ...commit, ...owner })
+  }
+
   const server = createServer(socket => {
     const attached = new Set<string>()
     const composing = new Set<string>()
@@ -209,15 +316,75 @@ export function createTerminalServer(dataDirectory: string) {
             const link = agents.lookup(request.params)
             if (link?.sessionId === sessionId && link.paneId === paneId &&
                 ['submit', 'permission', 'stop', 'interrupt'].includes(signal)) {
+              if (link.tabId && (signal === 'stop' || signal === 'interrupt')) {
+                const { turnId } = request.params
+                if (requests.stale(sessionId, turnId) || quick.ended(sessionId, turnId)) return respond()
+                if (requests.owns(sessionId, request.params, link.tabId)) endRequest(sessionId, signal === 'interrupt')
+              }
               sessions.agentSignal(sessionId, signal, request.params.question === true ? 'question' : undefined)
               quick.signal(request.params)
+              if (signal === 'submit' && link.tabId) {
+                if (request.params.internal) return respond()
+                const ticket = requests.prepare(link.tabId, sessionId, request.params, request.params.turnId)
+                return respond(link.taskId ? { ...ticket, contextTask: link.taskId } : ticket)
+              }
             }
             return respond()
           }
           case 'agent.bind': {
-            const result = agents.fromHook(request.params)
-            if (result?.status !== 'conflict') quick.bind(request.params)
+            const agent = request.params
+            const previous = agents.caller(agent.sessionId)
+            const same = previous && conversationKey(previous) === conversationKey(agent) && agent.source !== 'clear'
+            const result = agents.fromHook(agent)
+            if (result?.status === 'conflict') {
+              endRequest(agent.sessionId, true)
+              quick.remove(agent.sessionId)
+              return respond(result)
+            }
+            const bound = agents.lookup(agent)
+            if (bound?.sessionId !== agent.sessionId || bound.paneId !== agent.paneId) return respond()
+            if (!same || result?.status === 'restored') endRequest(agent.sessionId, true)
+            quick.bind(agent)
+            if (agent.provider === 'codex' && agent.instructionsHash) {
+              const reset = agent.source === 'compact' || agent.source === 'clear'
+              const includeSkills = conversations.includeSkills(agent, agent.instructionsHash, reset)
+              return respond({ ...result, status: result?.status ?? 'bound', includeSkills })
+            }
             return respond(result)
+          }
+          case 'commit.register':
+            return void registerCommit(request.params).then(respond, error => sendMessage(socket, {
+              id: request.id, ok: false, error: error instanceof Error ? error.message : 'Could not register commit',
+            }))
+          case 'requests.show':
+          case 'requests.change': {
+            const { tabId } = request.params
+            if (!layout.listTabs().some(t => t.tabId === tabId)) throw new Error('Workspace no longer exists')
+            return respond(request.method === 'requests.show' ? requests.show(tabId) : requests.change(request.params))
+          }
+          case 'requests.list':
+          case 'requests.start':
+          case 'requests.update': {
+            const { link } = request.params
+            const agent = agents.caller(link.sessionId, link)
+            const pane = agent && agents.lookup(agent)
+            if (!agent || !pane || pane.sessionId !== link.sessionId || pane.paneId !== link.paneId ||
+                pane.tabId !== link.tabId) {
+              throw new Error('Request does not belong to this conversation')
+            }
+            if (request.method !== 'requests.update' && agent.provider === 'codex') {
+              const start = request.method === 'requests.start' ? request.params : undefined
+              return void codexRequest(request.params, start, agent, pane.taskId).then(respond, error =>
+                sendMessage(socket, { id: request.id, ok: false, error: error.message }))
+            }
+            if (!requests.owns(link.sessionId, agent, link.tabId)) throw new Error('Request does not belong to this conversation')
+            if (request.method === 'requests.list') return respond(requests.list(link.sessionId, request.params.ticket ?? '', pane.taskId))
+            if (request.method === 'requests.start') {
+              const directory = agents.directory(link.sessionId, agent.provider) ?? pane.initialCwd
+              return void requests.start(request.params, pane.taskId, directory, agent.provider).then(respond)
+            }
+            requests.update(link.sessionId, request.params.id, request.params, pane.taskId ?? undefined)
+            return respond()
           }
           case 'agent.remember': {
             const { taskId } = request.params
@@ -291,22 +458,50 @@ export function createTerminalServer(dataDirectory: string) {
             return inbox.wait(request.params, request.params.timeout, socket, respond,
               error => sendMessage(socket, { id: request.id, ok: false, error: error.message }))
           case 'work.show':
-            return respond(work.show(request.params.taskId, request.params.since, request.params.before))
+            return respond(work.show(request.params.taskId, request.params.since, request.params.before, request.params.scope))
           case 'work.add': {
-            const note = work.add(request.params)
+            const input = request.params
+            const { taskId, link } = input
+            let author
+            if (link && (link.agent || agents.caller(link.sessionId))) {
+              const agent = agents.caller(link.sessionId, link)
+              const bound = agent && agents.lookup(agent)
+              // Main may answer an assigned worker's question. A direct turn or
+              // handoff must still come from the terminal linked to its own Task.
+              const resolveChild = input.kind === 'resolution' && bound?.taskId === layout.rootTask(taskId)
+              layout.checkLink(link, resolveChild ? bound?.taskId ?? undefined : taskId)
+              if (!agent || bound?.sessionId !== link.sessionId || (!resolveChild && bound.taskId !== taskId) || link.sessionId !== input.sessionId ||
+                  sessions.foreground(link.sessionId) !== agent.provider) throw new Error('Expected a verified conversation')
+              const conversationRef = createHash('sha256').update(conversationKey(agent)).digest('hex')
+              let main = false
+              if (input.kind === 'outcome') {
+                const current = work.show(taskId)
+                const root = current.nodes.find(n => n.id === current.rootId)
+                const receipt = root?.implementation
+                // A newly opened terminal can be the only agent on a Task. Require
+                // continuity with the actual delivery or this plan's author.
+                const original = receipt?.conversationRef ?? root?.mainRef
+                main = taskId === current.rootId && original === conversationRef &&
+                  (!receipt || !!receipt.conversationRef || receipt.sessionId === link.sessionId)
+              }
+              author = { conversationRef, workspaceId: link.tabId, main }
+            }
+            const note = work.add(input, author)
             const { kind } = note
-            const sessionId = kind === 'resolution' ? work.resolvedSession(note.resolves!) : note.sessionId
-            if (sessionId && sessions.list().some(s => s.id === sessionId && s.taskId === note.taskId)) {
+            const target = kind === 'resolution' ? work.resolvedRequest(note.resolves!) : note
+            const sessionId = target?.sessionId
+            if (sessionId && sessions.list().some(s => s.id === sessionId && s.taskId === note.taskId) &&
+                (!target.conversationRef || target.conversationRef === agents.reference(sessionId, sessions.foreground(sessionId)))) {
               // A turn's --action is a Context reminder. Only open requests outlive Stop.
               if (kind === 'question' || kind === 'approval') sessions.agentSignal(sessionId, 'request')
               else if (kind === 'resolution') sessions.agentSignal(sessionId, 'resolved')
             }
-            return respond(note)
+            return respond(observeActivity(note))
           }
           case 'work.evidence':
             return respond(work.evidence(request.params.taskId, request.params.seq))
           case 'test.record':
-            return respond(work.record(request.params))
+            return respond(observeActivity(work.record(request.params)))
           case 'plan.devFix':
             return respond(requestDevFix(request.params, plans, tasks, sessions, dataDirectory))
           case 'plan.review':
@@ -316,7 +511,10 @@ export function createTerminalServer(dataDirectory: string) {
           case 'plan.implement':
           case 'plan.implementAssigned':
             requestImplementation(request.params, plans, tasks, sessions)
-            work.delivered(request.params)
+            {
+              const agent = agents.caller(request.params.sessionId)
+              work.delivered(request.params, agent && createHash('sha256').update(conversationKey(agent)).digest('hex'))
+            }
             return respond()
           case 'plan.show':
             return respond(plans.show(request.params.taskId))
@@ -336,7 +534,8 @@ export function createTerminalServer(dataDirectory: string) {
             const saved = plans.update(taskId, plan, reason)
             if (before?.revision !== saved.revision) {
               const entry = saved.history.at(-1)!
-              work.track(taskId, 'plan', [entry.reason, ...entry.changes].filter(Boolean).join(' · '), saved.revision)
+              work.track(taskId, 'plan', [entry.reason, ...entry.changes].filter(Boolean).join(' · '), saved.revision,
+                agent && createHash('sha256').update(conversationKey(agent)).digest('hex'))
             }
             if (link) {
               try { agents.remember(agent, link.sessionId, taskId) }
@@ -382,7 +581,7 @@ export function createTerminalServer(dataDirectory: string) {
             })
           }
           case 'task.create': {
-            const { link, ...input } = request.params
+            const { link, requestId, ...input } = request.params
             if (link) layout.checkLink(link)
             const agent = link && agents.caller(link.sessionId, link, null)
             const task = tasks.create(input)
@@ -390,6 +589,8 @@ export function createTerminalServer(dataDirectory: string) {
             work.track(task.id, 'task', 'Added · ' + task.title)
             emit({ event: 'task.changed' })
             if (link) {
+              try { requests.linkTask(link.tabId, link.sessionId, task.id, requestId) }
+              catch (error) { console.error('Could not associate request with Task', error) }
               try { agents.remember(agent, link.sessionId, task.id) }
               catch (error) { throw new Error(`Task ${task.id} was created and linked, but remembering the conversation failed. ${(error as Error).message}`) }
             }
@@ -416,6 +617,7 @@ export function createTerminalServer(dataDirectory: string) {
             checkWorker(taskId)
             const task = tasks.get(taskId)
             tasks.delete(taskId)
+            try { requests.removeTask(taskId) } catch (error) { console.error('Could not remove Task commit links', error) }
             try { workspaces.remove(taskId) } catch (error) { console.error('Could not remove workspace record', error) }
             try { conversations.removeTask(taskId) } catch (error) { console.error('Could not remove conversation links', error) }
             if (task.parentTaskId) work.track(task.parentTaskId, 'task', 'Removed · ' + task.title)

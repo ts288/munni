@@ -46,7 +46,7 @@ export function useLayoutSync(connected: boolean, selectionVersion: RefObject<nu
     const unsubscribe = window.munni.terminal.onChanged(event => {
       if (event?.event === 'layout.focus') {
         focus(event.tabId, event.paneId)
-      } else if (event?.event !== 'plan.changed' && event?.event !== 'work.changed') void refresh()
+      } else if (event?.event !== 'requests.changed' && event?.event !== 'plan.changed' && event?.event !== 'work.changed') void refresh()
     })
     void refresh()
     return () => { disposed = true; unsubscribe() }

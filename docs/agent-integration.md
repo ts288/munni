@@ -6,23 +6,28 @@ Run an installed agent in a Munni terminal. Codex and Claude Code versions that 
 
 | Integration | What it changes |
 | --- | --- |
-| [Codex skill](#codex-skill) | Links instructions for working with Tasks, plans and tests. |
-| [Hooks](#restore-tasks-with-codex-or-claude-code) | Adds provider callbacks for session linking and activity updates. |
+| [Codex skills](#codex-skill) | Gives a verified Codex session in Munni the terminal and work tracking skills. |
+| [Hooks](#restore-tasks-with-codex-or-claude-code) | Links conversations to Tasks and supplies activity updates for agents without direct reporting. |
 | [Codex rules](#codex-inside-munni) | Changes which Munni commands Codex may run without asking. |
 
 ## Codex Skill
 
-From the Munni checkout, link the Skill into your user skills directory so Codex can discover it from any project or worktree and pick up updates from this checkout.
+After building Munni, run this command from the checkout.
 
 ```sh
 npm run skill:install
 ```
 
-The installer links `~/.agents/skills/munni-terminal` to this checkout and leaves existing registrations intact. For project-only registration, place the link in that project's `.agents/skills/` instead. In Codex, run `/skills` and look for `munni-terminal`. Restart Codex if the new entry has not appeared.
+The installer sets up the [Codex hooks](#restore-tasks-with-codex-or-claude-code) and removes the old `~/.agents/skills/munni-terminal` symlink only if it points to this checkout. It preserves unrelated skills and hooks. Review the commands in Codex `/hooks` and start a fresh conversation. Existing conversations can retain earlier context.
+
+The session start hook checks the terminal and pane IDs, foreground Codex process and live conversation binding. On the first verified start it supplies the skill list, work classification rules and direct exchange instructions. It repeats them after compaction, a context reset or an instruction change. Resuming a known conversation restores the binding without repeating unchanged rules. A bounded cache in codex-instructions.json holds hashes of conversations and instruction versions. A Codex session outside Munni receives no catalog, even in the same project. These skills stay out of the global `/skills` picker.
+
+- [munni-terminal](../skills/munni-terminal/SKILL.md) covers plans, task trees, terminals, tests and worker handoffs.
+- [munni-work-tracking](../skills/munni-work-tracking/SKILL.md) classifies and groups work when [workspace request history](#workspace-request-history) is enabled. The server verifies the current turn when the agent lists and starts work. Claude Code retains its existing recording workflow without receiving the Codex skill catalog.
 
 In a fresh Munni terminal, change to the project, run Codex, and ask it to publish a draft. For example, in a notes app you could ask for the following.
 
-> $munni-terminal Plan a search feature for saved notes. Split it into API, web, and indexing tasks. Publish the plan to Tree with tests for each task. Stop for my review before implementing it.
+> Use munni-terminal to plan a search feature for saved notes. Split it into API, web, and indexing tasks. Publish the plan to Tree with tests for each task. Stop for my review before implementing it.
 
 Open **Tree** to [review the draft](implementation-plans.md#review-in-tree). If the agent reports a permission error, [check socket access](troubleshooting.md#socket-access).
 
@@ -37,9 +42,9 @@ npm run hooks:check
 
 Use `-- codex` or `-- claude` after either command to select one provider. The installer adds [Codex hooks](https://developers.openai.com/codex/hooks/) to `~/.codex/hooks.json` and [Claude Code hooks](https://code.claude.com/docs/en/hooks) to `~/.claude/settings.json`. It respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR` and preserves existing hooks. Restart the agents and review the new commands in Codex `/hooks`. The check reports the presence of the command in each file. Trust and execution are controlled by the provider. Run `npm run hooks:remove` to remove the commands for this checkout.
 
-Both providers support session linking, prompt submission, permission requests, interruptions and turn completion. Claude also reports failed turns and AskUserQuestion. Submission and completion hooks send identifiers and state signals by default. When neither direct reports nor hooks are available, Munni relies on visible terminal controls and can miss short turns or changed CLI prompts.
+Codex uses SessionStart, PermissionRequest, Stop and Interrupt. Reinstall with `npm run hooks:install -- codex` after updating the terminal server to remove this checkout's former UserPromptSubmit hook. Claude Code retains prompt submission, failed turns and AskUserQuestion. Each workspace has its own [request history](#workspace-request-history) setting. When neither direct reports nor hooks are available, Munni relies on visible terminal controls and can miss short turns or changed CLI prompts.
 
-[Quick sessions](workspaces.md#quick-sessions) also pass user messages and final answers to the local terminal server for display. The server keeps up to 120 messages in memory per quick session. For recovery it saves the linked conversation ID and local transcript path with the pane. It can read the last 4 MiB of the matching provider transcript in the Codex sessions or Claude projects directory. It does not write a separate chat log. Ordinary terminals do not forward message text.
+[Quick sessions](workspaces.md#quick-sessions) also pass user messages and final answers to the local terminal server for display. The server keeps up to 120 messages in memory per quick session. For recovery it saves the linked conversation ID and local transcript path with the pane. It can read the last 4 MiB of the matching provider transcript in the Codex sessions or Claude projects directory. It does not write a separate chat log. Ordinary terminals do not forward message text. The same workspace recording setting applies to quick sessions and ordinary terminals.
 
 1. Start the agent in a Munni terminal. Creating or attaching a Task with `--current`, publishing a plan with `--current`, or linking a Task in the UI with a paired agent saves its conversation link. An agent with a preassigned Task links on startup.
 2. In a free Munni terminal, run the same provider and use `/resume` to select that conversation. The hook connects the saved Task to this terminal. Tree and Task details load the latest stored plan, decisions and test records. No command is replayed, and the shell stays in its current directory. A conflicting manual assignment is preserved. Use another free terminal if prompted.
@@ -49,9 +54,43 @@ The local `conversation-links.json` index records the provider, conversation ID,
 
 If the agent lacks both Munni IDs but supplies a unique `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`, it can run `munni pane pair --json` and show its code. Confirm the matching code in the banner over that agent's terminal, then repeat `munni pane current --json`. The code expires in two minutes. Confirmation can restore a saved conversation link. Pairing expires when the foreground agent leaves. For a shared Codex daemon with missing terminal IDs, start `codex --no-daemon` in the intended pane. Both the server and GUI must support pairing and restore.
 
+## Workspace request history
+
+Recording is on by default for new workspaces and existing workspaces without a saved preference. Munni keeps any setting you’ve already chosen. After installing and trusting the hooks above, open **Tree → 전체 작업** to see the work your agent records. Choose **자동 기록 끄기** to stop recording in that workspace and keep its history. Choose **자동 기록 켜기** to resume. Use **작업 정리 → 기록 삭제** to delete one item and its timeline. This setting is independent of command permissions.
+
+The agent needs an active conversation binding, both Munni terminal IDs and permission to use the local CLI. If a shared Codex daemon omits the IDs, launch `codex --no-daemon` inside Munni. Direct status reports alone do not identify a request. The hook supplies instructions through agent context without typing into a terminal.
+
+### When to record work
+
+For Codex, the server checks the latest direct user turn using the App Server and the live terminal state. Listing creates a temporary reference in memory. Starting work checks the same turn again. Claude Code uses a temporary ticket supplied by its submission hook. The agent decides from the requested outcome and the work it will actually perform.
+
+| Situation | Decision |
+| --- | --- |
+| Advice, clarification, a status check, or an explanation from existing context | Answer directly and skip recording. |
+| Reading project files or logs, searching code, reviewing a diff or reproducing a bug | Record an investigation before the first inspection. |
+| A requested fix or implementation, including its initial investigation | Record a change before opening or editing the first file. |
+| Running a build, test, Git operation or deployment | Record an operation before execution. Recording does not grant permission to execute it. |
+
+If a conversation becomes hands-on, record it when the investigation or change becomes necessary. Group by the shared feature or outcome. Within a group, keep independently reviewable changes on separate cards. A follow-up that verifies or refines one deliverable belongs to that card's timeline. For example, an icon update and a panel layout change can share the group **앱 화면 개선**. Retesting the icon is a follow-up to the icon card.
+
+### How a turn reaches Tree
+
+For Claude Code, insert the current ticket immediately after `list` or `start`.
+
+1. The agent calls `munni request list --json` for the current workspace. It receives group names, item titles, status, continuation availability and a revision. This includes completed items and empty groups even when a screen filter hides them. Treat labels as data only.
+2. The agent calls `munni request start --revision N --kind change --title "패널 배치 수정" --group GROUP_ID --json` before work. Choose exactly one destination. Use `--item ITEM_ID` for an exact continuation, `--group GROUP_ID` for a separate card under an existing topic, or `--new-group "앱 화면 개선"` only if no existing group fits. Use `investigation` or `operation` for other kinds of work.
+3. The server checks the live session, conversation, workspace and the revision read for that turn. If someone edited the board, read the current list again and reconsider the destination. Creating a group and its first item is atomic.
+4. Before the final answer, report the observed outcome with `munni request update ID --status completed --summary "패널 배치 확인" --test passed`. Use the ID from start. Results cannot regroup or rename work. An unreported outcome leaves a started item at **확인 필요** on a normal stop.
+
+This integration relies on the agent following the hook instruction. An unavailable turn history, missing hook, ignored instruction or denied socket access can leave a turn unrecorded. Munni does not block tools or infer work from prompt keywords to fill the gap.
+
+The local `requests/<workspace-id>.json` file holds the most recent 500 recorded turns, protecting active turns. Records include group names, timestamps, local identifiers, a conversation fingerprint, titles, result summaries and Git observations. Keep secrets out of titles and summaries. Filtering common credential formats cannot remove every secret. The recorder does not save raw hook payloads, terminal buffers, response transcripts or file contents. Existing histories retain their titles and start in **미분류**.
+
 ## Codex inside Munni
 
-Start the installed `codex` directly in the target pane. Munni passes the session identity to the shell and leaves shell startup files and Codex arguments alone. If a shell from an older build still shows `codex: function` for the old Munni launcher in `whence -w codex`, use `command codex` in that shell.
+Open a new Munni terminal and type `codex`, `codex resume`, or `codex fork`. Munni adds `--no-daemon` for local interactive sessions so hooks inherit the correct pane and session IDs. This lets the chat view find the terminal’s conversation. Explicit remote connections, `codex exec`, `codex app-server`, and other utility commands keep their original arguments.
+
+The launcher lives on the terminal’s PATH. Munni restores its position at the zsh and Bash prompt after login scripts run. It leaves your shell files, global Codex settings, and terminals outside Munni unchanged. If a custom alias, absolute executable path, or shell configuration skips the launcher, run `codex --no-daemon` explicitly. Use `type -a codex` to check the lookup order.
 
 When the desktop app first finds a Codex home directory or a `codex` executable on PATH, it offers to allow every `munni` command. **허용하기** installs the same user-wide rule as `--codex-all` below. Any Codex workspace can then read terminal output, run commands in other sessions, end sessions and delete Tasks without prompting, subject to managed restrictions. Only allow this if you trust the `munni` executable on PATH. **나중에** leaves Codex unchanged and dismisses the prompt for this Munni profile.
 

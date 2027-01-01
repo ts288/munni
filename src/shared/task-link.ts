@@ -23,7 +23,7 @@ export async function linkTask(request: Request, link: PaneLink, taskId: string)
   if (await linkedTask(request, link) !== taskId) throw new Error('Could not verify the Task link')
 }
 
-export async function createLinkedTask(request: Request, link: PaneLink, input: TaskCreate) {
+export async function createLinkedTask(request: Request, link: PaneLink, input: TaskCreate & { requestId?: string }) {
   if (await linkedTask(request, link)) throw new Error('Terminal is already linked. Reuse its Task or select a free terminal.')
   const task = await request('task.create', { ...input, link })
   try {

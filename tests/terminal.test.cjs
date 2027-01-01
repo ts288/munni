@@ -1365,13 +1365,47 @@ test('corrupt archives and option-like conversation IDs cannot launch commands',
   assert.deepEqual(shells[3].args, ['-l'])
 })
 
+test('Munni skills follow only a live Codex session, including restart and compaction', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const event = { hook_event_name: 'SessionStart', source: 'startup', session_id: 'local', cwd: dir }
+  const start = extra => sessionStart('codex', Readable.from([JSON.stringify({ ...event, ...extra })]))
+  // The same working directory alone never activates a skill.
+  assert.equal(await start(), undefined)
+  process.env.MUNNI_SESSION_ID = pane.sessionId
+  assert.equal(await start(), undefined)
+  process.env.MUNNI_PANE_ID = pane.paneId
+  await assert.rejects(start(), /matching agent/)
+  shells[0].process = 'codex'
+  assert.equal(await start({ agent_id: 'subagent' }), undefined)
+  for (const source of ['startup', 'resume', 'compact', 'clear', 'fork']) {
+    const reply = await start({ source, session_id: source === 'fork' ? 'new-fork' : 'local' })
+    if (source === 'resume') {
+      assert.equal(reply, undefined)
+      continue
+    }
+    const { hookEventName, additionalContext } = reply.hookSpecificOutput
+    assert.equal(hookEventName, 'SessionStart')
+    for (const name of ['munni-terminal', 'munni-work-tracking', 'munni-commit-tracking']) {
+      const file = join(__dirname, '../skills', name, 'SKILL.md')
+      assert.ok(additionalContext.includes(JSON.stringify(file)))
+    }
+    assert.match(additionalContext, /munni request start --revision/)
+  }
+  assert.equal(await start({ source: 'compact', session_id: 'stale' }), undefined)
+  assert.equal(await start({ hook_event_name: 'UserPromptSubmit', prompt: 'Fix' }), undefined)
+  await assert.rejects(hook({ ...pane, paneId: 'wrong' }, 'codex', 'local', 'startup'), /matching agent/)
+})
+
 for (const provider of ['codex', 'claude']) {
   test(provider + ' /resume reconnects an existing draft, context and checks in a new workspace after restart', async t => {
     const { dir, last, shells, restart } = fixture(t)
     const first = await request('tab.create', { cwd: dir })
     shells[0].process = provider
     const conversationId = 'thread-123'
-    assert.equal(await hook(first, provider, conversationId, 'startup'), undefined)
+    const start = await hook(first, provider, conversationId, 'startup')
+    if (provider === 'claude') assert.equal(start, undefined)
+    else assert.ok(start.hookSpecificOutput.additionalContext.includes('munni-terminal'))
     await taskCommand('create', ['--current', '--title', 'Original', '--project', dir, '--json'])
     const taskId = last().id
     await request('plan.update', { taskId, plan: { goal: 'Feature', approach: 'Implement', prs: [], tests: [
@@ -1392,6 +1426,7 @@ for (const provider of ['codex', 'claude']) {
     const before = await request('work.show', { taskId })
     const reply = await hook(target, provider, conversationId, 'resume')
     assert.ok(reply.hookSpecificOutput.additionalContext.includes(taskId))
+    assert.equal(reply.hookSpecificOutput.additionalContext.includes('munni-work-tracking'), false)
     const { tabs, sessions } = await request('layout.snapshot', {})
     assert.deepEqual(tabs.map(tab => tab.id), [other.tabId, target.tabId])
     assert.deepEqual(tabs.map(tab => tab.taskId), [null, taskId])
@@ -1399,7 +1434,8 @@ for (const provider of ['codex', 'claude']) {
     assert.equal(sessions[1].taskId, taskId)
     assert.equal(before.checks.length, 1)
     assert.equal(before.nodes[0].planStatus, 'draft')
-    await hook(target, provider, conversationId, 'resume')
+    const repeat = await hook(target, provider, conversationId, 'resume')
+    if (provider === 'codex') assert.equal(repeat, undefined)
     assert.deepEqual(await request('work.show', { taskId }), before)
     assert.equal((await request('task.list', {})).length, 1)
     assert.equal(readFileSync(index, 'utf8'), saved)
@@ -1454,6 +1490,7 @@ test('protect unrelated assignments on resume, retain identity across terminal c
   shells[1].process = 'codex'
   const reply = await hook(second, 'codex', 'work', 'resume')
   assert.match(reply.systemMessage, /another|already linked/)
+  assert.equal(reply.hookSpecificOutput, undefined)
   assert.equal((await request('pane.current', { sessionId: second.sessionId })).taskId, b.id)
   const agent = { provider: 'codex', conversationId: 'work' }
   await assert.rejects(request('pane.current', { sessionId: second.sessionId, agent }), /already linked/)
@@ -2020,7 +2057,6 @@ test('Codex reports idle before its startup spinner and owns status through hook
   assert.equal((await state()).agentState, 'idle')
   await hook(pane, 'codex', 'direct', 'startup')
   assert.equal((await request('agent.lookup', { provider: 'codex', conversationId: 'direct' })).sessionId, pane.sessionId)
-  await signal('UserPromptSubmit')
   shell.output('\x1b]0;⠙ taesung\x07• Working (3s • esc to interrupt)')
   assert.equal((await state()).agentVersion, 0)
   report('working')
@@ -2117,10 +2153,12 @@ test('agent hooks send only state changes for the bound conversation and acknowl
     hook_event_name, session_id: 'main', prompt: 'private text', ...patch,
   })]))
   assert.equal((await state()).agentState, 'idle')
-  await signal('UserPromptSubmit')
+  shells[0].output('• Working (1s • esc to interrupt)')
+  await state()
   await signal('Stop', { agent_id: 'child' })
   await signal('Stop', { session_id: 'different' })
   assert.equal((await state()).agentState, 'running')
+  shells[0].output('\x1b[2J\x1b[H› ')
   await signal('PermissionRequest')
   await signal('PermissionRequest')
   assert.equal((await state()).agentState, 'waiting')
@@ -2129,7 +2167,9 @@ test('agent hooks send only state changes for the bound conversation and acknowl
   await signal('Stop')
   await signal('Stop')
   const first = await state()
-  await signal('UserPromptSubmit')
+  await request('session.write', { sessionId: pane.sessionId, data: '\r' })
+  shells[0].output('\r\n• Working (2s • esc to interrupt)')
+  await state()
   await signal('Stop')
   const seen = version => request('agent.seen', { sessionId: pane.sessionId, version })
   await seen(first.agentVersion)
@@ -2157,7 +2197,7 @@ test('opening and resizing a running agent cannot acknowledge it or finish it fr
   })]))
   const state = async () => (await request('layout.snapshot', {})).sessions[0]
   const paint = text => shells[0].output('\x1b[2J\x1b[H' + text)
-  await signal('UserPromptSubmit')
+  await request('session.write', { sessionId, data: '\r' })
   paint('• Previous update\r\n• Working (30s • esc to interrupt)\r\n›')
   const active = await state()
   assert.equal(active.agentState, 'running')
@@ -2227,7 +2267,6 @@ test('Codex OSC activity supersedes stale permission signals and old forms witho
     return (await request('layout.snapshot', {})).sessions[0].agentState
   }
   const spinner = '\x1b]2;⠋ Private title\x07'
-  await signal('UserPromptSubmit')
   assert.equal(await state(spinner + '›'), 'running')
   await signal('PermissionRequest')
   assert.equal(await state(), 'running')
@@ -2305,7 +2344,7 @@ test('Codex next steps do not raise a waiting alert, while a question or approva
   const state = async () => (await request('layout.snapshot', {})).sessions[0]
   const reminder = () => contextCommand('turn', [id, '--question', 'How to start?', '--answer', 'Explained',
     '--action', 'Run the command locally'])
-  await signal('UserPromptSubmit')
+  shells[0].output('• Working (1s • esc to interrupt)')
   await reminder()
   assert.equal((await state()).agentState, 'running')
   await signal('Stop')
@@ -2319,7 +2358,7 @@ test('Codex next steps do not raise a waiting alert, while a question or approva
   await request('agent.seen', { sessionId: pane.sessionId, version: done.agentVersion })
   assert.equal((await state()).agentState, 'idle')
   for (const kind of ['question', 'approval']) {
-    await signal('UserPromptSubmit')
+    await request('session.write', { sessionId: pane.sessionId, data: '\r' })
     await contextCommand('add', [id, '--kind', kind, '--summary', 'Proceed?', '--json'])
     const { seq } = last()
     await reminder()
@@ -3063,6 +3102,18 @@ test('group planning, worktree handoff, merge, integration test and Dev guards s
     writeFileSync(join(cwd, phase), phase)
     git(cwd, 'add', phase)
     git(cwd, 'commit', '-m', phase)
+    if (phase === 'api') {
+      const { tabId } = worker
+      const input = { link: worker, taskId: id, sha: git(cwd,'rev-parse','HEAD'),
+        worktreeId: (await require('../dist/runtime/runtime/git-status').repositoryIdentity(cwd)).worktreeId }
+      await request('requests.change',{action:'record',enabled:false,tabId,revision:0})
+      await assert.rejects(request('commit.register',input), /recording is off/)
+      await request('requests.change',{action:'record',enabled:true,tabId,revision:1})
+      await assert.rejects(request('commit.register',{...input,taskId:b}))
+      const result = await request('commit.register',input)
+      assert.equal(result.taskId,id)
+      assert.equal(result.requestId,undefined)
+    }
     await finish(id)
   }
   await assert.rejects(action('merge'), /테스트/)
@@ -3190,6 +3241,314 @@ test('large pastes apply backpressure, keep surrogate pairs intact and precede t
   assert.equal(chunks.join(''), text + '!')
 })
 
+// Codex verifies the current API turn on both list and start.
+function activeCodexTurn(t, shell) {
+  const api = require('../dist/runtime/server/chat-history')
+  let current
+  t.mock.method(api, 'readHistory', async () => api.projectTurns(current ? [current] : []))
+  return (id, text = '수정해') => {
+    current = { id, status: 'interrupted', startedAt: Math.floor(Date.now()/1000), completedAt: null,
+      items: [{ id: 'q', type: 'userMessage', content: [{ type: 'text', text }] }] }
+    shell.output('\x1b]7501;state=working:app=codex\x1b\\')
+  }
+}
+
+function trackingTicket(reply) {
+  assert.equal(reply.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
+  const match = reply.hookSpecificOutput.additionalContext.match(/munni request list ([a-f0-9-]+) --json/)
+  assert.ok(match)
+  return match[1]
+}
+
+async function beginWork(link, ticket, title, destination, kind = 'change') {
+  const { revision } = await request('requests.list', { link, ticket })
+  return request('requests.start', { link, ticket, revision, title, kind, ...destination })
+}
+
+test('request history defaults on per workspace, records only after agent classification and distinguishes Stop from success', async t => {
+  const { dir, shells, restart, last } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const { tabId } = pane
+  const other = await request('tab.create', { cwd: dir })
+  shells[0].process = shells[1].process = 'codex'
+  const prompt = activeCodexTurn(t, shells[0])
+  const first = await hook(pane, 'codex', 'thread', 'startup')
+  const show = () => request('requests.show', { tabId })
+  const edit = async data => request('requests.change', { tabId, revision: (await show()).revision, ...data })
+  const send = (hook_event_name, turn_id, prompt, extra) => sessionStart('codex', Readable.from([JSON.stringify({
+    hook_event_name, turn_id, prompt, session_id: 'thread', transcript_path: '/sensitive/private', ...extra,
+  })]))
+  prompt('first', '시크릿 지시')
+  assert.deepEqual(await request('requests.list', { link: pane }), { revision: 0, groups: [], items: [] })
+  await send('Stop', 'first')
+  assert.equal(existsSync(join(dir, 'requests')), false)
+  assert.equal((await show()).enabled, true)
+  assert.equal((await request('requests.show', { tabId: other.tabId })).enabled, true)
+  for (const text of ['Munni 구현 위임 · 상위 Task abc', '<munni>']) {
+    prompt('ignored', text)
+    await assert.rejects(request('requests.list', { link: pane }))
+  }
+  assert.equal(await send('UserPromptSubmit', 'ignored', 'private', { agent_id: 'sub' }), undefined)
+  for (const text of ['지금 작업 뭐뭐 됏어?', '지금 상태 알려줘', '코드를 어떻게 수정하는 게 좋아?', 'Why is the panel red?']) {
+    prompt('question', text)
+    await send('Stop', 'question')
+    await assert.rejects(request('requests.list', { link: pane }))
+  }
+  assert.equal((await show()).items.length, 0)
+  assert.equal((await show()).revision, 0)
+  assert.equal(existsSync(join(dir, 'requests')), false)
+  prompt('turn-a', '왜 노란 점이 보여? token=private\nattachment')
+  const workflow = readFileSync(join(__dirname, '../skills/munni-work-tracking/SKILL.md'), 'utf8')
+    .split('\n---\n')[1].trim()
+  assert.ok(first.hookSpecificOutput.additionalContext.includes('munni-work-tracking'))
+  assert.ok(first.hookSpecificOutput.additionalContext.endsWith(workflow))
+  assert.doesNotMatch(first.hookSpecificOutput.additionalContext, /token=private|TICKET/)
+  assert.equal((await show()).items.length, 0)
+  const { requestCommand } = require('../dist/runtime/cli/requests')
+  await assert.rejects(requestCommand('start', ['--title', '오류 조사', '--kind', 'investigation', '--revision', '0', '--new-group', '화면']), /list again/)
+  await requestCommand('list', ['--json'])
+  const catalog = last()
+  assert.deepEqual(catalog, { revision: 0, groups: [], items: [] })
+  await requestCommand('start', ['--title', '상태 표시 오류 조사', '--kind', 'investigation',
+    '--revision', String(catalog.revision), '--new-group', '앱 화면 개선', '--json'])
+  const ticket = last().id
+  assert.ok(ticket)
+  assert.equal(await send('UserPromptSubmit', 'turn-a', '같은 훅'), undefined)
+  const item = (await show()).items[0]
+  assert.equal(item.turns[0].status, 'in_progress')
+  assert.equal(item.turns[0].kind, 'investigation')
+  assert.equal(ticket, item.turns[0].id)
+  assert.doesNotMatch(JSON.stringify(first), /노란|private/)
+  await send('Stop', 'turn-a')
+  assert.equal((await show()).items[0].turns[0].status, 'review')
+  prompt('turn-b', 'Herdr랑은 어떻게 달라?')
+  await beginWork(pane, undefined, '상태 감지 비교', { itemId: item.id }, 'investigation')
+  await send('Stop', 'turn-b')
+  prompt('turn-c', '수정해')
+  await beginWork(pane, undefined, '상태 감지 수정', { itemId: item.id })
+  const { items } = await show()
+  assert.equal(items.length, 1)
+  assert.equal(items[0].turns.length, 3)
+  const id = items[0].turns.at(-1).id
+  await assert.rejects(request('requests.update', { link: other, id, summary: 'wrong', status: 'completed' }))
+  await requestCommand('update', [id, '--summary', '상태 인식 수정', '--test', 'passed', '--status', 'completed'])
+  await send('Stop', 'turn-c')
+  await assert.rejects(requestCommand('update', [id, '--summary', 'stale', '--status', 'completed']))
+  const latestResult = (await show()).items[0].turns.at(-1)
+  assert.equal(latestResult.status, 'completed')
+  assert.equal(latestResult.test, 'passed')
+  assert.equal(latestResult.summary, '상태 인식 수정')
+  prompt('turn-d', 'README 수정해')
+  await beginWork(pane, undefined, 'README 수정', { newGroup: '문서 관리' })
+  await send('Interrupt', 'turn-d')
+  assert.equal((await show()).items[0].turns[0].status, 'interrupted')
+  assert.equal((await show()).items.length, 2)
+  await assert.rejects(request('requests.change', { tabId, revision: 1, action: 'record', enabled: false }), /변경/)
+  const split = await edit({ action: 'split', id: item.id, turnId: id })
+  assert.equal(split.items.length, 3)
+  assert.equal(split.items[0].groupId, item.groupId)
+  const merged = await edit({ action: 'merge', id: split.items[0].id, target: item.id })
+  assert.equal(merged.items.find(v => v.id === item.id).turns.length, 3)
+  await edit({ action: 'record', enabled: false })
+  assert.equal((await request('requests.show', { tabId: other.tabId })).enabled, true)
+  prompt('turn-e', '꺼진 뒤의 지시')
+  assert.equal((await request('requests.list', { link: pane })).enabled, false)
+  assert.doesNotMatch(readFileSync(join(dir, 'requests', tabId + '.json'), 'utf8'), /private|시크릿|attachment|꺼진|sensitive/)
+  assert.equal((await request('pane.current', { sessionId: pane.sessionId })).taskId, null)
+  assert.deepEqual(shells[0].writes, [])
+  await request('tab.close', { tabId })
+  const [history] = await request('workspace.list')
+  assert.equal(history.historyOnly, true)
+  assert.equal((await request('workspace.open', { taskId: history.id })).tabId, tabId)
+  assert.equal((await show()).items.length, 2)
+  restart()
+  assert.equal((await show()).items.length, 2)
+  assert.equal((await show()).enabled, false)
+  assert.deepEqual((await show()).groups.map(g => g.title), ['앱 화면 개선', '문서 관리'])
+})
+
+test('workspace requests isolate Claude turns, skip stale sessions and recover unfinished turns as review', async t => {
+  const { dir, shells, restart } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const { tabId } = pane
+  shells[0].process = 'claude'
+  const show = () => request('requests.show', { tabId })
+  await hook(pane, 'claude', 'claude-a', 'startup')
+  const submit = session_id => sessionStart('claude', Readable.from([JSON.stringify({
+    session_id, hook_event_name: 'UserPromptSubmit', prompt: '고쳐줘',
+  })]))
+  const existing = await submit('claude-a')
+  assert.equal((await show()).items.length, 0)
+  assert.doesNotMatch(existing.hookSpecificOutput.additionalContext, /munni-(terminal|work-tracking)|SKILL\.md|# Track one turn/)
+  await beginWork(pane, trackingTicket(existing), '한글 입력 수정', { newGroup: '터미널' })
+  await hook(pane, 'claude', 'claude-b', 'clear')
+  assert.equal(await submit('claude-a'), undefined)
+  await beginWork(pane, trackingTicket(await submit('claude-b')), '클릭 수정', { groupId: (await show()).groups[0].id })
+  const before = await show()
+  assert.equal(before.items.length, 2)
+  assert.equal(before.items[0].groupId, before.items[1].groupId)
+  assert.equal(before.items[1].turns[0].status, 'interrupted')
+  assert.equal(before.items[0].turns[0].status, 'in_progress')
+  restart()
+  assert.equal((await show()).items[0].turns[0].status, 'review')
+  await request('requests.change', { tabId, revision: before.revision, action: 'remove', id: before.items[0].id })
+  assert.equal((await show()).items.length, 1)
+})
+
+test('a live catalog is mandatory, grouping follows user edits and completion never moves work', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const { tabId } = pane
+  shells[0].process = 'codex'
+  const agent = { ...pane, provider: 'codex', conversationId: 'grouping' }
+  const show = () => request('requests.show', { tabId })
+  const edit = async change => request('requests.change', { tabId, revision: (await show()).revision, ...change })
+  await edit({ action: 'record', enabled: true })
+  const submit = activeCodexTurn(t, shells[0])
+  await hook(pane, 'codex', 'grouping', 'startup')
+  const stop = turnId => request('agent.signal', { ...agent, signal: 'stop', turnId })
+  const list = ticket => request('requests.list', { link: pane, ticket })
+  const report = id => request('requests.update', { link: pane, id, status: 'completed', summary: '작업 완료' })
+  submit('a')
+  const { id: a } = await beginWork(pane, undefined, '아이콘 변경', { newGroup: '앱 화면 개선' })
+  await report(a)
+  await stop('a')
+  const { groups: [ui], items: [icon] } = await show()
+  submit('b')
+  const { id: b } = await beginWork(pane, undefined, '설치 예시 추가', { newGroup: '문서' })
+  await stop('a')
+  await report(b)
+  await stop('b')
+  submit('c')
+  const snapshot = await list()
+  const start = (revision, dest) => request('requests.start', { link: pane, title: '패널 배치 수정', kind: 'change', revision, ...dest })
+  assert.equal(snapshot.groups.length, 2)
+  assert.equal(snapshot.items.find(i => i.id === icon.id).status, 'completed')
+  assert.doesNotMatch(JSON.stringify(snapshot), /작업 완료|conversationId|sessionId|thread/)
+  await edit({ action: 'renameGroup', id: ui.id, title: '사용자 인터페이스' })
+  await assert.rejects(start(snapshot.revision, { groupId: ui.id }), /list again/)
+  await assert.rejects(start((await show()).revision, { groupId: ui.id }), /list again/)
+  const current = await list()
+  assert.equal(current.groups[0].title, '사용자 인터페이스')
+  await assert.rejects(start(current.revision, { newGroup: '사용자  인터페이스' }), /기존 그룹/)
+  await assert.rejects(start(current.revision, { groupId: 'other-workspace' }), /그룹/)
+  await assert.rejects(start(current.revision, { groupId: ui.id, itemId: icon.id }))
+  const { id: c } = await start(current.revision, { groupId: ui.id })
+  await assert.rejects(start(current.revision, { groupId: ui.id }))
+  const panel = (await show()).items[0]
+  assert.equal(panel.groupId, ui.id)
+  assert.equal(panel.turns.length, 1)
+  await edit({ action: 'createGroup', title: '레이아웃', itemId: panel.id })
+  const layout = (await show()).groups.at(-1)
+  await edit({ action: 'status', id: panel.id, status: 'blocked' })
+  await edit({ action: 'rename', id: panel.id, title: '사용자가 정한 제목' })
+  await report(c)
+  await stop('c')
+  submit('d')
+  const after = await list()
+  const moved = after.items.find(i => i.id === panel.id)
+  assert.equal(moved.title, '사용자가 정한 제목')
+  assert.equal(moved.groupId, layout.id)
+  assert.equal(moved.status, 'blocked')
+  await beginWork(pane, undefined, '아이콘 테스트', { itemId: icon.id }, 'operation')
+  await stop('d')
+  assert.equal((await show()).items.find(i => i.id === icon.id).turns.length, 2)
+  await edit({ action: 'move', id: panel.id, groupId: ui.id })
+  await edit({ action: 'removeGroup', id: ui.id })
+  const board = await show()
+  assert.equal(board.items.length, 3)
+  assert.equal(board.items.find(i => i.id === panel.id).groupId, undefined)
+  assert.equal(board.items.find(i => i.id === icon.id).groupId, undefined)
+  const task = await request('task.create', { title: '패널 개선', projectId: dir, link: pane, requestId: c })
+  assert.equal((await show()).items.find(i => i.id === panel.id).turns[0].taskId, task.id)
+  assert.equal((await request('pane.current', { sessionId: pane.sessionId })).taskId, task.id)
+})
+
+test('Claude tickets cannot be reused across workspaces, after opt-out or for discussion-only entries', async t => {
+  const { dir, shells } = fixture(t)
+  const a = await request('tab.create', { cwd: dir })
+  const b = await request('tab.create', { cwd: dir })
+  shells[0].process = shells[1].process = 'claude'
+  async function prepare(link, conversationId) {
+    await request('requests.change', { tabId: link.tabId, revision: 0, action: 'record', enabled: true })
+    await hook(link, 'claude', conversationId, 'startup')
+    return (await request('agent.signal', { ...link, conversationId, signal: 'submit', provider: 'claude' })).ticket
+  }
+  const ticket = await prepare(a, 'alpha')
+  const other = await prepare(b, 'beta')
+  await assert.rejects(request('requests.list', { link: b, ticket }))
+  await assert.rejects(beginWork(a, ticket, '그냥 질문', { newGroup: '대화' }, 'discussion'))
+  await request('requests.change', { tabId: a.tabId, revision: 1, action: 'record', enabled: false })
+  await request('requests.change', { tabId: a.tabId, revision: 2, action: 'record', enabled: true })
+  await assert.rejects(request('requests.list', { link: a, ticket }))
+  await beginWork(b, other, '문서 검색', { newGroup: '문서' }, 'investigation')
+  assert.equal((await request('requests.show', { tabId: a.tabId })).groups.length, 0)
+})
+
+test('legacy request history remains ungrouped until moved by the user', async t => {
+  const { dir } = fixture(t)
+  const { tabId } = await request('tab.create', { cwd: dir })
+  mkdirSync(join(dir, 'requests'))
+  const old = { id: 'old', title: '기존 기록', turns: [{ id: 'one', kind: 'discussion', status: 'completed' }] }
+  writeFileSync(join(dir, 'requests', tabId + '.json'), JSON.stringify({ tabId, revision: 8, enabled: true, items: [old] }))
+  const board = await request('requests.show', { tabId })
+  assert.deepEqual(board.groups, [])
+  assert.deepEqual(board.items, [old])
+  const moved = await request('requests.change', { tabId, revision: 8, action: 'createGroup', title: '이전 작업', itemId: old.id })
+  assert.equal(moved.items[0].groupId, moved.groups[0].id)
+  assert.deepEqual(moved.items[0].turns, old.turns)
+})
+
+test('Git observations only include newly dirty paths in the verified directory, even for a fast turn', async t => {
+  const { dir, shells } = fixture(t)
+  const cwd = join(dir, 'project')
+  mkdirSync(cwd)
+  require('node:child_process').execFileSync('git', ['init', '-q', cwd])
+  writeFileSync(join(cwd, 'old.txt'), 'existing')
+  const pane = await request('tab.create', { cwd })
+  const { tabId } = pane
+  shells[0].process = 'codex'
+  const submit = activeCodexTurn(t, shells[0])
+  const agent = { ...pane, provider: 'codex', conversationId: 'git' }
+  await request('agent.bind', { ...agent, cwd, source: 'startup' })
+  await request('requests.change', { tabId, revision: 0, action: 'record', enabled: true })
+  submit('first')
+  await beginWork(pane, undefined, '파일 수정', { newGroup: '작업 이력' })
+  writeFileSync(join(cwd, 'new file.txt'), 'private file contents')
+  await request('agent.signal', { ...agent, signal: 'stop' })
+  let turn
+  for (let i = 0; i < 100; i++) {
+    turn = (await request('requests.show', { tabId })).items[0].turns[0]
+    if (turn.git) break
+    await delay(20)
+  }
+  assert.equal(turn.status, 'review')
+  assert.deepEqual(turn.git.files, ['new file.txt'])
+  assert.equal(turn.git.count, 1)
+  assert.doesNotMatch(JSON.stringify(turn), /private file contents|old.txt/)
+})
+
+test('viewing default recording settings does not save an empty workspace on close', async t => {
+  const { dir } = fixture(t)
+  const { tabId } = await request('tab.create', { cwd: dir })
+  assert.equal((await request('requests.show', { tabId })).enabled, true)
+  await request('tab.close', { tabId })
+  assert.deepEqual(await request('workspace.list'), [])
+  assert.equal(existsSync(join(dir, 'requests')), false)
+})
+
+test('a voluntary exit of the last shell preserves an opted-in workspace without replaying a command', async t => {
+  const { dir, shells } = fixture(t)
+  const { tabId } = await request('tab.create', { cwd: dir })
+  await request('requests.change', { tabId, revision: 0, action: 'record', enabled: true })
+  shells[0].exit({ exitCode: 0 })
+  const [history] = await request('workspace.list')
+  assert.equal(history.historyOnly, true)
+  assert.equal((await request('workspace.open', { taskId: history.id })).tabId, tabId)
+  assert.deepEqual(shells[1].writes, [])
+  assert.equal((await request('requests.show', { tabId })).enabled, true)
+})
+
 test('quick chat requires a verified idle composer and uses hooks without persisting prompts', async t => {
   const { dir, shells, restart } = fixture(t)
   const tab = await request('tab.create', { cwd: dir })
@@ -3247,6 +3606,7 @@ test('quick chat requires a verified idle composer and uses hooks without persis
   assert.deepEqual((await show()).messages, saved.messages)
   assert.equal((await show()).pending, false)
   assert.doesNotMatch(readFileSync(join(dir, 'layout.json'), 'utf8'), /한글 질문|완료했어요/)
+  assert.equal((await request('requests.show', { tabId })).items.length, 0)
   await request('session.write', { sessionId: pane.sessionId, data: 'draft' })
   await assert.rejects(request('quick.send', input))
   await request('session.write', { sessionId: pane.sessionId, data: '\x15' })
@@ -3381,4 +3741,602 @@ test('implementation delivery refreshes Context, persists through progress and e
   assert.equal(next.nodes[0].implementation, undefined)
   assert.equal(next.nodes[0].planStatus, 'draft')
   assert.equal(next.events.filter(e => e.kind === 'implementation').length, 1)
+})
+
+test('t-replay, t-owner, t-reorganize: verify commits in the live caller, preserve concurrent edits and follow turns', async t => {
+  const { dir, shells } = fixture(t)
+  const cwd = join(dir,'project')
+  mkdirSync(cwd)
+  const git = (...args) => require('node:child_process').execFileSync('git',['-C',cwd,...args],{encoding:'utf8'}).trim()
+  git('init','-q')
+  git('config','user.name','Test')
+  git('config','user.email','test@example.org')
+  const create = title => {
+    writeFileSync(join(cwd,'a'),title)
+    git('add','a')
+    git('commit','-qm',title)
+    return git('rev-parse','HEAD')
+  }
+  const pane = await request('tab.create',{cwd})
+  const {tabId} = pane
+  const show = () => request('requests.show',{tabId})
+  const change = async edit => request('requests.change',{tabId,revision:(await show()).revision,...edit})
+  shells[0].process = 'codex'
+  const submit = activeCodexTurn(t, shells[0])
+  let count = 0
+  const agent = {...pane,provider:'codex',conversationId:'commit'}
+  await request('agent.bind',{...agent,cwd,source:'startup'})
+  await change({action:'record',enabled:true})
+  const begin = async dest => {
+    submit('turn' + ++count)
+    return (await beginWork(pane,undefined,'작업',dest)).id
+  }
+  const a = await begin({newGroup:'개발'})
+  const sha = create('기능 추가 https://name:secret@example.org')
+  const { repositoryIdentity } = require('../dist/runtime/runtime/git-status')
+  const { worktreeId } = await repositoryIdentity(cwd)
+  const register = (requestId,sha,extra) => request('commit.register',{link:pane,requestId,sha,worktreeId,...extra})
+  const item=(await show()).items[0]
+  await assert.rejects(register(a,sha.slice(0,7)))
+  await assert.rejects(register(a,git('rev-parse','HEAD:a')))
+  await assert.rejects(register(a,sha,{worktreeId:'other'}))
+  await assert.rejects(register(a,sha,{link:{...pane,paneId:'bad'}}))
+  await assert.rejects(register(a,sha,{taskId:'bad'}))
+  const rev=(await show()).revision
+  const [one,two]=await Promise.all([register(a,sha),register(a,sha)])
+  process.env.MUNNI_SESSION_ID = pane.sessionId
+  process.env.MUNNI_PANE_ID = pane.paneId
+  const { commitCommand } = require('../dist/runtime/cli/commit')
+  const args = ['--request',a,'--sha',sha,'--json']
+  await commitCommand('register',args,cwd)
+  await assert.rejects(commitCommand('register',[...args,'--task','other'],cwd))
+  await assert.rejects(commitCommand('register',[...args,'--worktree','wrong'],cwd))
+  assert.deepEqual(one,two)
+  assert.equal((await show()).revision,rev+1)
+  assert.equal(one.title,'기능 추가')
+  const sha2=create('보완')
+  await register(a,sha2)
+  await request('agent.signal',{...agent,signal:'stop'})
+  await assert.rejects(register(a,sha2))
+  const b=await begin({itemId:item.id})
+  await assert.rejects(register(b,sha),/already/)
+  const sha3=create('검토')
+  await register(b,sha3)
+  const split=await change({action:'split',id:item.id,turnId:b})
+  assert.deepEqual(split.commitLinks.map(l=>l.requestId),[a,a,b])
+  const merged=await change({action:'merge',id:split.items[0].id,target:item.id})
+  assert.equal(merged.commitLinks.length,3)
+  const { RequestStore }=require('../dist/runtime/server/request-store')
+  assert.deepEqual(new RequestStore(join(dir,'requests'),()=>{}).show(tabId).commitLinks,merged.commitLinks)
+  const last=create('나중')
+  const rejected=assert.rejects(register(b,last))
+  await change({action:'rename',id:item.id,title:'편집'})
+  await change({action:'record',enabled:false})
+  await rejected
+  assert.equal((await show()).items[0].title,'편집')
+  assert.equal((await show()).commitLinks.length,3)
+  assert.equal((await change({action:'remove',id:item.id})).commitLinks.length,0)
+  assert.equal(git('rev-parse','HEAD'),last)
+})
+
+test('history limits remove only expired turn links, keep the latest 500 worker reports, and clean deleted Tasks', async t => {
+  const {dir}=fixture(t)
+  const {RequestStore}=require('../dist/runtime/server/request-store')
+  const folder=join(dir,'history')
+  mkdirSync(folder)
+  const store=new RequestStore(folder,()=>{})
+  const tabId='local'
+  const base={repoId:'a'.repeat(64),repository:'app',title:'commit',time:1}
+  const hash=n=>n.toString(16).padStart(40,'0')
+  const turns=Array.from({length:500},(_,i)=>({id:'t'+i,at:i,status:'completed',sessionId:'old'}))
+  const tasks=Array.from({length:500},(_,i)=>({...base,taskId:'worker',sha:hash(i+10)}))
+  writeFileSync(join(folder,tabId+'.json'),JSON.stringify({tabId,enabled:true,revision:1,groups:[],
+    items:[{id:'old',title:'history',turns}],commitLinks:[{...base,requestId:'t0',sha:hash(1)},...tasks]}))
+  const agent={provider:'codex',conversationId:'live'}
+  const {ticket}=store.prepare(tabId,'s',agent)
+  const {revision}=store.list('s',ticket,null)
+  await store.start({ticket,revision,link:{sessionId:'s'},kind:'change',title:'새 지시',newGroup:'최근'},null,dir,'codex')
+  assert.equal(store.show(tabId).commitLinks.length,500)
+  assert.ok(!store.show(tabId).commitLinks.some(l=>l.requestId==='t0'))
+  assert.throws(()=>store.register(tabId,'s',{...base,taskId:'worker',sha:hash(999)}))
+  store.register(tabId,'other',{...base,taskId:'worker',sha:hash(999)})
+  assert.equal(store.show(tabId).commitLinks.length,500)
+  assert.equal(store.show(tabId).commitLinks[0].sha,hash(11))
+  store.removeTask('worker')
+  assert.deepEqual(store.show(tabId).commitLinks,[])
+})
+
+test('outcome belongs to verified root Main and content, survives follow-ups, expires on new implementation', async t => {
+  const {taskId,api,ui,show,plan,shells}=await workspace(t)
+  const main = await request('tab.create',{taskId})
+  const worker = await request('tab.create',{taskId:api.id})
+  const links=[main,worker].map((pane,index)=>({...pane,agent:{provider:'codex',conversationId:'participant-'+index}}))
+  for(const [i,link] of links.entries()) {
+    shells[i].process='codex'
+    shells[i].output('› ')
+    await request('agent.bind',{ ...link,...link.agent,source:'startup' })
+  }
+  const add = (link,patch={})=>request('work.add',{taskId,link,sessionId:link.sessionId,kind:'outcome',planId:plan.id,
+    planRevision:plan.history.at(-1).revision,summary:'result',...patch})
+  await assert.rejects(add(links[0]))
+  await request('plan.implement', {taskId,planId:plan.id,revision:plan.revision,sessionId:main.sessionId})
+  await request('plan.confirm',{taskId,revision:plan.revision})
+  await request('task.update',{taskId:api.id,revision:api.revision,patch:{status:'completed'}})
+  await assert.rejects(add(links[0]))
+  await request('task.update',{taskId:ui.id,revision:ui.revision,patch:{status:'completed'}})
+  await assert.rejects(add(links[1]))
+  await assert.rejects(add(links[1],{taskId:api.id}))
+  await assert.rejects(add(links[0],{planRevision:999}))
+  await assert.rejects(add(links[0],{link:undefined}))
+  const result=await add(links[0])
+  await assert.rejects(add(links[0],{summary:'unrelated follow-up'}), /already recorded/)
+  for(let i=0;i<155;i++) await request('work.add',{taskId,kind:'turn',question:'follow up',summary:'check'})
+  await request('work.add',{taskId:api.id,kind:'progress',summary:'worker report'})
+  const work=await show()
+  assert.equal(work.nodes[0].outcome.seq,result.seq)
+  assert.equal(work.conversations.length,150)
+  const prior=await request('work.show',{taskId,before:work.conversations[0].seq})
+  assert.equal(prior.events.filter(e=>e.kind==='turn').length,5)
+  await request('work.add',{taskId:api.id,kind:'change',summary:'new behavior'})
+  assert.equal((await show()).nodes[0].outcome,undefined)
+  const replacement=await add(links[0],{summary:'new result'})
+  assert.equal((await show()).nodes[0].outcome.seq,replacement.seq)
+})
+
+test('ordinary Codex uses verified history; delayed stop is retried without duplicating either window',async t=>{
+  const {dir,shells}=fixture(t)
+  const pane=await request('tab.create',{cwd:dir})
+  const api=require('../dist/runtime/server/chat-history')
+  const turns=[]
+  const read=t.mock.method(api,'readHistory',async()=>api.projectTurns(turns))
+  const agent={...pane,provider:'codex',conversationId:'ordinary'}
+  const signal=(signal,turnId='actual')=>request('agent.signal',{...agent,signal,turnId,quickText:'ignored'})
+  const show=()=>request('chat.read',{...pane,main:true})
+  shells[0].process='codex'
+  shells[0].output('› ')
+  await request('agent.bind',{ ...agent,source:'startup' })
+  await assert.rejects(request('chat.read',{...pane,main:false}))
+  await signal('stop')
+  const count=read.mock.callCount()
+  await signal('stop')
+  assert.equal(read.mock.callCount(),count)
+  assert.deepEqual((await show()).messages,[])
+  turns.unshift({id:'actual',status:'completed',items:[{type:'userMessage',id:'q',content:[{type:'text',text:'saved'}]},
+    {type:'agentMessage',id:'a',phase:'final_answer',text:'answer'}]})
+  await delay(280)
+  const result=await show()
+  assert.equal(result.complete.turnId,'actual')
+  assert.deepEqual(result.messages.map(m=>m.text),['saved','answer'])
+  const send=()=>request('chat.send',{...pane,main:true,conversation:result.conversation,text:'chat'})
+  await request('session.write',{sessionId:pane.sessionId,data:'ㄴㄴㄴ'})
+  await assert.rejects(send())
+  shells[0].process='sh'
+  await assert.rejects(send())
+  assert.deepEqual(shells[0].writes,['ㄴㄴㄴ'])
+})
+
+test('chat stop targets one live Codex run, even while a delayed status still says working', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const shell = shells[0]
+  const api = require('../dist/runtime/server/chat-history')
+  t.mock.method(api, 'readHistory', async () => api.projectTurns([]))
+  shell.process = 'codex'
+  shell.output('› ')
+  const report = state => shell.output('\x1b]7501;state=' + state + ':app=codex\x07')
+  const read = () => request('chat.read', { ...pane, main: true })
+  const { conversation } = await read()
+  const target = { ...pane, main: true, conversation }
+  const stop = patch => request('chat.stop', { ...target, ...patch })
+  await request('chat.send', { ...target, text: '첫 질문', sendId: 'first' })
+  assert.equal((await read()).stopVersion, undefined)
+  await assert.rejects(stop({}))
+  report('working')
+  const { stopVersion } = await read()
+  assert.equal(typeof stopVersion, 'number')
+  for (const patch of [{ paneId: 'another' }, { tabId: 'another' }, { main: false }, { conversation: 'stale' }]) {
+    await assert.rejects(stop({ stopVersion, ...patch }))
+  }
+  await stop({ stopVersion })
+  await assert.rejects(stop({ stopVersion }))
+  report('idle')
+  await request('agent.bind', { ...pane, provider: 'codex', source: 'startup', conversationId: 'bound' })
+  report('working')
+  const next = await read()
+  assert.equal(next.conversation, conversation)
+  assert.notEqual(next.stopVersion, stopVersion)
+  await assert.rejects(stop({ stopVersion }))
+  report('blocked:kind=permission')
+  await assert.rejects(stop({ stopVersion: next.stopVersion }))
+  report('working')
+  const last = await read()
+  shell.process = 'zsh'
+  await assert.rejects(stop({ stopVersion: last.stopVersion }))
+  assert.deepEqual(shell.writes, ['\x1b[200~첫 질문\x1b[201~\r', '\x03'])
+})
+
+test('a quick Claude chat can interrupt its own working PTY without closing it', async t => {
+  const { dir, shells } = fixture(t)
+  const { tabId } = await request('tab.create', { cwd: dir })
+  const pane = await request('quick.create', { tabId, agent: 'claude' })
+  const shell = shells[1]
+  shell.process = 'claude'
+  shell.output('❯ ')
+  const agent = { ...pane, provider: 'claude', conversationId: 'stop-claude', source: 'startup' }
+  await request('agent.bind', agent)
+  await request('agent.signal', { ...agent, signal: 'submit', quickText: '실행' })
+  const read = () => request('chat.read', { ...pane, main: false })
+  const { conversation, stopVersion } = await read()
+  await request('chat.stop', { ...pane, main: false, conversation, stopVersion })
+  assert.deepEqual(shell.writes, ['\x03'])
+  assert.deepEqual(shells[0].writes, [])
+  shell.output('\x1b[2J\x1b[H■ Interrupted · What should Claude do instead?')
+  assert.notEqual((await read()).state, 'ready')
+  shell.output('\r\n❯ ')
+  assert.equal((await read()).state, 'ready')
+  await request('chat.send', { ...pane, main: false, conversation, text: '다음 질문', sendId: 'next' })
+  assert.deepEqual(shell.writes, ['\x03', '\x1b[200~다음 질문\x1b[201~\r'])
+})
+
+test('a running API turn blocks stale ready cues and an id-less Stop keeps the matching saved answer', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const api = require('../dist/runtime/server/chat-history')
+  const turn = { id: 'a', status: 'inProgress', items: [] }
+  t.mock.method(api, 'readHistory', async () => api.projectTurns([turn]))
+  const agent = { ...pane, provider: 'codex', conversationId: 'ordinary' }
+  const show = () => request('chat.read', { ...pane, main: true })
+  shells[0].process = 'codex'
+  shells[0].output('› ')
+  await request('agent.bind', { ...agent, source: 'startup' })
+  const { conversation, state } = await show()
+  assert.equal(state, 'running')
+  await assert.rejects(request('chat.stop', { ...pane, main: true, conversation, stopVersion: 0 }))
+  await assert.rejects(request('chat.send', { ...pane, main: true, conversation, text: 'blocked' }))
+  Object.assign(turn, { id: 'b', status: 'completed', items: [
+    { id: 'q', type: 'userMessage', content: [{ type: 'text', text: 'submitted' }] },
+    { id: 'a', type: 'agentMessage', phase: 'final_answer', text: 'saved before Stop' }
+  ] })
+  await request('agent.signal', { ...agent, signal: 'stop' })
+  assert.equal((await show()).complete.turnId, 'b')
+  assert.deepEqual(shells[0].writes, [])
+})
+
+test('a lone replacement on the root cannot claim a plan with no verified author or delivery', async t => {
+  const { taskId, api, ui, plan, shells } = await workspace(t)
+  await request('plan.confirm', { taskId, revision: plan.revision })
+  for (const { id, revision } of [api, ui]) {
+    await request('task.update', { taskId: id, revision, patch: { status: 'completed' } })
+  }
+  const pane = await request('tab.create', { taskId })
+  const agent = { provider: 'codex', conversationId: 'replacement' }
+  shells[0].process = 'codex'
+  await request('agent.bind', { ...pane, ...agent, source: 'startup' })
+  await assert.rejects(request('work.add', {
+    taskId, link: { ...pane, agent }, sessionId: pane.sessionId,
+    kind: 'outcome', planId: plan.id, planRevision: plan.history.at(-1).revision, summary: 'other'
+  }), /verified Main/)
+})
+
+test('a terminal prompt cannot confirm a different chat send, even on the same thread', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const agent = { ...pane, provider: 'codex', conversationId: 'mismatch' }
+  t.mock.method(require('../dist/runtime/server/chat-history'), 'readHistory', async () => ({ messages: [] }))
+  shells[0].process = 'codex'
+  shells[0].output('› ')
+  await request('agent.bind', { ...agent, source: 'startup' })
+  const show = () => request('chat.read', { ...pane, main: true })
+  const { conversation } = await show()
+  await request('chat.send', { ...pane, main: true, conversation, sendId: 'pending', text: '채팅 초안' })
+  await request('session.write', { sessionId: pane.sessionId, data: '터미널\r' })
+  const snapshot = await show()
+  assert.equal(snapshot.submitted, undefined)
+  assert.equal(snapshot.unconfirmed, 'pending')
+  assert.equal(snapshot.pending, false)
+})
+
+test('ordinary foreground Codex takes a single first chat before SessionStart and confirms by saved turn', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const shell = shells[0]
+  shell.process = 'codex'
+  shell.output('› 1. Review hooks\r\n2. Trust all and continue\r\nenter confirm · esc skip\x1b]7501;state=blocked:app=codex:kind=permission\x1b\\')
+  assert.equal((await request('chat.read', { ...pane, main: true })).state, 'waiting')
+  await request('session.write', { sessionId: pane.sessionId, data: '\r' })
+  shell.output('\x1b]7501;state=idle:app=codex\x1b\\\x1b[2J\x1b[H› ')
+  shell.writes.length = 0
+  const api = require('../dist/runtime/server/chat-history')
+  const turns = []
+  t.mock.method(api, 'readHistory', async () => api.projectTurns(turns))
+  const agent = { ...pane, provider: 'codex', conversationId: 'new', source: 'startup' }
+  const read = () => request('chat.read', { ...pane, main: true })
+  const { conversation, state } = await read()
+  assert.ok(conversation)
+  assert.equal(state, 'ready')
+  await assert.rejects(request('quick.show', pane))
+  const send = sendId => request('chat.send', { ...pane, main: true, conversation, sendId, text: '한글' })
+  await send('first')
+  await assert.rejects(send('double'))
+  shell.output('\x1b[2J\x1b[H› 1. Review hooks\r\n2. Trust all and continue\r\nenter confirm · esc skip\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/hooks\x1b\\')
+  assert.equal((await read()).state, 'waiting')
+  await request('session.write', { sessionId: pane.sessionId, data: '\r' })
+  shell.output('\x1b[2J\x1b[H› ')
+  await request('agent.bind', agent)
+  assert.equal((await read()).conversation, conversation)
+  assert.equal((await read()).pending, true)
+  for (const turnId of ['first', 'second']) {
+    if (turnId === 'second') {
+      await send(turnId)
+      await request('agent.signal', { ...agent, signal: 'stop', turnId: 'first' })
+      assert.equal((await read()).pending, true)
+      assert.notEqual((await read()).submitted, turnId)
+    }
+    turns.unshift({ id: turnId, status: 'completed', items: [
+      { type: 'userMessage', id: 'q', content: [{ type: 'text', text: '한글' }] },
+      { type: 'agentMessage', id: 'a', phase: 'final_answer', text: '완료' },
+    ] })
+    await request('agent.signal', { ...agent, signal: 'stop', turnId })
+    await request('agent.signal', { ...agent, signal: 'stop', turnId: 'first' })
+    const result = await read()
+    assert.equal(result.submitted, turnId)
+    assert.equal(result.complete.turnId, turnId)
+    assert.equal(result.messages.length, turns.length * 2)
+  }
+  shell.process = 'zsh'
+  await assert.rejects(send('shell'))
+  shell.process = 'codex'
+  shell.output('› ')
+  assert.notEqual((await read()).conversation, conversation)
+  await assert.rejects(send('stale'))
+  assert.deepEqual(shell.writes, ['\x1b[200~한글\x1b[201~\r', '\r', '\x1b[200~한글\x1b[201~\r'])
+})
+
+test('Codex skill can track a verified active direct turn without a submit hook, once only', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const api = require('../dist/runtime/server/chat-history')
+  const turn = { id: 'current', status: 'interrupted', completedAt: null, startedAt: Math.floor(Date.now()/1000),
+    items: [{ id: 'q', type: 'userMessage', content: [{ type: 'text', text: '수정해' }] }] }
+  t.mock.method(api, 'readHistory', async () => api.projectTurns([turn]))
+  shells[0].process = 'codex'
+  const start = source => hook(pane, 'codex', 'first', source)
+  const first = await start('startup')
+  assert.match(first.hookSpecificOutput.additionalContext, /munni request list --json/)
+  assert.match(first.hookSpecificOutput.additionalContext, /munni context turn/)
+  assert.equal(await start('resume'), undefined)
+  const list = () => request('requests.list', { link: pane })
+  const create = revision => request('requests.start', { link: pane, revision, kind: 'change', title: '수정', newGroup: '앱' })
+  assert.equal((await request('requests.show', { tabId: pane.tabId })).enabled, true)
+  await assert.rejects(list())
+  shells[0].output('\x1b]7501;state=working:app=codex\x1b\\')
+  assert.equal(await request('agent.signal', { ...pane, provider: 'codex', conversationId: 'first', signal: 'submit' }), undefined)
+  await assert.rejects(create(0))
+  const { revision } = await list()
+  turn.id = 'internal'
+  turn.items[0].content[0].text = '<munni>internal'
+  await assert.rejects(list())
+  await assert.rejects(create(revision))
+  turn.items[0].content[0].text = '수정해'
+  await assert.rejects(create(revision))
+  await list()
+  const { id } = await create(revision)
+  await assert.rejects(list())
+  assert.equal(await start('startup'), undefined)
+  assert.ok((await start('compact')).hookSpecificOutput.additionalContext.includes('munni request list --json'))
+  await request('requests.update', { link: pane, id, status: 'completed', summary: '수정함' })
+  await request('agent.signal', { ...pane, provider: 'codex', conversationId: 'first', signal: 'stop', turnId: turn.id })
+  await assert.rejects(list())
+  const board = await request('requests.show', { tabId: pane.tabId })
+  assert.equal(board.items[0].turns[0].status, 'completed')
+})
+
+test('first chat times out without losing the editor or writing the prompt twice', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  shells[0].process = 'codex'
+  shells[0].output('› ')
+  const read = () => request('chat.read', { ...pane, main: true })
+  const { conversation } = await read()
+  const send = () => request('chat.send', { ...pane, main: true, conversation, sendId: 'pending', text: '첫 메시지' })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  await send()
+  t.mock.timers.tick(15001)
+  const result = await read()
+  assert.equal(result.pending, false)
+  assert.equal(result.unconfirmed, 'pending')
+  assert.equal(result.conversation, conversation)
+  await assert.rejects(send())
+  const api = require('../dist/runtime/server/chat-history')
+  t.mock.method(api, 'readHistory', async () => api.projectTurns([{
+    id: 'late', status: 'interrupted', completedAt: null,
+    items: [{ id: 'u', type: 'userMessage', content: [{ type: 'text', text: '첫 메시지' }] }],
+  }]))
+  await request('agent.bind', { ...pane, provider: 'codex', conversationId: 'delayed', source: 'startup' })
+  const received = await read()
+  assert.equal(received.unconfirmed, undefined)
+  assert.equal(received.submitted, 'pending')
+  assert.deepEqual(received.messages.map(m => m.text), ['첫 메시지'])
+  assert.equal(shells[0].writes.length, 1)
+})
+
+test('Codex board reads cannot authorize a different task or a completed API turn', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const agent = { ...pane, provider: 'codex', conversationId: 'thread' }
+  shells[0].process = 'codex'
+  const api = require('../dist/runtime/server/chat-history')
+  const turn = { id: 'one', status: 'inProgress', startedAt: Math.floor(Date.now()/1000),
+    items: [{ type: 'userMessage', id: 'q', content: [{ type: 'text', text: '수정해' }] }] }
+  t.mock.method(api, 'readHistory', async () => api.projectTurns([turn]))
+  await request('agent.bind', { ...agent, source: 'startup' })
+  await request('requests.change', { tabId: pane.tabId, revision: 0, action: 'record', enabled: true })
+  shells[0].output('\x1b]7501;state=working:app=codex\x1b\\')
+  const list = () => request('requests.list', { link: pane })
+  const { revision } = await list()
+  const start = () => request('requests.start', { link: pane, revision, title: '화면', kind: 'change', newGroup: '테스트' })
+  await request('task.create', { title: '다른 작업', projectId: dir, link: pane })
+  await assert.rejects(start(), /list again/)
+  await list()
+  turn.status = 'completed'
+  await assert.rejects(start())
+  turn.status = 'interrupted'
+  turn.completedAt = turn.startedAt
+  await assert.rejects(start())
+  assert.deepEqual((await request('requests.show', { tabId: pane.tabId })).items, [])
+})
+
+test('a bound Claude exchange remains visible only to its conversation, even without an identity environment variable', async t => {
+  const { dir, shells, last } = fixture(t)
+  const { id: taskId } = await request('task.create', { title: 'Scoped', projectId: dir })
+  const pane = await request('tab.create', { taskId })
+  shells[0].process = 'claude'
+  await hook(pane, 'claude', 'original', 'startup')
+  const current = async () => (await request('layout.snapshot', {})).sessions[0]
+  await contextCommand('turn', [taskId, '--question', 'First?', '--answer', 'First answer', '--json'])
+  const first = last()
+  assert.match(first.conversationRef, /^[a-f0-9]{64}$/)
+  assert.equal(first.workspaceId, pane.tabId)
+  assert.equal((await current()).conversationRef, first.conversationRef)
+  await hook(pane, 'claude', 'another', 'startup')
+  await contextCommand('turn', [taskId, '--question', 'Second?', '--answer', 'Second answer', '--json'])
+  assert.notEqual((await current()).conversationRef, first.conversationRef)
+  assert.equal((await current()).conversationRef, last().conversationRef)
+  const work = await request('work.show', { taskId, scope: { workspaceId: pane.tabId, conversationRef: first.conversationRef } })
+  assert.deepEqual(work.events.map(e => e.summary), ['First answer'])
+})
+
+test('the verified Main can resolve a worker question but cannot author that worker’s exchange', async t => {
+  const { taskId, api, shells, show } = await workspace(t)
+  const main = await request('tab.create', { taskId })
+  const worker = await request('tab.create', { taskId: api.id })
+  shells[0].process = shells[1].process = 'codex'
+  await hook(worker, 'codex', 'worker', 'startup')
+  const question = await request('work.add', { taskId: api.id, kind: 'question', summary: 'Proceed?',
+    link: worker, sessionId: worker.sessionId })
+  await hook(main, 'codex', 'main', 'startup')
+  process.env.CODEX_THREAD_ID = 'main'
+  await assert.rejects(contextCommand('turn', [api.id, '--question', 'Question?', '--answer', 'Answer']))
+  await contextCommand('resolve', [api.id, String(question.seq), '--summary', 'Yes'])
+  assert.equal((await show()).open.length, 0)
+  const state = (await request('layout.snapshot', {})).sessions.find(s => s.id === worker.sessionId)
+  assert.notEqual(state.agentState, 'waiting')
+})
+
+test('assigning a Task before SessionStart keeps a new Codex composer available', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  shells[0].process = 'codex'
+  shells[0].output('› ')
+  const read = () => request('chat.read', { ...pane, main: true })
+  const { conversation } = await read()
+  assert.ok(conversation)
+  await request('task.create', { title: 'Assigned', projectId: dir, link: pane })
+  assert.equal((await read()).conversation, conversation)
+  await request('chat.send', { ...pane, main: true, conversation, sendId: 'first', text: '첫 요청' })
+  assert.equal(shells[0].writes.length, 1)
+})
+
+test('an open question from a previous conversation cannot keep a reused terminal waiting', async t => {
+  const { dir, shells } = fixture(t)
+  const { id: taskId } = await request('task.create', { title: 'Questions', projectId: dir })
+  const pane = await request('tab.create', { taskId })
+  shells[0].process = 'claude'
+  const current = async () => (await request('layout.snapshot', {})).sessions[0]
+  const ask = async id => {
+    await hook(pane, 'claude', id, 'startup')
+    const question = await request('work.add', { taskId, link: pane, sessionId: pane.sessionId,
+      kind: 'question', summary: id })
+    assert.equal((await current()).agentState, 'waiting')
+    return question.seq
+  }
+  const previous = await ask('previous')
+  const resolves = await ask('active')
+  await request('work.add', { taskId, kind: 'resolution', resolves, summary: 'OK' })
+  assert.notEqual((await current()).agentState, 'waiting')
+  assert.deepEqual((await request('work.show', { taskId })).open.map(q => q.seq), [previous])
+})
+
+test('a delayed Stop from a restored turn cannot replace the new pending submission', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  shells[0].process = 'codex'
+  shells[0].output('› ')
+  const api = require('../dist/runtime/server/chat-history')
+  const turn = id => ({ id, status: 'completed', items: [
+    { type: 'userMessage', id: 'q', content: [{ type: 'text', text: '동일한 요청' }] },
+    { type: 'agentMessage', id: 'a', phase: 'final_answer', text: '답변' }
+  ] })
+  const turns = [turn('old')]
+  t.mock.method(api, 'readHistory', async () => api.projectTurns(turns))
+  const agent = { ...pane, provider: 'codex', conversationId: 'resumed' }
+  const read = () => request('chat.read', { ...pane, main: true })
+  await request('agent.bind', { ...agent, source: 'resume' })
+  const { conversation, complete } = await read()
+  assert.equal(complete.turnId, 'old')
+  await request('chat.send', { ...pane, main: true, conversation, sendId: 'new', text: '동일한 요청' })
+  await request('agent.signal', { ...agent, signal: 'stop', turnId: 'old' })
+  turns.unshift(turn('new'))
+  await delay(350)
+  const refreshed = await read()
+  assert.equal(refreshed.submitted, 'new')
+  assert.equal(refreshed.messages.length, 4)
+})
+
+test('reopening a detached agent without a Task restores its recording opt-out and sibling terminals', async t => {
+  const { dir, shells } = fixture(t)
+  const main = await request('tab.create', { cwd: dir })
+  const peer = await request('tab.addPage', { tabId: main.tabId, name: 'peer' })
+  shells[1].process = 'claude'
+  await hook(peer, 'claude', 'detached-agent', 'startup')
+  await request('requests.change', { tabId: main.tabId, revision: 0, action: 'record', enabled: false })
+  await request('tab.close', { tabId: main.tabId })
+  const other = await request('tab.create', { cwd: dir })
+  const opened = await request('layout.openSession', { sessionId: peer.sessionId, tabId: other.tabId })
+  assert.equal(opened.tabId, main.tabId)
+  assert.equal((await request('pane.current', main)).tabId, main.tabId)
+  assert.equal((await request('requests.show', { tabId: opened.tabId })).enabled, false)
+  assert.equal((await request('requests.show', { tabId: other.tabId })).enabled, true)
+  assert.equal(shells.length, 3)
+})
+
+test('an empty Enter in the ready terminal does not consume first chat input', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  shells[0].process = 'codex'
+  shells[0].output('› ')
+  const read = () => request('chat.read', { ...pane, main: true })
+  const { conversation } = await read()
+  assert.ok(conversation)
+  await request('session.write', { sessionId: pane.sessionId, data: '\r' })
+  assert.equal((await read()).conversation, conversation)
+  await request('session.write', { sessionId: pane.sessionId, data: '터미널 입력' })
+  await request('session.write', { sessionId: pane.sessionId, data: '\r' })
+  assert.equal((await read()).conversation, '')
+})
+
+test('a previously missing turn that predates a chat send cannot confirm it', async t => {
+  const { dir, shells } = fixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  shells[0].process = 'codex'
+  shells[0].output('› ')
+  const api = require('../dist/runtime/server/chat-history')
+  const turns = []
+  t.mock.method(api, 'readHistory', async () => api.projectTurns(turns))
+  const agent = { ...pane, provider: 'codex', conversationId: 'late-history' }
+  const read = () => request('chat.read', { ...pane, main: true })
+  await request('agent.bind', { ...agent, source: 'resume' })
+  const { conversation } = await read()
+  const turn = (id, startedAt) => ({ id, startedAt, status: 'completed', items: [
+    { type: 'userMessage', id: 'q', content: [{ type: 'text', text: 'same' }] },
+    { type: 'agentMessage', id: 'a', phase: 'final_answer', text: 'answer' }
+  ] })
+  turns.push(turn('old', Math.floor(Date.now() / 1000) - 60))
+  await request('chat.send', { ...pane, main: true, conversation, sendId: 'new', text: 'same' })
+  const pending = await read()
+  assert.equal(pending.submitted, undefined)
+  assert.equal(pending.pending, true)
+  turns.unshift(turn('current', Math.floor(Date.now() / 1000)))
+  await request('agent.signal', { ...agent, signal: 'stop', turnId: 'current' })
+  assert.equal((await read()).submitted, 'new')
 })

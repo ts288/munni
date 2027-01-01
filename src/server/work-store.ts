@@ -8,7 +8,7 @@ import type { PlanStore } from './plan-store'
 import type { TaskStore } from './task-store'
 import type { ServerEvent } from '../shared/protocol'
 import { agentTabName } from '../shared/layout'
-import { implementationReceipt, noteKinds, testLevel, testOwner, type Activity, type Check, type Evidence,
+import { implementationComplete, implementationReceipt, noteKinds, testLevel, testOwner, type Activity, type Check, type Evidence,
   type Note, type TestReport, type TestRun, type Work, type WorkNode } from '../shared/work'
 
 function text(value: unknown, label: string, limit = 1500) {
@@ -115,15 +115,15 @@ export class WorkStore {
   }
 
   // The source mutation is already durable. Never suggest retrying it if the journal fails.
-  track(taskId: string, kind: 'plan' | 'task' | 'commit', summary: string, planRevision?: number) {
-    try { this.append({ taskId, kind, summary: summary.slice(0, 1500), planRevision }) }
+  track(taskId: string, kind: 'plan' | 'task' | 'commit', summary: string, planRevision?: number, conversationRef?: string) {
+    try { this.append({ taskId, kind, summary: summary.slice(0, 1500), planRevision, conversationRef }) }
     catch (error) { console.error('Could not log ' + kind, error) }
   }
 
   // A receipt acknowledges delivery only. Confirmation and progress come
   // from the agent, and a failed journal write must never repeat the input.
-  delivered(target: PlanTarget) {
-    try { this.append(implementationReceipt(target)) }
+  delivered(target: PlanTarget, conversationRef?: string) {
+    try { this.append({ ...implementationReceipt(target), conversationRef }) }
     catch (error) { console.error('Could not log implementation delivery', error) }
   }
 
@@ -146,13 +146,28 @@ export class WorkStore {
     return data
   }
 
-  add(note: Note) {
+  add(note: Note, author?: { conversationRef: string; workspaceId: string; main?: boolean }) {
     const { taskId, kind, resolves } = note
     this.tasks.get(taskId)
+    const provenance = author && { conversationRef: author.conversationRef, workspaceId: author.workspaceId }
+    if (kind === 'outcome') {
+      const plan = this.plans.show(taskId)
+      const content = plan?.history.at(-1)?.revision
+      if (!author?.main || !note.sessionId || this.tasks.get(taskId).parentTaskId ||
+          !plan || plan.status !== 'confirmed' || note.planId !== plan.id || !content || note.planRevision !== content ||
+          !implementationComplete(plan, id => this.tasks.get(id).status) || note.next || note.action || resolves !== undefined) {
+        throw new Error('Expected the verified Main and a completed, confirmed plan at the reviewed content revision')
+      }
+      if (this.show(taskId).nodes.find(node => node.id === taskId)?.outcome) {
+        throw new Error('Implementation outcome already recorded for this version')
+      }
+      return this.append({ ...provenance, taskId, kind, planId: plan.id, planRevision: content,
+        sessionId: note.sessionId, summary: text(note.summary, 'outcome'), reason: optional(note.reason, 'reason') }, note.evidence)
+    }
     if (kind === 'turn') {
       if (resolves !== undefined) throw new Error('Resolve an open request separately')
       return this.append({
-        taskId, kind, question: text(note.question, 'question', 300).replace(/\s+/g, ' '),
+        ...provenance, planning: author && note.planning === true ? true : undefined, taskId, kind, question: text(note.question, 'question', 300).replace(/\s+/g, ' '),
         summary: text(note.summary, 'answer'), action: optional(note.action, 'user action'),
         sessionId: optional(note.sessionId, 'session ID'),
       })
@@ -164,20 +179,21 @@ export class WorkStore {
       }
     } else if (!noteKinds.includes(kind) || resolves !== undefined) throw new Error('Invalid context kind')
     return this.append({
-      taskId, kind, resolves, summary: text(note.summary, 'summary'),
+      ...provenance, taskId, kind, resolves, summary: text(note.summary, 'summary'),
       reason: optional(note.reason, 'reason'), next: optional(note.next, 'next'),
       sessionId: optional(note.sessionId, 'session ID'),
     }, note.evidence)
   }
 
   // A resolution may come from a different terminal, or no terminal at all.
-  resolvedSession(seq: number) {
+  resolvedRequest(seq: number) {
     const target = this.entries.find(e => e.seq === seq)
     if (!target?.sessionId) return
     const resolved = new Set(this.entries.map(e => e.resolves))
     const stillOpen = this.entries.some(e => e.sessionId === target.sessionId && e.taskId === target.taskId &&
+      (!target.conversationRef || !e.conversationRef || e.conversationRef === target.conversationRef) &&
       (e.kind === 'question' || e.kind === 'approval') && !resolved.has(e.seq))
-    if (!stillOpen) return target.sessionId
+    if (!stillOpen) return target
   }
 
   record(report: TestReport) {
@@ -213,7 +229,8 @@ export class WorkStore {
     }, report.evidence)
   }
 
-  show(id: string, since = 0, before = Number.MAX_SAFE_INTEGER): Work {
+  show(id: string, since = 0, before = Number.MAX_SAFE_INTEGER,
+    scope?: {workspaceId:string; conversationRef:string}): Work {
     if (!Number.isSafeInteger(before) || before <= since) throw new Error('Expected before to be greater than since')
     if (this.error) throw this.error
     if (!Number.isSafeInteger(since) || since < 0) throw new Error('Expected a nonnegative cursor')
@@ -233,9 +250,16 @@ export class WorkStore {
     const requested = new Map<string, Activity>()
     const changed = new Map<string, number>()
     const results = new Map<string, Activity>()
+    const contentRevision = plans.get(root.id)?.history.at(-1)?.revision
+    let mainRef: string | undefined
+    let outcome: Activity | undefined
     let lastChange = 0
     for (const entry of history) {
       if (entry.resolves !== undefined) resolved.add(entry.resolves)
+      if (entry.taskId === root.id && entry.kind === 'plan' && entry.planRevision === contentRevision) {
+        mainRef = entry.conversationRef
+      }
+      if (entry.kind === 'outcome' && entry.taskId === root.id) outcome = entry
       if (entry.next) nextByTask.set(entry.taskId, entry.next)
       if (entry.kind === 'implementation') requested.set(entry.taskId, entry)
       if (entry.kind === 'progress' || entry.kind === 'change' || entry.kind === 'deviation') updates.set(entry.taskId, entry)
@@ -262,6 +286,10 @@ export class WorkStore {
         (receipt.planRevision ?? 0) >= (edit?.revision ?? 1) ? receipt : undefined
       return {
         lastUpdate: updates.get(task.id), lastDecision: decisions.get(task.id),
+        mainRef: task.id === root.id ? mainRef : undefined,
+        outcome: task.id === root.id && outcome && own?.status === 'confirmed' && outcome.planId === own.id &&
+          outcome.planRevision === edit?.revision && outcome.seq > lastChange &&
+          implementationComplete(own, id => byId.get(id)?.status) ? outcome : undefined,
         implementation, planBoundary: own?.confirmedAt ?? edit?.at,
         ...task, worker, next, tabName: worker ? agentTabName(task, parent) : undefined,
         hasOwnPlan: !!own, planTaskId: plan?.taskId ?? task.id, goal: plan?.goal,
@@ -290,7 +318,10 @@ export class WorkStore {
         })
       }
     }
-    const events = history.filter(e => e.seq > since && e.seq < before)
+    // Keep the evidence window independent from another worker's activity volume.
+    const events = history.filter(e => e.seq > since && e.seq < before && (!scope || (
+      e.taskId === id && !!scope.conversationRef && e.conversationRef === scope.conversationRef &&
+      e.workspaceId === scope.workspaceId)))
     return { rootId: root.id, cursor: history.at(-1)?.seq ?? 0, nodes, checks, open,
       // Keep direct conversations visible even after a burst of test or commit events.
       conversations: events.length > 150 ? events.filter(e => e.kind === 'turn' || e.kind === 'discussion').slice(-150) : undefined,

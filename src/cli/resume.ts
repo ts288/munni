@@ -1,21 +1,27 @@
 import { homedir } from 'node:os'
 import { resolve } from 'node:path'
+import { createHash } from 'node:crypto'
 import { internalPrompt } from '../shared/quick'
+import { skillCatalog } from './skills'
+import { claudeTrackingContext } from './requests'
 import type { AgentStart, AgentSignal } from '../shared/types'
 import { readInput, request } from './common'
 
-// Only dedicated quick terminals forward chat text.
+// Only Claude quick terminals forward chat text. Codex hooks are identity and refresh signals.
 export async function sessionStart(provider: AgentStart['provider'], input: NodeJS.ReadableStream) {
   const { MUNNI_SESSION_ID: sessionId, MUNNI_PANE_ID: paneId } = process.env
   if (!sessionId || !paneId) return
   const event = JSON.parse(await readInput(input))
   if (!event?.session_id || event.agent_id) return
-  const quick = process.env.MUNNI_QUICK_SESSION === '1'
+  const quick = provider === 'claude' && process.env.MUNNI_QUICK_SESSION === '1'
   const transcriptPath = quick && typeof event.transcript_path === 'string' ? event.transcript_path : undefined
   if (event.hook_event_name !== 'SessionStart') {
     let signal: AgentSignal
     switch (event.hook_event_name) {
-      case 'UserPromptSubmit': signal = 'submit'; break
+      case 'UserPromptSubmit':
+        if (provider !== 'claude') return
+        signal = 'submit'
+        break
       case 'PermissionRequest': signal = 'permission'; break
       case 'PreToolUse':
         if (provider !== 'claude' || event.tool_name !== 'AskUserQuestion') return
@@ -33,7 +39,17 @@ export async function sessionStart(provider: AgentStart['provider'], input: Node
     const message = signal === 'submit' && !internal ? event.prompt : signal === 'stop' ? event.last_assistant_message : undefined
     const quickText = quick && typeof message === 'string' ? message.slice(0, 100_000) : undefined
     const question = signal === 'permission' && event.tool_name === 'AskUserQuestion' ? true : undefined
-    await request('agent.signal', { ...caller, signal, question, quickText, transcriptPath }).catch(() => undefined)
+    const recording = await request('agent.signal', {
+      ...caller, signal, question, quickText, transcriptPath, internal,
+    }).catch(() => undefined)
+    if (signal !== 'submit' || !recording || typeof event.prompt !== 'string' || !event.prompt.trim()) return
+    // Munni-generated hand-offs already have their own plan and activity records.
+    if (internal) return
+    const tracking = recording.ticket && claudeTrackingContext(recording.ticket)
+    const context = recording.contextTask && 'On linked Task ' + recording.contextTask +
+      ', immediately before replying record this direct exchange once with munni context turn TASK --question TEXT --answer TEXT. Include status questions. Skip automated messages, delegation, secrets and tool logs. Never import API history.'
+    const additionalContext = [tracking, context].filter(Boolean).join('\n')
+    if (additionalContext) return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext } }
     return
   }
   const source = event.source ?? 'startup'
@@ -45,18 +61,19 @@ export async function sessionStart(provider: AgentStart['provider'], input: Node
     const home = process.env.CODEX_HOME || resolve(homedir(), '.codex')
     if (resolve(cwd) === resolve(home, 'memories')) return
   }
+  const catalog = provider === 'codex' ? skillCatalog() : undefined
+  const instructionsHash = catalog ? createHash('sha256').update(catalog).digest('hex') : undefined
   const result = await request('agent.bind', {
+    instructionsHash,
     provider, sessionId, paneId, transcriptPath, conversationId: event.session_id, source, cwd,
   })
   if (result?.status === 'conflict') {
     return { systemMessage: 'Munni kept the Task already linked to this terminal. Resume this conversation in a free terminal to restore its Task.' }
   }
-  if (result?.status !== 'restored') return
-  const taskId = result.taskId
-  return {
-    hookSpecificOutput: {
-      hookEventName: 'SessionStart',
-      additionalContext: `Munni restored Task ${taskId}. Before resuming assigned work, check munni context show ${taskId} --json for current decisions, plan revision, dependencies and tests. Verify the working directory before editing. Restoring a Task does not authorize work.`,
-    },
+  const context: string[] = []
+  if (catalog && result?.includeSkills) context.push(catalog)
+  if (result?.status === 'restored') {
+    context.push(`Munni restored Task ${result.taskId}. Before resuming assigned work, check munni context show ${result.taskId} --json for current decisions, plan revision, dependencies and tests. Verify the working directory before editing. Restoring a Task does not authorize work.`)
   }
+  if (context.length) return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context.join('\n') } }
 }

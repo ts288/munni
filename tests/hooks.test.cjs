@@ -1,7 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
-const { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } = require('node:fs')
+const { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync, existsSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 
@@ -13,6 +13,36 @@ function setup(t) {
   })
   return { command, codex: join(dir, 'hooks.json'), claude: join(dir, 'settings.json') }
 }
+
+test('skill setup replaces only the legacy link from this checkout with guarded Codex hooks', t => {
+  const home = mkdtempSync(join(tmpdir(), 'munni-skill-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const global = join(home, '.agents/skills')
+  const target = join(global, 'munni-terminal')
+  const codex = join(home, '.codex')
+  const install = () => spawnSync(process.execPath, [join(__dirname, '../scripts/install-skill.cjs')], {
+    env: { ...process.env, HOME: home, CODEX_HOME: codex, CLAUDE_CONFIG_DIR: join(home, '.claude') },
+    encoding: 'utf8',
+  })
+  mkdirSync(global, { recursive: true })
+  symlinkSync(join(__dirname, '../skills/munni-terminal'), target)
+  assert.equal(install().status, 0)
+  assert.equal(install().status, 0)
+  assert.equal(existsSync(target), false)
+  assert.equal(existsSync(join(global, 'munni-work-tracking')), false)
+  assert.equal(existsSync(join(home, '.claude/settings.json')), false)
+  const hooks = JSON.parse(readFileSync(join(codex, 'hooks.json'))).hooks
+  assert.equal(hooks.SessionStart.length, 1)
+  assert.equal(hooks.UserPromptSubmit, undefined)
+  symlinkSync(codex, target)
+  assert.equal(install().status, 0)
+  assert.equal(readlinkSync(target), codex)
+  rmSync(target)
+  mkdirSync(target)
+  writeFileSync(join(target, 'SKILL.md'), 'custom')
+  assert.equal(install().status, 0)
+  assert.equal(readFileSync(join(target, 'SKILL.md'), 'utf8'), 'custom')
+})
 
 test('hook installation preserves existing hooks, can be repeated and runs only in munni', t => {
   const { command, codex, claude } = setup(t)
@@ -27,7 +57,8 @@ test('hook installation preserves existing hooks, can be repeated and runs only 
     const registered = JSON.parse(readFileSync(file, 'utf8')).hooks
     assert.deepEqual(registered.Stop[0], other)
     assert.equal(registered.Stop.length, 2)
-    for (const event of ['UserPromptSubmit', 'PermissionRequest', 'Interrupt']) assert.equal(registered[event].length, 1)
+    assert.equal(registered.UserPromptSubmit?.length, provider === 'claude' ? 1 : undefined)
+    for (const event of ['PermissionRequest', 'Interrupt']) assert.equal(registered[event].length, 1)
     if (provider === 'claude') assert.equal(registered.PreToolUse[0].matcher, '^AskUserQuestion$')
     else assert.equal(registered.PreToolUse, undefined)
     const groups = registered.SessionStart
@@ -64,4 +95,50 @@ test('hook installation validates all files before writing and respects provider
   symlinkSync(codex, claude)
   assert.notEqual(command('install', 'claude').status, 0)
   assert.equal(readFileSync(codex, 'utf8'), original)
+})
+
+test('Codex hook upgrade removes only the old Munni command from mixed submit hooks', t => {
+  const { command, codex } = setup(t)
+  assert.equal(command('install', 'codex').status, 0)
+  const config = JSON.parse(readFileSync(codex))
+  const other = { type: 'command', command: 'echo other' }
+  config.hooks.UserPromptSubmit = [{ hooks: [other, config.hooks.Stop[0].hooks[0]] }, config.hooks.Stop[0]]
+  writeFileSync(codex, JSON.stringify(config))
+  assert.match(command('check', 'codex').stderr, /Legacy/)
+  assert.equal(command('install', 'codex').status, 0)
+  assert.deepEqual(JSON.parse(readFileSync(codex)).hooks.UserPromptSubmit, [{ hooks: [other] }])
+  assert.match(command('check', 'codex').stdout, /4\/4/)
+})
+
+test('t-agent: both verified workflows explain immediate, per-commit registration', () => {
+  const { skillCatalog } = require('../dist/runtime/cli/skills')
+  const { claudeTrackingContext } = require('../dist/runtime/cli/requests')
+  for (const hook of [skillCatalog, claudeTrackingContext]) {
+    const text = hook('ticket')
+    assert.match(text,/munni commit register --request/)
+    assert.match(text,/--sha/)
+    assert.doesNotMatch(text,/--task/)
+  }
+})
+
+test('a running local package keeps its matching hook CLI while the checkout is rebuilt', t => {
+  const { copyFileSync, realpathSync } = require('node:fs')
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'munni-cli-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const packageRoot = join(dir, 'out', 'Munni-' + process.platform + '-' + process.arch,
+    process.platform === 'darwin' ? 'Munni.app/Contents/Resources/app' : 'resources/app')
+  const bin = join(dir, 'bin/munni')
+  mkdirSync(join(dir, 'bin'))
+  copyFileSync(join(__dirname, '../bin/munni'), bin)
+  for (const root of [dir, packageRoot]) {
+    mkdirSync(join(root, 'dist/runtime/cli'), { recursive: true })
+    writeFileSync(join(root, 'dist/runtime/cli/index.js'), "console.log(" + JSON.stringify(root) + ")")
+  }
+  const run = (cli, command = 'hook') => spawnSync(process.execPath, [bin, 'pane', command, 'codex'], {
+    env: { ...process.env, MUNNI_CLI: cli }, encoding: 'utf8',
+  }).stdout.trim()
+  assert.equal(run(join(packageRoot, 'bin/munni')), packageRoot)
+  assert.equal(run(join(packageRoot, 'bin/munni'), 'current'), dir)
+  assert.equal(run('/untrusted/bin/munni'), dir)
+  assert.equal(run(bin), dir)
 })

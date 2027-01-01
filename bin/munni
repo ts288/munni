@@ -2,7 +2,16 @@
 const { existsSync } = require('node:fs')
 const { join } = require('node:path')
 
-const entry = join(__dirname, '../dist/runtime/cli/index.js')
+// Global hooks point at the checkout. A running packaged server can still
+// need its own hook protocol while this checkout is being rebuilt. Resolve
+// only the known local Forge output, never execute a path supplied by a caller.
+let root = join(__dirname, '..')
+if (process.argv[2] === 'pane' && process.argv[3] === 'hook' && process.argv[4] === 'codex') {
+  const build = join(root, 'out', 'Munni-' + process.platform + '-' + process.arch)
+  const app = join(build, process.platform === 'darwin' ? 'Munni.app/Contents/Resources/app' : 'resources/app')
+  if (process.env.MUNNI_CLI === join(app, 'bin/munni') && existsSync(join(app, 'dist/runtime/cli/index.js'))) root = app
+}
+const entry = join(root, 'dist/runtime/cli/index.js')
 if (existsSync(entry)) {
   require(entry)
 } else {

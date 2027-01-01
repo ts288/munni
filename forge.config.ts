@@ -15,7 +15,7 @@ const config: ForgeConfig = {
     asar: false,
     prune: false,
     ignore: [
-      /^\/(?!package\.json$|bin(?:\/|$)|dist(?:\/|$)|node_modules(?:\/|$))/,
+      /^\/(?!package\.json$|bin(?:\/|$)|dist(?:\/|$)|skills(?:\/|$)|node_modules(?:\/|$))/,
       /^\/dist\/(?!runtime(?:\/|$)|renderer(?:\/|$))/,
       /^\/node_modules\/(?!node-pty(?:\/|$))/,
       /^\/node_modules\/node-pty\/(?!package\.json$|LICENSE$|(?:lib|build|prebuilds)(?:\/|$))/,
