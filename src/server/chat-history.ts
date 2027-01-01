@@ -176,7 +176,7 @@ export class LiveHistory {
   private turns: Turn[] = []
   private final = new WeakSet<Item>()
 
-  constructor(private threadId: string) {}
+  constructor(private threadId: string, private onPrompt?: (clientId?: string) => void) {}
 
   snapshot() {
     const history = projectTurns(this.turns)
@@ -196,6 +196,8 @@ export class LiveHistory {
       if (!raw?.id || !(logs.has(raw.type) || raw.type === 'userMessage' || raw.type === 'agentMessage')) continue
       const old = merged.get(raw.id)
       let item = visibleItem(redactReply(raw))
+      if (!old && source !== 'page' && item.type === 'userMessage' &&
+          !internalPrompt(item.content?.[0]?.text ?? '')) this.onPrompt?.(item.clientId)
       if (old && (this.final.has(old) || source === 'started' ||
           (source === 'page' && turn.status === 'inProgress' && old.text))) item = old
       if (source === 'completed' || (source === 'page' && turn.status !== 'inProgress')) this.final.add(item)

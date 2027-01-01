@@ -71,6 +71,7 @@ export type QuickSnapshot = {
   state: 'starting' | 'unavailable' | 'ready' | 'running' | 'waiting' | 'error' | 'done'
 }
 export type ChatSource = QuickSnapshot & {
+  terminalSubmitAt?: number
   threadId?: string
   taskId?: string
   quick?: boolean

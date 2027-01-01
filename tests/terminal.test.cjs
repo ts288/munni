@@ -4352,6 +4352,101 @@ async function managedFixture(t) {
   return { dir, last, connect, texts, launch, events, calls, desktop, handlers, shells }
 }
 
+test('managed chat sends only its own text and clears the matching terminal draft after acceptance', async t => {
+  const { launch, desktop, handlers, texts, dir } = await managedFixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const main = await launch(pane)
+  const { sessionId, shell, threadId } = main
+  const target = { ...pane, main: true }
+  const read = () => desktop.request('chat.read', target)
+  const type = data => desktop.request('session.write', { sessionId, data })
+  main.turn('inProgress', 'prior')
+  main.turn('completed', 'prior')
+  await desktop.request('session.attach', { sessionId })
+  shell.output('\x1b[2J\x1b[H› 첫 줄\r\n  둘째 줄')
+  await type('\x1b[200~첫 줄\n둘째 줄\x1b[201~')
+  const { conversation, state } = await read()
+  assert.equal(state, 'done')
+  const send = text => desktop.request('chat.send', { ...target, conversation, text })
+  const before = shell.writes.length
+  await assert.rejects(send('rejected'), /거절/)
+  assert.equal(shell.writes.length, before, 'rejected RPC keeps the draft')
+  handlers.set(threadId, () => ({ turn: { id: 'next', status: 'inProgress', items: [] } }))
+  await send('채팅만 전송')
+  assert.deepEqual(texts(main), ['rejected', '채팅만 전송'])
+  assert.equal(shell.writes.length, before + 1)
+  assert.equal(shell.writes.at(-1), '\x15\x0b'.repeat(3))
+  assert.equal((await read()).pending, true)
+})
+
+test('a delayed chat receipt leaves newer terminal input intact', async t => {
+  const { launch, desktop, handlers, dir } = await managedFixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const main = await launch(pane)
+  const { sessionId, shell } = main
+  const target = { ...pane, main: true }
+  main.turn('inProgress', 'prior')
+  main.turn('completed', 'prior')
+  await desktop.request('session.attach', { sessionId })
+  const type = data => desktop.request('session.write', { sessionId, data })
+  await type('original')
+  const { conversation } = await desktop.request('chat.read', target)
+  const started = Promise.withResolvers(), finish = Promise.withResolvers()
+  handlers.set(main.threadId, () => { started.resolve(); return finish.promise })
+  const sent = desktop.request('chat.send', { ...target, conversation, text: 'request' })
+  await started.promise
+  await type(' subsequent edit')
+  finish.resolve({ turn: { id: 'after', status: 'inProgress', items: [] } })
+  await sent
+  assert.deepEqual(shell.writes, ['original', ' subsequent edit'])
+})
+
+test('a terminal submission clears the prior chat draft only on a fresh user item', async t => {
+  const { Chat } = require('../dist/runtime/main/chat')
+  const { launch, desktop, dir } = await managedFixture(t)
+  const pane = await request('tab.create', { cwd: dir })
+  const main = await launch(pane)
+  const { sessionId } = pane
+  const chat = new Chat(desktop, () => ({}), () => true, () => {}, () => {})
+  t.after(() => chat.dispose())
+  const view = { ...pane, mode: 'chat' }
+  chat.view('main', view)
+  const read = () => chat.read('main', view)
+  const edit = async text => {
+    const c = await read()
+    chat.edit('main', { ...view, conversation: c.conversation, lease: c.lease,
+      editor: { ...c.editor, text, start: text.length, end: text.length } })
+  }
+  const type = data => desktop.request('session.write', { sessionId, data })
+  const prompt = (id, text) => main.event('item/completed', {
+    turnId: 'now', item: { id, type: 'userMessage', content: [{ type: 'text', text }] },
+  })
+  await desktop.request('session.attach', { sessionId })
+  main.shell.output('\x1b[2J\x1b[H› ')
+  await edit('채팅 초안')
+  await type('terminal')
+  assert.equal((await read()).editor.text, '채팅 초안')
+  await type('\r')
+  main.turn('inProgress', 'now')
+  prompt('internal', '<send_user_message_question_reply>private')
+  assert.equal((await read()).editor.text, '채팅 초안')
+  prompt('first', 'terminal')
+  assert.equal((await read()).editor.text, '')
+  await edit('다음 초안')
+  prompt('first', 'terminal')
+  assert.equal((await read()).editor.text, '다음 초안')
+  await type('later\r')
+  await delay(5)
+  await edit('이미 새로 작성 중')
+  prompt('second', 'later')
+  assert.equal((await read()).editor.text, '이미 새로 작성 중')
+  await type('follow-up')
+  await type('\t')
+  assert.equal((await read()).editor.text, '이미 새로 작성 중')
+  prompt('queued', 'follow-up')
+  assert.equal((await read()).editor.text, '')
+})
+
 async function boundary(t) {
   const fixture = await managedFixture(t)
   const { dir, launch } = fixture

@@ -40,8 +40,10 @@ interface Session {
   activity?: AgentActivity
   shellActivity: ShellActivity
   draftInput?: boolean
+  draftBreaks?: number
   composing?: Set<object>
   agentVersion: number
+  inputVersion: number
   interruptedVersion?: number
   implementationSentAt?: number
   pty: IPty
@@ -164,10 +166,10 @@ export class SessionManager {
 
   // A second Ctrl+C before the CLI redraws can quit the agent. Only offer one
   // per running state, and leave any input in the terminal composer alone.
-  stopVersion(id: string) {
+  stopVersion(id: string, direct = false) {
     const session = this.get(id)
     if (!session.managed?.suspended && session.activity?.state === 'running' && session.agentVersion !== session.interruptedVersion &&
-        !session.draftInput && !session.composing?.size) return session.agentVersion
+        (direct && session.managed?.active || !session.draftInput) && !session.composing?.size) return session.agentVersion
   }
 
   quickStart(id: string) {
@@ -292,6 +294,7 @@ export class SessionManager {
     session.implementationSentAt = undefined
     session.shellActivity.reset()
     session.draftInput = false
+    session.draftBreaks = 0
     session.activity = agent ? new AgentActivity(state => {
       session.implementationSentAt = undefined
       session.agentVersion++
@@ -430,7 +433,7 @@ export class SessionManager {
       // An agent can take over the PTY before the next process poll.
       if (!foregroundAgent(pty)) this.emit({ event: 'shell.state', sessionId: id, paneId, name: info.name, state })
     })
-    const session: Session = { info, pty, screen, shellActivity, agentVersion: 0, sequence: 0, chunks: [], bytes: 0 }
+    const session: Session = { info, pty, screen, shellActivity, agentVersion: 0, inputVersion: 0, sequence: 0, chunks: [], bytes: 0 }
     session.launcher = env.MUNNI_CODEX_LAUNCH
     const resume = restoring?.agent ?? quick?.resume
     if (worker) session.launch = { purpose: 'worker', worker }
@@ -546,22 +549,51 @@ export class SessionManager {
     return { sequence, history, historySizes, cols: info.cols, rows: info.rows }
   }
 
-  quickState(id: string, provider: AgentIdentity['provider']) {
+  quickState(id: string, provider: AgentIdentity['provider'], direct = false) {
     const session = this.get(id)
     const { info, screen, activity } = session
     if (session.managed?.suspended || (!info.quick && provider !== 'codex') || this.foreground(id) !== provider || session.agent !== provider || !activity ||
         session.restoring || session.quickResume || info.cols * info.rows > 50000) return 'unavailable'
+    // Direct App Server requests never paste into the terminal's current line.
+    const busy = session.composing?.size || (session.draftInput && !(direct && session.managed?.active))
     if (session.managed && activity.reporting) {
-      if (session.draftInput || session.composing?.size) return 'unavailable'
+      if (busy) return 'unavailable'
       return activity.state === 'idle' ? 'ready' : activity.state
     }
     const frame = screen.frame()
     const cue = titleCue(provider, screen.title()) ?? screenCue(frame, 'composer')
     if (activity.state === 'waiting' || cue === 'waiting') return 'waiting'
     if (activity.state === 'running' || cue === 'running') return 'running'
-    if (session.draftInput || session.composing?.size) return 'unavailable'
+    if (busy) return 'unavailable'
     if (cue !== 'ready') return Date.now() - info.createdAt < 15000 ? 'starting' : 'unavailable'
     return activity.state === 'idle' ? 'ready' : activity.state
+  }
+
+  // Snapshot the edit version, never the terminal text. A late receipt must
+  // not affect a newer draft, another Codex instance or a shell.
+  terminalDraft(id: string) {
+    const session = this.get(id)
+    const { managed, inputVersion } = session
+    if (!managed?.active || managed.suspended || !session.draftInput || session.composing?.size) return
+    return () => {
+      if (this.sessions.get(id) !== session || session.managed !== managed || managed.suspended ||
+          this.foreground(id) !== 'codex' || session.inputVersion !== inputVersion ||
+          !session.draftInput || session.composing?.size || session.activity?.state === 'waiting') return
+      const frame = session.screen.frame()
+      if (!frame.cursor || screenCue(frame, 'composer') === 'waiting') return
+      const prompt = frame.lines.slice(0, frame.y + 1).findLastIndex(row =>
+        /^\s*[›❯](?:\s|$)/u.test(row.map(run => run.text).join('')))
+      if (prompt < 0) return
+      // Ctrl+U/K erase either side of the cursor. Each additional logical
+      // line needs a newline deletion and a text deletion. Never send Enter
+      // or Ctrl+C, even if the terminal has already cleared its own draft.
+      const breaks = Math.max(session.draftBreaks ?? 0, frame.y - prompt)
+      session.pty.write('\x15\x0b'.repeat(1 + 2 * breaks))
+      managed.switching = new CodexSwitch()
+      session.inputVersion++
+      session.draftInput = false
+      session.draftBreaks = 0
+    }
   }
 
   sendReview(id: string, taskId: string, prompt: string, implementation = false) {
@@ -616,20 +648,28 @@ export class SessionManager {
     // They cannot consume the first composer submission or acknowledge a send.
     const entered = typed && session.agent === 'codex' && data.endsWith('\r')
     const cue = entered && session.info.cols * session.info.rows <= 50000 ? screenCue(session.screen.frame()) : undefined
-    const submitted = entered && session.activity?.state !== 'waiting' && cue !== 'waiting' &&
-      (!session.firstInput || (cue === 'ready' && (!!session.draftInput || data.length > 1)))
+    const queued = data === '\t' && session.managed?.active && session.activity?.state === 'running' && session.draftInput
+    const submitted = (entered || !!queued) && session.activity?.state !== 'waiting' && cue !== 'waiting' &&
+      (session.managed?.active || !session.firstInput || (cue === 'ready' && (!!session.draftInput || data.length > 1)))
     if (typed && session.managed?.active && !session.managed.suspended &&
         session.managed.switching.input(data, () => session.screen.frame())) this.suspendCodex(id)
     const retry = typed && session.codexResume?.userInput(data, session.sequence)
     session.pty.write(data)
     if (session.agent) {
       if (data === '\x03') session.interruptedVersion = session.agentVersion
-      if (data.endsWith('\r') || data === '\x03' || data === '\x15') session.draftInput = false
-      else if (typed && !retry) session.draftInput = true
+      if (data.endsWith('\r') || data === '\x03' || data === '\x15') {
+        session.draftInput = false
+        session.draftBreaks = 0
+      } else if (typed && !retry) {
+        session.draftInput = true
+        if (session.managed) session.draftBreaks = Math.min(512,
+          (session.draftBreaks ?? 0) + (data.match(/\r\n?|\n/g)?.length ?? 0))
+      }
     }
     if (!session.activity) session.shellActivity.input(data)
     else if (!session.managed) session.activity.input(data)
     if (typed) {
+      session.inputVersion++
       if (submitted) session.firstInput = false
       this.onInput?.(id, submitted)
     }

@@ -19,6 +19,9 @@ type Live = {
   version: number
   stopping?: string
   checking?: boolean
+  terminalInputAt?: number
+  terminalSubmitAt?: number
+  discardDraft?: () => void
 }
 
 type Chat = {
@@ -96,10 +99,18 @@ export class QuickChat {
     return !!turnId && (turnId === chat?.after || chat?.seen?.has(turnId))
   }
 
+  private discardDraft(live: Live) {
+    const discard = live.discardDraft
+    live.discardDraft = undefined
+    // A failed PTY cleanup must never turn an accepted RPC into a failed send.
+    try { discard?.() } catch { /* Terminal closed during the receipt. */ }
+  }
+
   private settle(chat: Chat, submitted: boolean) {
     if (!chat.pending && !(submitted && chat.unconfirmed)) return
     clearTimeout(chat.deadline)
     if (submitted) {
+      if (chat.live) this.discardDraft(chat.live)
       chat.submitted = chat.sendId
       chat.unconfirmed = chat.expectedText = undefined
     } else chat.unconfirmed = chat.sendId
@@ -110,7 +121,12 @@ export class QuickChat {
   // leaves SessionManager. A later manual submission cannot acknowledge ours.
   input(id: string) {
     const chat = this.chats.get(id)
-    if (!chat || chat.live || (chat.key && !chat.source)) return
+    if (!chat || (chat.key && !chat.source)) return
+    if (chat.live) {
+      // Enter alone can also select a menu entry. Wait for a new user item.
+      chat.live.terminalInputAt = Date.now()
+      return
+    }
     this.settle(chat, false)
     chat.expectedText = undefined
     chat.after = chat.latest
@@ -190,7 +206,11 @@ export class QuickChat {
   }
 
   private attach(chat: Chat, member: CodexSession) {
-    const history = new LiveHistory(chat.source!)
+    const history = new LiveHistory(chat.source!, clientId => {
+      if (live.terminalInputAt === undefined || (clientId && clientId === chat.sendId)) return
+      live.terminalSubmitAt = live.terminalInputAt
+      live.terminalInputAt = undefined
+    })
     const unsubscribe = this.codex!.subscribe(member, event => {
       if (!this.current(chat, live) || !history.receive(event)) return
       // Coalesce token bursts without delaying lifecycle or user events.
@@ -422,7 +442,7 @@ export class QuickChat {
     this.changed(id)
   }
 
-  show({ sessionId: id, paneId, tabId }: QuickTarget, main = false, recover = false): ChatSource {
+  show({ sessionId: id, paneId, tabId }: QuickTarget, main = false, recover = false, source: 'chat' | 'worker' = 'chat'): ChatSource {
     const pane = this.layout.current(id)
     const session = this.sessions.info(id)
     if (
@@ -476,13 +496,12 @@ export class QuickChat {
         state: waiting ? 'waiting' : Date.now() - session.createdAt < 15000 ? 'starting' : 'unavailable',
       }
     }
-    const cue = this.sessions.quickState(id, agent.provider)
+    const direct = source === 'chat' && !!chat.live
+    const cue = this.sessions.quickState(id, agent.provider, direct)
     let state: ChatSource['state'] = cue
     let stopVersion: number | undefined
     if (chat.live) {
-      // quickState checks running before draftInput. stopVersion guards
-      // against a draft or an active IME composition during a live turn.
-      if (cue === 'running' && this.sessions.stopVersion(id) === undefined) state = 'unavailable'
+      if (cue === 'running' && this.sessions.stopVersion(id, direct) === undefined) state = 'unavailable'
       else if (cue !== 'waiting' && cue !== 'unavailable' && cue !== 'starting') {
         if (chat.apiRunning) {
           state = 'running'
@@ -521,6 +540,7 @@ export class QuickChat {
       messages: chat.messages,
       complete,
       terminalConfirmed: !!complete && !!chat.stopped && chat.turn === complete.turnId,
+      terminalSubmitAt: chat.live?.terminalSubmitAt,
       submitted: chat.submitted,
       received: chat.received,
       unconfirmed: chat.unconfirmed,
@@ -619,13 +639,14 @@ export class QuickChat {
       .finally(() => { live.checking = false })
   }
 
-  private async deliver(chat: Chat, live: Live, input: QuickSend) {
+  private async deliver(chat: Chat, live: Live, input: QuickSend, direct: boolean) {
     const { text, sessionId, sendId = randomUUID() } = input
     if (typeof sendId !== 'string' || !sendId || sendId.length > 128 ||
         chat.received?.includes(sendId) || chat.sendId === sendId)
       throw new Error('이미 전송했거나 올바르지 않은 메시지예요.')
     const before = chat.latest
     const steer = input.steerVersion !== undefined
+    live.discardDraft = direct ? this.sessions.terminalDraft?.(sessionId) : undefined
     chat.after = before
     chat.sendId = sendId
     chat.pending = Date.now()
@@ -649,9 +670,11 @@ export class QuickChat {
       if (chat.sendId !== sendId || chat.submitted === sendId) return
       if (steer) {
         if (response.turnId !== before) throw new Error(uncertainDelivery)
+        this.discardDraft(live)
       } else {
         const turn = response.turn
         if (!turn?.id || !turn.status) throw new Error(uncertainDelivery)
+        this.discardDraft(live)
         if (chat.latest === before || chat.latest === turn.id) {
           live.history.receive({ method: 'turn/started', params: { threadId: chat.source, turn } })
           this.publish(chat, live)
@@ -663,6 +686,7 @@ export class QuickChat {
       if (chat.sendId === sendId &&
           error instanceof CodexAppError && error.diagnostic.reason === 'rpc') {
         clearTimeout(chat.deadline)
+        live.discardDraft = undefined
         chat.pending = chat.sendId = undefined
         this.publish(chat, live)
         throw new Error('Codex가 입력을 거절했어요. 현재 대화를 확인해 주세요.')
@@ -672,9 +696,9 @@ export class QuickChat {
     }
   }
 
-  send(input: QuickSend, main = false) {
+  send(input: QuickSend, main = false, source: 'chat' | 'worker' = 'chat') {
     const { sessionId: id, conversation, text } = input
-    const current = this.show(input, main)
+    const current = this.show(input, main, false, source)
     const allowed = input.steerVersion === undefined
       ? ['ready', 'done', 'error'].includes(current.state)
       : current.steerVersion === input.steerVersion
@@ -691,7 +715,7 @@ export class QuickChat {
       throw new Error('메시지는 제어 문자 없이 32,000자까지 보낼 수 있어요.')
     }
     const chat = this.chats.get(id)!
-    if (chat.live) return this.deliver(chat, chat.live, input)
+    if (chat.live) return this.deliver(chat, chat.live, input, source === 'chat')
     const before = chat.input
     this.sessions.write(id, '\x1b[200~' + text + '\x1b[201~\r')
     chat.sendId = input.sendId

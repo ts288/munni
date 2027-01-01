@@ -22,6 +22,8 @@ type State = {
   target: QuickTarget
   token: string
   editor: Editor
+  editedAt?: number
+  terminalSubmitAt?: number
   lease: number
   openRequests?: Set<string>
   owner?: Display
@@ -381,6 +383,15 @@ export class Chat {
     if (conversationRef) s.ref = [id, view.tabId, view.paneId, conversationRef].join('/')
     s.taskId = source.taskId
     s.version = complete?.version
+    // Only a confirmed terminal message supersedes the opposite draft.
+    // Keep later edits, recovery text and the separate prediction memo.
+    if (source.terminalSubmitAt !== undefined && source.terminalSubmitAt !== s.terminalSubmitAt) {
+      s.terminalSubmitAt = source.terminalSubmitAt
+      if (s.editor.text && !s.editor.composing && (s.editedAt ?? 0) <= source.terminalSubmitAt) {
+        invalidate(s)
+        s.editor = afterSend(s.editor)
+      }
+    }
     const received = (id: string) => submitted === id || source.received?.includes(id)
     if (s.pending && received(s.pending.id)) {
       s.pending = undefined
@@ -525,6 +536,7 @@ export class Chat {
       if (s.shown) s.previous = (s.suggestion.reference ? '' : s.editor.text) + s.suggestion.text
       s.suggestion = undefined
     }
+    if (s.editor.text !== text) s.editedAt = Date.now()
     s.editor = { text, start, end, composing: !!composing, memo, revision: s.editor.revision + 1 }
     this.changed(edit.sessionId, display)
   }

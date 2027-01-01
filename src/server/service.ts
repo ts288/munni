@@ -289,7 +289,7 @@ export function createTerminalServer(dataDirectory: string) {
   }, owner => {
     // The pending question itself can put the worker in waiting. This
     // guard is specific to its reply, separate from free-form chat sends.
-    return ['ready', 'running', 'waiting', 'done', 'error'].includes(sessions.quickState(owner.sessionId, 'codex'))
+    return ['ready', 'running', 'waiting', 'done', 'error'].includes(sessions.quickState(owner.sessionId, 'codex', true))
   })
   const quick = new QuickChat(sessions, layout, agents, changed, codex, interactions,
     (member, taskId) => routing.completedWorkers(member, taskId))
@@ -1009,10 +1009,10 @@ export function createTerminalServer(dataDirectory: string) {
               if (!pane.tabId || typeof data !== 'string' || !data.endsWith('\r'))
                 throw new Error('Submit one complete follow-up or open the original terminal.')
               const target = { sessionId, paneId: pane.paneId, tabId: pane.tabId }
-              const { conversation, state, steerVersion } = quick.show(target, true)
+              const { conversation, state, steerVersion } = quick.show(target, true, false, 'worker')
               if (state === 'running' && steerVersion === undefined) throw new Error('Check the current worker turn.')
               const text = data.slice(0, -1).replace(/^\x1b\[200~([\s\S]*)\x1b\[201~$/, '$1')
-              return complete(quick.send({ ...target, text, conversation, steerVersion }, true))
+              return complete(quick.send({ ...target, text, conversation, steerVersion }, true, 'worker'))
             }
             sessions.write(sessionId, data)
             return respond()

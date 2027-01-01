@@ -225,4 +225,59 @@ test('u-remote: a shared App Server delivers approvals, worker instructions and 
   assert.ok((await routing.history(member, matches)).received)
   assert.equal((await routing.history(worker, matches)).received, undefined)
   console.log('worker dispatch and return report verified in two threads on one App Server')
+
+  // Reuse the isolated PTY and App Server. Exercise both editors without
+  // reading or changing any installed terminal's composer.
+  const { SessionManager } = require('../dist/runtime/server/session-manager')
+  const { QuickChat } = require('../dist/runtime/server/quick-chat')
+  const { Chat } = require('../dist/runtime/main/chat')
+  const { AgentActivity } = require('../dist/runtime/server/agent-activity')
+  const { CodexSwitch } = require('../dist/runtime/server/codex-resume')
+  const view = { sessionId: 's', tabId: 'tab', paneId: 'p', mode: 'chat' }
+  const manager = new SessionManager(() => {}, undefined, (session, submitted) => {
+    if (submitted) server.input(session)
+  })
+  manager.sessions.set('s', { info: { ...info('s'), cols: 130, rows: 45 }, screen, pty: tui,
+    managed: { active: true, switching: new CodexSwitch() }, agent: 'codex',
+    activity: new AgentActivity(() => {}), inputVersion: 0, agentVersion: 1 })
+  const server = new QuickChat(manager, { current: () => view }, agents, () => {}, runtime)
+  const chat = new Chat({ request: (method, params) => {
+    if (method === 'chat.read') return Promise.resolve(server.show(params, true))
+    assert.equal(method, 'chat.send')
+    return server.send(params, true)
+  } }, () => ({}), () => true, () => {}, () => {})
+  try {
+    server.bind({ ...agents.caller('s'), ...view, source: 'resume' })
+    chat.view('main', view)
+    const read = () => chat.read('main', view)
+    const edit = (c, text = c.editor.text) => ({ ...view, conversation: c.conversation, lease: c.lease,
+      editor: { ...c.editor, text, start: text.length, end: text.length } })
+    const type = data => manager.write('s', data)
+    await waitFor(() => ['ready', 'done'].includes(server.show(view, true).state), 'chat composer')
+    type('\x1b[200~line-one\nline-two\nline-three\x1b[201~')
+    await waitFor(text => text.includes('line-three'), 'multiline terminal draft')
+    type('\x1b[D\x1b[D')
+    await delay(100)
+    chat.edit('main', edit(await read(), 'chat-only'))
+    assert.ok(page().includes('line-three'))
+    await chat.send('main', edit(await read()))
+    const userTexts = () => server.show(view, true).messages.filter(m => m.role === 'user').map(m => m.text)
+    await waitFor(text => userTexts().includes('chat-only') && !/line-(one|two|three)/.test(text), 'cleared terminal')
+    assert.ok(!userTexts().some(text => text.includes('line-one')))
+    await waitFor(() => server.show(view, true).state === 'done', 'next terminal prompt')
+    chat.edit('main', edit(await read(), 'discard-chat'))
+    type('\x1b[200~terminal-only\x1b[201~')
+    await waitFor(text => text.includes('terminal-only'), 'typed terminal input')
+    await delay(180)
+    assert.equal((await read()).editor.text, 'discard-chat')
+    type('\r')
+    await waitFor(() => userTexts().some(text => text.includes('terminal-only')), 'terminal submission')
+    assert.equal(userTexts().at(-1), 'terminal-only')
+    assert.equal((await read()).editor.text, '')
+    assert.ok(!userTexts().includes('discard-chat'))
+    console.log('both composers discarded only the opposite draft on send')
+  } finally {
+    chat.dispose()
+    server.dispose()
+  }
 })
