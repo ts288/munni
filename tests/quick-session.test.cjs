@@ -135,7 +135,7 @@ test('quick transcripts only include visible messages and final answers', () => 
     ...[{ type: 'user_message', message: '질문' }, { type: 'agent_message', message: 'progress', phase: 'commentary' },
       { type: 'exec_command_end', message: 'secret' }, { type: 'agent_message', message: '**답변**', phase: 'final_answer' },
       { type: 'task_complete', last_agent_message: '**답변**' }].map(payload => ({ type: 'event_msg', payload })),
-  ])), expected)
+  ])), [])
   const event = (role, content) => ({ type: role, message: { role, content } })
   assert.deepEqual(parseTranscript('claude', jsonl([
     { ...event('user', 'system'), isMeta: true }, event('user', '질문'),
@@ -146,7 +146,7 @@ test('quick transcripts only include visible messages and final answers', () => 
   ])), expected)
 })
 
-test('restored quick chats omit Munni hand-offs and their answers', () => {
+test('Codex local transcript is never used even on restore', () => {
   const { parseTranscript } = require('../dist/runtime/server/quick-transcript')
   const rows = [
     { type: 'user_message', message: 'Munni 계획 검토 요청 · test' },
@@ -155,5 +155,5 @@ test('restored quick chats omit Munni hand-offs and their answers', () => {
     { type: 'task_complete', last_agent_message: '답변' },
   ]
   const data = rows.map(payload => JSON.stringify({ type: 'event_msg', payload })).join('\n')
-  assert.deepEqual(parseTranscript('codex', data), [{ role: 'user', text: '요청' }, { role: 'assistant', text: '답변' }])
+  assert.deepEqual(parseTranscript('codex', data), [])
 })

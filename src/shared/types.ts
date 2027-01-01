@@ -39,6 +39,7 @@ export interface TerminalSession {
   agentVersion?: number
   agentWait?: { kind: WaitKind; since: number }
   agentCwd?: string
+  conversationRef?: string
   initialCwd: string
   taskId?: string
   shell: string

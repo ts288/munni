@@ -1,4 +1,5 @@
-import type { QuickAgent, QuickSnapshot, QuickTarget, QuickSend } from './quick'
+import type { ChatStop, QuickAgent, QuickSnapshot, QuickTarget, QuickSend } from './quick'
+import type { CommitLink, RegisterCommit, BoardChange, RequestBoard, RequestCaller, RequestCatalog, RequestStart, RequestUpdate } from './requests'
 import type { Activity, Evidence, Note, TestReport, Work } from './work'
 import type { InboxCaller, InboxPage, Report } from './inbox'
 import type { Plan, TestPlan } from './plan'
@@ -70,6 +71,9 @@ export interface Methods {
   'agent.pair': [AgentIdentity & { cwd: string }, PairRequest]
   'agent.accept': [{ link: PaneLink; code: string }, undefined]
   'quick.create': [{ tabId: string; agent: QuickAgent }, PaneInfo]
+  'chat.read': [QuickTarget & { main: boolean; recover?: boolean }, import('./quick').ChatSource]
+  'chat.send': [QuickSend & { main: boolean }, undefined]
+  'chat.stop': [ChatStop & { main: boolean }, undefined]
   'quick.show': [QuickTarget, QuickSnapshot]
   'quick.send': [QuickSend, undefined]
   'agent.signal': [AgentStart & { signal: AgentSignal; question?: boolean; turnId?: string; quickText?: string; transcriptPath?: string }, undefined]

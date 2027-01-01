@@ -37,7 +37,7 @@ function outputLine(lines: string[]) {
 
 // Only inspect current TUI controls, never scrollback, past prompts or chat text.
 // These cues cover terminals without hooks (e.g. a shared Codex daemon).
-function controls(lines: string[]) {
+function controls(lines: string[], mode: 'activity' | 'composer' = 'activity') {
   // The composer and queued follow-ups can push the active timer well above
   // the last five lines. A newer response retires an older status line.
   let prompt = -1
@@ -54,13 +54,19 @@ function controls(lines: string[]) {
   // Ignore approvals quoted in the editable input itself, too.
   const live = lines.slice(Math.max(prompt + 1, working))
   const footer = live.slice(-5).join(' ')
+  // The shared daemon can defer startup hook trust until the first prompt.
+  // Its scoped OSC report is intentionally excluded from global agent status.
+  if (/enter confirm\s*·\s*esc skip/i.test(footer) &&
+      live.some(line => /^[›❯]?\s*\d+\.\s+(Review hooks|Trust all and continue)/i.test(line))) return 'waiting'
   if (/enter to (?:submit (?:your )?(?:answer|all)|select an option)|tab to add notes/i.test(footer) ||
       /(?:enter to (?:confirm|submit|select|accept)|press enter to continue).*esc to (?:cancel|go back|dismiss)/i.test(footer) ||
       (/esc (?:to )?(?:cancel|back)|\(esc\)/i.test(footer) && live.some(line =>
         /^[›❯]?\s*1\.\s+(?:Yes|Allow|Approve)\b/i.test(line))) ||
       (/\bYes, proceed \(y\)/i.test(live.join(' ')) && /\(esc\)/i.test(footer))) return 'waiting'
   if (working >= 0) return 'running'
-  if (lines.slice(-5).some(line => /^(?:[■•]\s*)?(?:interrupted ·|conversation interrupted|user interrupted)/i.test(line))) return 'interrupted'
+  // The banner ends the old activity, but a new prompt below it is usable.
+  const notices = mode === 'composer' ? lines.slice(prompt + 1) : lines
+  if (notices.slice(-5).some(line => /^(?:[■•]\s*)?(?:interrupted ·|conversation interrupted|user interrupted)/i.test(line))) return 'interrupted'
   if (prompt >= 0) return 'ready'
 }
 
@@ -68,8 +74,8 @@ function tail(frame: TerminalFrame) {
   return frame.lines.map(row => row.map(run => run.text).join('').trim()).filter(Boolean).slice(-14)
 }
 
-export function screenCue(frame: TerminalFrame) {
-  return controls(tail(frame))
+export function screenCue(frame: TerminalFrame, mode?: 'activity' | 'composer') {
+  return controls(tail(frame), mode)
 }
 
 // A foreground CLI can be idle between turns. Keep its process identity,

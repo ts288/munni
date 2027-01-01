@@ -10,7 +10,7 @@ import type { LayoutFocus } from '../shared/types'
 import { Layout } from './layout'
 import { AgentLinks } from './agent-links'
 import { Workspaces } from './workspaces'
-import { ConversationStore } from '../runtime/conversation-store'
+import { conversationKey, ConversationStore } from '../runtime/conversation-store'
 import { saveLayout } from '../runtime/layout-store'
 import { requestDevFix, requestReview, requestRevision, requestImplementation } from './plan-review'
 import { PlanStore } from './plan-store'
@@ -70,7 +70,7 @@ export function createTerminalServer(dataDirectory: string) {
     // writer lock and PTY have already been matched by CodexResume here.
     if (target) agents.restoreVerified(id, target)
     const { quick: isQuick, paneId } = sessions.info(id)
-    if (!isQuick) return
+    if (!isQuick && !target) return
     const saved = sessions.quickResume(id)
     if (saved && !agents.caller(id)) agents.fromHook({ ...saved, sessionId: id, paneId, source: 'resume' })
     const agent = agents.caller(id)
@@ -165,6 +165,7 @@ export function createTerminalServer(dataDirectory: string) {
             for (const session of snapshot.sessions) {
               if (session.agent) {
                 session.agentCwd = agents.directory(session.id, session.agent)
+                session.conversationRef = agents.reference(session.id, session.agent)
                 if (session.taskId && /^[1-9]\d*$/.test(session.name)) session.name = layout.taskName(session.taskId)
               }
             }
@@ -176,10 +177,22 @@ export function createTerminalServer(dataDirectory: string) {
             if (agent !== 'codex' && agent !== 'claude') throw new Error('Invalid quick agent')
             return respond(layout.addPage(tabId, {}, undefined, { start: agent }))
           }
+          case 'chat.read':
+            if (sessions.refreshAgents(request.params.sessionId)) emit({ event: 'layout.changed' })
+            return respond(quick.show(request.params, request.params.main === true, request.params.recover))
+          case 'chat.send':
+            sessions.refreshAgents(request.params.sessionId)
+            quick.send(request.params, request.params.main === true)
+            return respond()
+          case 'chat.stop':
+            sessions.refreshAgents(request.params.sessionId)
+            quick.stop(request.params, request.params.main === true)
+            return respond()
           case 'quick.show':
             if (sessions.refreshAgents(request.params.sessionId)) emit({ event: 'layout.changed' })
             return respond(quick.show(request.params))
           case 'quick.send':
+            sessions.refreshAgents(request.params.sessionId)
             quick.send(request.params)
             return respond()
           case 'agent.lookup':
@@ -192,6 +205,7 @@ export function createTerminalServer(dataDirectory: string) {
             return respond(sessions.seen(request.params.sessionId, request.params.version))
           case 'agent.signal': {
             const { sessionId, paneId, signal } = request.params
+            if (signal === 'submit' && request.params.provider !== 'claude') return respond()
             const link = agents.lookup(request.params)
             if (link?.sessionId === sessionId && link.paneId === paneId &&
                 ['submit', 'permission', 'stop', 'interrupt'].includes(signal)) {
@@ -490,12 +504,15 @@ export function createTerminalServer(dataDirectory: string) {
     })
   })
 
+  server.once('listening', () => quick.start())
+
   function shutdown(requester?: Socket) {
     if (stopping) return
     // Recheck foreground agents before terminating PTYs, including when
     // the desktop client has disconnected and its polling timer is off.
     agents.prune()
     stopping = true
+    quick.dispose()
     inbox.stop()
     server.close()
     for (const socket of clients.keys()) {

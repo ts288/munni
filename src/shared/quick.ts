@@ -2,18 +2,75 @@ import type { AgentIdentity, PaneInfo } from './types'
 
 export type QuickAgent = AgentIdentity['provider']
 export type QuickPosition = 'bottom-left' | 'bottom-center' | 'bottom-right'
-export type QuickSettings = { agent: QuickAgent; position: QuickPosition }
+export type QuickSettings = { agent: QuickAgent; position: QuickPosition; prediction?: boolean; shareDraft?: boolean }
 export type QuickTarget = Pick<PaneInfo, 'sessionId' | 'paneId' | 'tabId'>
-export type QuickMessage = { role: 'user' | 'assistant'; text: string }
+export type QuickMessage = {
+  role: 'user' | 'assistant'
+  text: string
+  itemId?: string
+  turnId?: string
+  final?: boolean
+  confirmed?: boolean
+  logs?: string[]
+}
 export type QuickSnapshot = {
   conversation: string
   messages: QuickMessage[]
+  complete?: { turnId: string; version: string }
+  terminalConfirmed?: boolean
+  historyError?: boolean
+  submitted?: string
+  pending?: boolean
+  stopVersion?: number
   state: 'starting' | 'unavailable' | 'ready' | 'running' | 'waiting' | 'error' | 'done'
 }
-export type QuickSend = QuickTarget & { conversation: string; text: string }
+export type ChatSource = QuickSnapshot & {
+  threadId?: string
+  taskId?: string
+  quick?: boolean
+  unconfirmed?: string
+  connected?: boolean
+  conversationRef?: string
+}
+export type QuickSend = QuickTarget & { sendId?: string; conversation: string; text: string }
+export type ChatStop = QuickTarget & { conversation: string; stopVersion: number }
 
 // Hand-offs have their own plan and activity records. Exclude them both
-// from live prompt hooks and from restored provider transcripts.
+// from direct prompt tracking and from the projected provider history.
 export function internalPrompt(text: string) {
-  return /^(?:<munni[ >]|Munni (?:계획 검토 요청|계획 수정 요청|계획대로 구현 요청|구현 위임|Dev 환경 수정 요청) ·)/i.test(text.trimStart())
+  return /^(?:<(?:munni|subagent_notification|task_notification|system-reminder|environment_context|turn_aborted)[\s>]|Munni (?:계획 검토 요청|계획 수정 요청|계획대로 구현 요청|구현 위임|Dev 환경 수정 요청) ·)/i.test(
+    text.trimStart()
+  )
+}
+
+export type Editor = {
+  text: string
+  start: number
+  end: number
+  revision: number
+  composing: boolean
+  memo: string
+}
+// The renderer and main process advance together even if the user starts
+// typing the next draft before the send IPC completes.
+export function afterSend(editor: Editor): Editor {
+  return { text: '', start: 0, end: 0, composing: false, memo: editor.memo, revision: editor.revision + 1 }
+}
+export type Suggestion = { intent: string; text: string; reference: boolean }
+export type ChatView = QuickTarget & { mode: 'terminal' | 'chat' }
+export type ChatSnapshot = QuickSnapshot & {
+  pendingText?: string
+  unsentText?: string
+  deliveryUncertain?: boolean
+  editor: Editor
+  lease?: number
+  suggestion?: Suggestion
+  previous?: string
+  conversationRef?: string
+}
+export type ChatEdit = QuickTarget & {
+  conversation: string
+  lease: number
+  editor: Editor
+  action?: 'dismiss' | 'accept' | 'shown' | 'delete' | 'restore'
 }

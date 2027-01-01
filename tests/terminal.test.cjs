@@ -723,8 +723,8 @@ test('idle wake batches worker reports, waits through drafts and approvals and c
   const ready = () => shells[0].output('\x1b[2J\x1b[H› Type a message')
   const signal = signal => request('agent.signal', { ...main, provider: 'codex', conversationId: 'thread-a', signal })
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  ready()
-  await signal('submit')
+  shells[0].output('\x1b[2J\x1b[H• Working (1s • esc to interrupt)')
+  await request('layout.snapshot', {})
   const sent = await Promise.all([worker, api].map((link, i) => request('inbox.send',
     { ...link, key: 'review', text: 'sensitive ' + i + '\x1b[201~\r' })))
   t.mock.timers.tick(3100)
@@ -3222,6 +3222,12 @@ test('quick chat requires a verified idle composer and uses hooks without persis
   const { conversation, state } = await show()
   assert.equal(state, 'ready')
   const prompt = '한글 질문\n두 번째 줄'
+  const api = require('../dist/runtime/server/chat-history')
+  const saved = api.projectTurns([{ id: 'turn1', status: 'completed', items: [
+    { type: 'userMessage', id: 'u', content: [{ type: 'text', text: prompt }] },
+    { type: 'agentMessage', id: 'a', phase: 'final_answer', text: '완료했어요.' },
+  ] }])
+  t.mock.method(api, 'readHistory', async id => id === 'quick-one' ? saved : api.projectTurns([]))
   const input = { ...pane, text: prompt, conversation }
   for (const change of [{ tabId: 'other' }, { paneId: 'other' }, { text: '\x1b[201~\r' }, { text: '  ' }]) {
     await assert.rejects(request('quick.send', { ...input, ...change }))
@@ -3230,15 +3236,16 @@ test('quick chat requires a verified idle composer and uses hooks without persis
   await request('quick.send', input)
   assert.deepEqual(shell.writes, ['\x1b[200~' + prompt + '\x1b[201~\r'])
   await assert.rejects(request('quick.send', input))
-  await call('UserPromptSubmit', { prompt })
-  await call('UserPromptSubmit', { prompt })
+  shell.output('\r\n• Working (1s • esc to interrupt)')
   assert.equal((await show()).state, 'running')
+  shell.output('\x1b[2J\x1b[H› ')
   await call('PermissionRequest')
   assert.equal((await show()).state, 'waiting')
   await assert.rejects(request('quick.send', input))
-  await call('Stop', { last_assistant_message: '완료했어요.' })
-  await call('Stop', { last_assistant_message: '완료했어요.' })
-  assert.deepEqual((await show()).messages, [{ role: 'user', text: prompt }, { role: 'assistant', text: '완료했어요.' }])
+  await call('Stop', { last_assistant_message: 'ignored hook' })
+  await call('Stop', { last_assistant_message: 'ignored hook' })
+  assert.deepEqual((await show()).messages, saved.messages)
+  assert.equal((await show()).pending, false)
   assert.doesNotMatch(readFileSync(join(dir, 'layout.json'), 'utf8'), /한글 질문|완료했어요/)
   await request('session.write', { sessionId: pane.sessionId, data: 'draft' })
   await assert.rejects(request('quick.send', input))
@@ -3304,13 +3311,22 @@ test('new Codex can defer its hook until first send, then restore without submit
     else process.env.CODEX_HOME = original
   })
   mkdirSync(join(dir, 'sessions'))
+  const api = require('../dist/runtime/server/chat-history')
+  const saved = api.projectTurns([{ id: 'actual-turn', status: 'completed', items: [
+    { type: 'userMessage', id: 'u', content: [{ type: 'text', text: 'one' }] },
+    { type: 'agentMessage', id: 'a', phase: 'final_answer', text: 'two' },
+  ] }])
+  const expected = saved.messages
+  let stored = false
+  const reads = t.mock.method(api, 'readHistory', async () => stored ? saved : api.projectTurns([]))
   const transcriptPath = join(dir, 'sessions', 'rollout-test-chat.jsonl')
   const agent = { ...pane, provider: 'codex', conversationId: 'chat', source: 'startup', transcriptPath }
   await request('agent.bind', agent)
-  await request('agent.signal', { ...agent, signal: 'submit', quickText: 'one' })
-  await request('agent.signal', { ...agent, signal: 'stop', quickText: 'two' })
-  const expected = [{ role: 'user', text: 'one' }, { role: 'assistant', text: 'two' }]
+  stored = true
+  await request('agent.signal', { ...agent, signal: 'stop', quickText: 'not the answer' })
   assert.deepEqual((await request('quick.show', pane)).messages, expected)
+  assert.equal((await request('quick.show', pane)).pending, false)
+  assert.ok(reads.mock.calls.every(call => call.arguments[3] === true))
   writeFileSync(transcriptPath, [
     { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: 'one' }] } },
     { type: 'item_completed', item: { type: 'AgentMessage', phase: 'commentary', content: [{ type: 'Text', text: 'secret' }] } },

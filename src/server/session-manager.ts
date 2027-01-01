@@ -23,6 +23,8 @@ const mouseReports = /^(?:\x1b\[(?:<\d+;\d+;\d+[Mm]|\d+;\d+;\d+M|M[ -\u07ff]{3})
 
 export type QuickLaunch = { start?: AgentIdentity['provider']; resume?: SavedAgent }
 interface Session {
+  worker?: boolean
+  firstInput?: boolean
   quickStart?: AgentIdentity['provider']
   quickResume?: SavedAgent
   restoring?: RestoreTarget
@@ -34,6 +36,7 @@ interface Session {
   draftInput?: boolean
   composing?: Set<object>
   agentVersion: number
+  interruptedVersion?: number
   implementationSentAt?: number
   pty: IPty
   screen: Screen
@@ -118,10 +121,30 @@ export class SessionManager {
 
   constructor(private readonly emit: (event: ServerEvent) => void,
     private readonly onVerified?: (id: string, target?: RestoreTarget) => void,
-    private readonly onInput?: (id: string) => void) {}
+    private readonly onInput?: (id: string, submitted: boolean) => void,
+    private readonly beforeCleanExit?: (paneId: string) => void,
+    private readonly onAgentExit?: (id: string) => void) {}
 
   restoring(id: string) {
     return this.sessions.get(id)?.restoring
+  }
+
+  firstCodexInput(id: string) {
+    const session = this.get(id)
+    return session.firstInput && this.foreground(id) === 'codex'
+  }
+
+  codexWorking(id: string) {
+    const session = this.get(id)
+    return this.foreground(id) === 'codex' && session.agent === 'codex' && session.activity?.state === 'running'
+  }
+
+  // A second Ctrl+C before the CLI redraws can quit the agent. Only offer one
+  // per running state, and leave any input in the terminal composer alone.
+  stopVersion(id: string) {
+    const session = this.get(id)
+    if (session.activity?.state === 'running' && session.agentVersion !== session.interruptedVersion &&
+        !session.draftInput && !session.composing?.size) return session.agentVersion
   }
 
   quickStart(id: string) {
@@ -134,6 +157,7 @@ export class SessionManager {
 
   finishRestore(id: string) {
     const session = this.get(id)
+    session.firstInput = false
     session.restoring = undefined
     session.codexResume = undefined
     session.quickStart = undefined
@@ -164,7 +188,10 @@ export class SessionManager {
       session.quickResume = undefined
       session.codexResume = undefined
     }
+    const previous = session.agent
     session.agent = agent
+    session.firstInput = agent === 'codex' && !session.restoring && !session.quickResume && !session.worker &&
+      (!session.info.quick || session.quickStart === 'codex')
     session.implementationSentAt = undefined
     session.shellActivity.reset()
     session.draftInput = false
@@ -174,6 +201,7 @@ export class SessionManager {
       const { id, paneId, name } = session.info
       this.emit({ event: 'agent.state', sessionId: id, paneId, agent, name, state })
     }, () => this.emit({ event: 'layout.changed' })) : undefined
+    if (previous) this.onAgentExit?.(session.info.id)
   }
 
   agentSignal(id: string, signal: Parameters<AgentActivity['signal']>[0], kind?: WaitKind) {
@@ -291,6 +319,7 @@ export class SessionManager {
       if (!foregroundAgent(pty)) this.emit({ event: 'shell.state', sessionId: id, paneId, name: info.name, state })
     })
     const session: Session = { info, pty, screen, shellActivity, agentVersion: 0, sequence: 0, chunks: [], bytes: 0 }
+    session.worker = !!worker
     session.quickStart = quick?.start
     session.quickResume = quick?.resume
     if (quick?.resume?.provider === 'codex') session.codexResume = new CodexResume(quick.resume.conversationId)
@@ -331,6 +360,7 @@ export class SessionManager {
       if (!session.agent) session.shellActivity.output(data)
     })
     pty.onExit(({ exitCode, signal }) => {
+      if (!signal && exitCode === 0 && this.sessions.has(id)) this.beforeCleanExit?.(info.paneId)
       screen.dispose()
       info.processStatus = 'exited'
       this.track(session, undefined)
@@ -353,11 +383,13 @@ export class SessionManager {
   }
 
   assignTask(id: string, taskId: string | undefined, expectedTask?: string) {
-    const { info } = this.get(id)
+    const session = this.get(id)
+    const { info } = session
     if (expectedTask !== undefined && info.taskId !== expectedTask) {
       throw new Error('Session is not attached to this Task')
     }
-    this.finishRestore(id)
+    // Assigning a Task doesn't submit the first prompt of a fresh CLI.
+    if (session.restoring || session.quickResume) this.finishRestore(id)
     info.taskId = taskId
   }
 
@@ -399,10 +431,10 @@ export class SessionManager {
   quickState(id: string, provider: AgentIdentity['provider']) {
     const session = this.get(id)
     const { info, screen, activity } = session
-    if (!info.quick || this.foreground(id) !== provider || session.agent !== provider || !activity ||
+    if ((!info.quick && provider !== 'codex') || this.foreground(id) !== provider || session.agent !== provider || !activity ||
         session.restoring || session.quickResume || info.cols * info.rows > 50000) return 'unavailable'
     const frame = screen.frame()
-    const cue = titleCue(provider, screen.title()) ?? screenCue(frame)
+    const cue = titleCue(provider, screen.title()) ?? screenCue(frame, 'composer')
     if (activity.state === 'waiting' || cue === 'waiting') return 'waiting'
     if (activity.state === 'running' || cue === 'running') return 'running'
     if (session.draftInput || session.composing?.size) return 'unavailable'
@@ -474,15 +506,25 @@ export class SessionManager {
       const agent = this.foreground(id)
       if (agent) this.track(session, agent)
     }
+    // Startup trust dialogs and in-turn approval replies also use Enter.
+    // They cannot consume the first composer submission or acknowledge a send.
+    const entered = typed && session.agent === 'codex' && data.endsWith('\r')
+    const cue = entered && session.info.cols * session.info.rows <= 50000 ? screenCue(session.screen.frame()) : undefined
+    const submitted = entered && session.activity?.state !== 'waiting' && cue !== 'waiting' &&
+      (!session.firstInput || (cue === 'ready' && (!!session.draftInput || data.length > 1)))
     const retry = typed && session.codexResume?.userInput(data, session.sequence)
     session.pty.write(data)
     if (session.agent) {
+      if (data === '\x03') session.interruptedVersion = session.agentVersion
       if (data.endsWith('\r') || data === '\x03' || data === '\x15') session.draftInput = false
       else if (typed && !retry) session.draftInput = true
     }
     if (session.activity) session.activity.input(data)
     else session.shellActivity.input(data)
-    if (typed) this.onInput?.(id)
+    if (typed) {
+      if (submitted) session.firstInput = false
+      this.onInput?.(id, submitted)
+    }
   }
 
   resize(id: string, cols: number, rows: number, width: number, height: number) {

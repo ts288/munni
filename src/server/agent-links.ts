@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import type { AgentIdentity, AgentResume, AgentStart, PairRequest, PaneLink } from '../shared/types'
 import { ConversationStore, conversationKey } from '../runtime/conversation-store'
@@ -78,6 +78,11 @@ export class AgentLinks {
     return [...this.bound.values()].find(item => item.sessionId === sessionId)
   }
 
+  reference(sessionId: string, provider: AgentIdentity['provider'] | undefined) {
+    const agent = this.current(sessionId)
+    if (agent && agent.provider === provider) return createHash('sha256').update(conversationKey(agent)).digest('hex')
+  }
+
   directory(sessionId: string, provider: AgentIdentity['provider']) {
     const agent = this.current(sessionId)
     return agent?.provider === provider ? agent.cwd : undefined
@@ -134,7 +139,7 @@ export class AgentLinks {
     if (previous) this.bound.delete(conversationKey(previous))
     const id = conversationKey(agent)
     const cwd = typeof agent.cwd === 'string' && isAbsolute(agent.cwd) ? agent.cwd : undefined
-    const transcriptPath = this.sessions.info(sessionId).quick && typeof agent.transcriptPath === 'string' &&
+    const transcriptPath = agent.provider === 'claude' && this.sessions.info(sessionId).quick && typeof agent.transcriptPath === 'string' &&
       isAbsolute(agent.transcriptPath) ? agent.transcriptPath : undefined
     this.bound.set(id, { sessionId, provider: agent.provider, conversationId: agent.conversationId, cwd, transcriptPath })
     this.pending.delete(id)
@@ -191,13 +196,21 @@ export class AgentLinks {
     if (!pane.tabId) throw new Error('Cannot resume in a closed pane')
     const id = conversationKey(agent)
     const previous = this.current(sessionId)
+    const saved = source === 'resume' ? this.store.get(id) : undefined
+    if (agent.provider === 'codex' && source !== 'clear' && previous && conversationKey(previous) === id &&
+        (!saved || saved.taskId === pane.taskId)) {
+      // Revalidate the live PTY above, but keep its binding and assigned Task.
+      // Only a real conversation switch should interrupt an active request.
+      if (typeof agent.cwd === 'string' && isAbsolute(agent.cwd)) previous.cwd = agent.cwd
+      return
+    }
     if (source !== 'compact' && (source === 'clear' || !previous || conversationKey(previous) !== id)) {
+      if (previous) this.sessions.agentSignal(sessionId, 'resolved')
       this.sessions.agentSignal(sessionId, 'interrupt')
     }
     const owner = this.owners.get(sessionId)
     const ownsPrevious = owner && owner.taskId === pane.taskId
     if (source === 'compact' && previous && conversationKey(previous) !== id) return
-    const saved = source === 'resume' ? this.store.get(id) : undefined
     let result: AgentResume | undefined
     if (saved && this.tasks.has(saved.taskId)) {
       if (pane.taskId && pane.taskId !== saved.taskId && !ownsPrevious) {
