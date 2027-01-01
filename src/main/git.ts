@@ -1,56 +1,18 @@
+import { terminalPanes } from '../shared/layout'
+import { managedLocations } from '../runtime/group-git'
+import type { Location } from './workspace-git'
+import { git, hashPattern, rootOf, statusOf } from '../runtime/git-status'
 import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { readlink } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { writeJson } from '../runtime/json-file'
-import type { GitCommit, GitStatus, GitTarget, GitView } from '../shared/git'
+import type { GitCommit, GitTarget, GitView } from '../shared/git'
 import type { TerminalSession } from '../shared/types'
 import type { ServerClient } from './server-client'
 
 const run = promisify(execFile)
-const hashPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
-
-// A desktop app launched from another repository can inherit its Git context.
-// Never use a remote to fill in missing objects in a partial clone.
-async function git(directory: string, ...args: string[]) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')))
-  const { stdout } = await run('git', [
-    '--no-pager', '--no-optional-locks', '--no-replace-objects', '-c', 'core.fsmonitor=false',
-    '-c', 'color.ui=false', '-C', directory, ...args,
-  ], {
-    encoding: 'utf8', timeout: 12000, maxBuffer: 8 * 1024 * 1024,
-    env: { ...env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' },
-  })
-  return stdout
-}
-
-async function rootOf(directory: string) {
-  const root = (await git(directory, 'rev-parse', '--show-toplevel')).replace(/\n$/, '')
-  if (!isAbsolute(root)) throw new Error('Invalid worktree')
-  return root
-}
-
-async function statusOf(root: string): Promise<GitStatus> {
-  const records = (await git(root, 'status', '--porcelain=v2', '--branch', '-z',
-    '--no-ahead-behind', '--untracked-files=all', '--ignore-submodules=dirty')).split('\0')
-  const status: GitStatus = { root, changed: 0 }
-  for (let i = 0; i < records.length; i++) {
-    const entry = records[i]
-    if (entry.startsWith('# branch.oid ')) {
-      const oid = entry.slice('# branch.oid '.length)
-      if (hashPattern.test(oid)) status.head = oid
-    } else if (entry.startsWith('# branch.head ')) {
-      const name = entry.slice('# branch.head '.length)
-      if (name !== '(detached)') status.branch = name
-    } else if (/^[12u?] /.test(entry)) {
-      status.changed++
-      if (entry.startsWith('2 ')) i++ // Rename/copy has a second NUL-terminated path.
-    }
-  }
-  return status
-}
-
 async function history(root: string, head: string, limit: number) {
   // Pin traversal to the exact HEAD returned by status, even during a checkout.
   const [log, refs] = await Promise.all([
@@ -116,12 +78,68 @@ export class Worktrees {
     const { taskId, sessionId } = target
     if ((!taskId && !sessionId) || (taskId !== undefined && typeof taskId !== 'string') ||
         (sessionId !== undefined && typeof sessionId !== 'string')) throw new Error('Invalid Git target')
-    const session = sessionId ? (await this.client.request('layout.snapshot', {})).sessions.find(s =>
-      s.id === sessionId && s.taskId === taskId && s.processStatus === 'running') : undefined
+    const snapshot = sessionId ? await this.client.request('layout.snapshot', {}) : undefined
+    const session = snapshot?.sessions.find(s =>
+      s.id === sessionId && s.taskId === taskId && s.processStatus === 'running')
+    const tabId = snapshot?.tabs?.find(tab => tab.pages.some(page =>
+      [...terminalPanes(page)].some(pane => pane.sessionId === sessionId)))?.id
     if (sessionId && !session) throw new Error('The selected terminal changed. Select the agent again.')
     const task = taskId ? await this.client.request('task.get', { taskId }) : undefined
     const key = JSON.stringify([taskId, session?.paneId])
-    return { key, task, session }
+    return { key, task, session, tabId }
+  }
+
+  async locations(tabId: string) {
+    if (typeof tabId !== 'string' || !tabId) throw new Error('Invalid workspace')
+    const snapshot = await this.client.request('layout.snapshot', {})
+    const tab = snapshot.tabs.find(tab => tab.id === tabId)
+    if (!tab) throw new Error('Workspace no longer exists')
+    const links = this.links()
+    const locations: Location[] = []
+    const errors: string[] = []
+    // Retain the workspace of an explicit pane connection after the pane exits.
+    // Older files lack this metadata, so only use their live pane or Task keys.
+    for (const [scope, id] of Object.entries(links)) {
+      if (!scope.startsWith('workspace:') || id !== tabId) continue
+      const key = scope.slice('workspace:'.length)
+      const [, paneId] = JSON.parse(key)
+      if (links[key] && !snapshot.sessions.some(s => s.paneId === paneId)) {
+        locations.push({directory:links[key], source:'manual'})
+      }
+    }
+    const tasks = new Set<string>()
+    if (tab.taskId) tasks.add(tab.taskId)
+    for (const page of tab.pages) for (const pane of terminalPanes(page)) {
+      const session = snapshot.sessions.find(s => s.id === pane.sessionId)
+      if (!session) continue
+      const manual = links[JSON.stringify([session.taskId, session.paneId])]
+      if (manual) locations.push({ directory: manual, source: 'manual' })
+      if (session.taskId) tasks.add(session.taskId)
+      if (session.processStatus !== 'running') continue
+      const cwd = session.agentCwd ?? await shellDirectory(session) ?? session.initialCwd
+      locations.push({ directory: cwd, source: session.agentCwd ? 'agent' : 'terminal' })
+    }
+    for (const taskId of tasks) {
+      try {
+        const task = await this.client.request('task.get', { taskId })
+        if (task.parentTaskId) tasks.add(task.parentTaskId)
+        const manual = links[JSON.stringify([taskId, null])]
+        if (manual) locations.push({ directory: manual, source: 'manual' })
+        locations.push({ directory: task.effectiveWorkingDirectory, source: 'task' })
+        const plan = await this.client.request('plan.show', { taskId })
+        if (!plan || plan.status !== 'confirmed') continue
+        for (const group of plan.groups ?? []) if (group.repository) {
+          try { locations.push(...managedLocations(plan, group)) }
+          catch { errors.push(group.title + ' · 계획 worktree 확인 실패') }
+        }
+        for (const worker of plan.workers) {
+          if (worker.worktree) locations.push({ directory: resolve(task.effectiveWorkingDirectory, worker.worktree), source: 'plan' })
+          const saved = links[JSON.stringify([worker.taskId, null])]
+          if (saved) locations.push({ directory: saved, source: 'manual' })
+        }
+      } catch { errors.push('연결된 Task의 Git 위치를 확인하지 못했어요.') }
+    }
+    return { locations, errors }
   }
 
   async read(target: GitTarget, limit: number): Promise<GitView> {
@@ -150,16 +168,19 @@ export class Worktrees {
   }
 
   async connect(target: GitTarget, choose: (() => Promise<string | undefined>) | undefined) {
-    const { key } = await this.resolve(target)
+    const { key, tabId } = await this.resolve(target)
     let root: string | undefined
     if (choose) {
       const selected = await choose()
       if (!selected) return false
       try { root = await rootOf(selected) }
       catch { throw new Error('Select a folder in a local Git worktree.') }
-      if ((await this.resolve(target)).key !== key) throw new Error('The selected agent changed.')
+      const verified = await this.resolve(target)
+      if (verified.key !== key || verified.tabId !== tabId) throw new Error('The selected agent changed.')
     }
     const links = this.links()
+    if (root && tabId) links['workspace:' + key] = tabId
+    else delete links['workspace:' + key]
     if (root) links[key] = root
     else delete links[key]
     writeJson(this.file, links)

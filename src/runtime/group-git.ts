@@ -299,3 +299,16 @@ export async function groupGit(plan: Plan, group: PlanGroup, action: Action): Pr
   if (action === 'publish') return { ...result, head: current.head, prUrl: await publish(plan, group, pr, base, current.head) }
   throw new Error('지원하지 않는 그룹 Git 작업입니다.')
 }
+
+// Read-only discovery uses the same derived paths and ownership tokens as prepare.
+export function managedLocations(plan: Plan, group: PlanGroup) {
+  const { workspace, pr, workers, owner } = targets(plan, group)
+  return [
+    { tree: workspace, role: 'integration' as const },
+    { tree: pr, role: 'pr' as const },
+    ...workers.map(({tree}) => ({ tree, role: 'worker' as const })),
+  ].filter(({tree}) => existsSync(tree.worktree)).map(({tree,role}) => ({
+    source: 'plan' as const, directory: tree.worktree, role, expected: tree.branch, owner: owner(tree),
+    repository: group.repository, prBranch: pr.branch,
+  }))
+}

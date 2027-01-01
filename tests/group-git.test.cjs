@@ -365,3 +365,57 @@ test('automatic Dev waits for integration and builds the final checkout using a 
   assert.equal(readFileSync(composeFile, 'utf8'), 'untouched')
   assert.equal(readFileSync(join(repository, 'base'), 'utf8'), 'start')
 })
+
+test('t-targets: worker commits are pending integration and the integration copy is never a push target', async t => {
+  const {run,group,plan,repository,dir,start}=fixture(t)
+  const prepared=await run('prepare')
+  git(repository,'remote','add','origin',join(dir,'test.git'))
+  git(repository,'update-ref','refs/remotes/origin/'+group.branch,start)
+  const sha=change(prepared.agents.a,'change','new')
+  const { managedLocations }=require('../dist/runtime/runtime/group-git')
+  const { workspaceStatus }=require('../dist/runtime/main/workspace-git')
+  const status=await workspaceStatus(managedLocations(plan,group))
+  const repo=status.repositories[0]
+  assert.deepEqual(repo.commits.map(c=>c.sha),[sha])
+  assert.equal(repo.commits[0].targets[0].kind,'integration')
+  assert.equal(repo.trees.find(tree=>tree.role==='integration')?.comparison.kind,'copy')
+})
+
+test('t-first-push: 12 PR worktrees, 25 occurrences, 23 unique candidates, no ancestor guessing', async t => {
+  const { managedLocations } = require('../dist/runtime/runtime/group-git')
+  const { workspaceStatus } = require('../dist/runtime/main/workspace-git')
+  const locations=[]
+  const names=[]
+  for (const counts of [[5,3,2,2,2,2],[3,2,2],[1,0],[1]]) {
+    const {plan,group,run,repository,dir}=fixture(t,true)
+    git(repository,'remote','add','origin',join(dir,'empty.git'))
+    let shared
+    for (const [i,n] of counts.entries()) {
+      const item={...group,id:'pr'+i,branch:'pr'+i}
+      const pr=await run('prepare',item)
+      if (i===1 && n && shared) git(pr.worktree,'merge','--ff-only',shared)
+      for(let j=i===1 && shared ? 1 : 0;j<n;j++) {
+        const sha=change(pr,'content',i+'-'+j)
+        if (i===0 && j===0) shared=sha
+      }
+      const location=managedLocations(plan,item).find(l=>l.role==='pr')
+      locations.push(location)
+      if (!i) names.push((await require('../dist/runtime/runtime/git-status').repositoryIdentity(pr.worktree)).repoId)
+    }
+  }
+  const absent=async()=>({at:Date.now()})
+  const {repositories}=await workspaceStatus(locations,absent)
+  assert.equal(repositories.flatMap(repo=>repo.trees).length,12)
+  assert.equal(repositories.flatMap(repo=>repo.trees.flatMap(tree=>tree.files)).length,0)
+  assert.equal(repositories.flatMap(repo=>repo.commits.flatMap(c=>c.targets)).length,25)
+  assert.deepEqual(names.map(id=>repositories.find(r=>r.repoId===id).commits.length),[15,6,1,1])
+  assert.ok(repositories.every(repo=>repo.trees.every(t=>t.comparison.kind==='first')))
+  const first=locations[0]
+  const marker=join(git(first.directory,'rev-parse','--absolute-git-dir'),'munni-group.json')
+  const record=JSON.parse(readFileSync(marker))
+  record.start=git(locations[1].directory,'rev-parse','HEAD')
+  writeFileSync(marker,JSON.stringify(record))
+  const invalid=await workspaceStatus([first,{...locations[1],owner:'other'}],absent)
+  assert.ok(invalid.repositories[0].trees.every(t=>t.comparison.kind==='unknown'))
+  assert.equal(invalid.repositories[0].commits.length,0)
+})
