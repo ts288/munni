@@ -49,14 +49,14 @@ export function AgentRequest({ card, active, respond, reveal }: {
   const valid = answers?.every(value => value.trim()) && answers.join('').length <= 32000
 
   useEffect(() => {
-    if (!active || !card.blocking) return
+    if (!active) return
     visible.set(id, card.paneId)
     refresh()
     return () => {
       visible.delete(id)
       refresh()
     }
-  }, [id, active, card.blocking, card.paneId])
+  }, [id, active, card.paneId])
 
   async function send(answer: RequestAnswer) {
     if (!active || pending || busy.current) return
@@ -70,15 +70,21 @@ export function AgentRequest({ card, active, respond, reveal }: {
     }
   }
 
-  return <section className="agent-request" aria-labelledby={id} aria-busy={!!pending}>
+  const question = !!card.questions?.length
+  // Approval handles are only for responding. Anchor the row by its origin and time.
+  const anchor = question ? 'question/' + card.ref :
+    card.at === undefined ? undefined : 'approval/' + card.paneId + '/' + card.at
+  return <section className={question ? 'agent-request chat-question' : 'agent-request chat-approval'}
+    data-chat-item={anchor} aria-labelledby={id} aria-busy={!!pending}>
     <div className="agent-request-heading">
+      <Icon name="terminal" size={14} />
+      <span>{question ? (card.own ? 'Codex' : card.name) : card.name + ' 에이전트에서 요청'}</span>
       <h3 id={id}>{titles[card.kind]}</h3>
-      {!card.blocking && <span>작업 계속 중</span>}
+      {!card.blocking && card.kind !== 'async' && <span>작업 계속 중</span>}
       <button type="button" onClick={reveal} disabled={!active}>
         {card.own ? '터미널 열기' : '작업자 탭 열기'} <Icon name="expand" size={13} />
       </button>
     </div>
-    <p className="agent-request-name">{card.name}</p>
     {card.kind === 'terminal' && <p>이 요청은 원래 터미널에서 처리해 주세요.</p>}
     {card.details.map((detail, i) => card.kind === 'command' && i === 0
       ? <pre key={i} dir="ltr">{detail}</pre> : <p key={i}>{detail}</p>)}

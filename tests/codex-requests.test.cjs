@@ -151,6 +151,76 @@ test('u-approval: an unknown scope, human verification or changed path cannot re
 
 const asyncItem = { type: 'agentMessage', id: 'original', delivery: 'async', text: 'private conversation',
   questions: [{ title: '방향?', options: ['왼쪽', '오른쪽'] }, { title: '이유?', options: null }] }
+test('an old question stays answerable without masking a new turn, live question or approval', () => {
+  const { main, worker, requests, event } = fixture()
+  const wait = () => requests.pendingWait(worker.sessionId)
+  requests.history(worker, [{ id: 'past', status: 'completed', startedAt: 100, items: [asyncItem] }])
+  event(worker, 'turn/started', { turn: { id: 'turn' } })
+  assert.deepEqual(wait(), { kind: 'question', since: 100000, previousTurn: true })
+  event(worker, 'item/completed', { item: { ...asyncItem, id: 'new' } })
+  assert.equal(requests.list(main).length, 2)
+  assert.equal(wait().previousTurn, undefined)
+  event(worker, command, { command: 'ls', cwd: '/work' }, 21)
+  assert.equal(wait().kind, 'permission')
+  event(worker, 'serverRequest/resolved', { requestId: 21 })
+  assert.equal(wait().kind, 'question')
+  assert.equal(wait().previousTurn, undefined)
+  event(worker, 'turn/completed', { turn: { id: 'turn', status: 'completed' } })
+  event(worker, 'turn/started', { turn: { id: 'third' } })
+  assert.equal(wait().previousTurn, true)
+  assert.equal(requests.list(main).length, 2)
+})
+
+test('an outstanding approval takes priority without closing an unanswered question', async () => {
+  const { main, worker, requests, event } = fixture()
+  const wait = () => requests.pendingWait(worker.sessionId)
+  event(worker, 'item/completed', { item: asyncItem })
+  const [original] = requests.list(main)
+  assert.equal(wait().kind, 'question')
+  event(worker, 'turn/completed', { turn: { id: 'turn', status: 'completed' } })
+  assert.deepEqual(wait(), { kind: 'question', since: original.at })
+  event(worker, mcp, { turnId: null, mode: 'form', serverName: 'local',
+    message: '확인', requestedSchema: { type: 'object', properties: {} } }, 90)
+  assert.equal(wait().kind, 'permission')
+  event(worker, 'serverRequest/resolved', { requestId: 90 })
+  assert.deepEqual(wait(), { kind: 'question', since: original.at })
+  await requests.respond(main, original.ref, { answers: ['왼쪽', '가독성'] })
+  assert.equal(wait(), undefined)
+})
+
+test('worker activity: only live owned turns suppress main completion, including the turn after an async reply', async () => {
+  const { main, worker, member, event, requests, changes, messages } = fixture()
+  const second = member('a', 'second'), other = member('b', 'main')
+  const running = () => requests.hasRunningWorker(main)
+  event(main, 'turn/started', { turn: { id: 'main' } })
+  assert.equal(running(), false)
+  event(worker, 'item/completed', { item: asyncItem })
+  const [question] = requests.list(main)
+  assert.equal(running(), true)
+  event(worker, 'turn/completed', { turn: { id: 'turn', status: 'completed' } })
+  assert.equal(running(), false)
+  await requests.respond(main, question.ref, { answers: ['왼쪽', '테스트'] })
+  assert.equal(messages[0].method, 'turn/start')
+  assert.deepEqual(requests.list(main), [])
+  changes.length = 0
+  event(worker, 'turn/started', { turn: { id: 'follow' } })
+  assert.equal(running(), true)
+  assert.equal(requests.hasRunningWorker(other), false)
+  assert.equal(requests.hasRunningWorker(second), false)
+  worker.assigned = false
+  assert.equal(running(), false)
+  worker.assigned = true
+  event(worker, 'item/completed', { turnId: 'follow', item: { type: 'agentMessage', text: 'private' } })
+  event(worker, 'turn/completed', { turn: { id: 'turn', status: 'completed' } })
+  assert.deepEqual(changes, [worker])
+  requests.history(second, [{ id: 'resumed', status: 'inProgress', items: [] }])
+  event(worker, 'turn/completed', { turn: { id: 'follow', status: 'completed' } })
+  assert.equal(running(), true)
+  requests.remove(second)
+  assert.equal(running(), false)
+  assert.deepEqual(changes, [worker, second, worker, second])
+})
+
 test('u-question: multiple selections and text use the original RPC, async replies are ordinary correlated input', async () => {
   const { main, worker, requests, event, decisions, messages } = fixture()
   const rpc = event(worker, ask, { isBlocking: false, autoResolutionMs: 1, questions: [
@@ -263,6 +333,131 @@ test('u-question: a terminal answer or cancellation wins over delayed pages and 
   await requests.respond(worker, requests.list(worker)[0].ref, { answers: ['오른쪽', '새 답'] })
   assert.equal(messages[0].method, 'turn/start')
   assert.equal(messages.length, 1)
+})
+
+test('inline chat: a TUI reply leaves a read-only worker question live and on resume, without exposing answers', async () => {
+  const { main, worker, requests, event, member } = fixture()
+  const id = 'call-1'
+  const item = { ...asyncItem, id }
+  const reply = key => ({ type: 'userMessage', content: [{ type: 'text', text:
+    '<send_user_message_question_reply>\n' +
+    JSON.stringify([{ question: '방향?', answer: 'private answer', questionItemId: JSON.stringify(key) }]) +
+    '\n</send_user_message_question_reply>' }] })
+  const response = reply(['request_user_input_async', id, 0])
+  event(worker, 'item/completed', { item })
+  const [{ ref }] = requests.list(main)
+  for (const key of [['other', id, 0], ['request_user_input_async', id, -1], ['request_user_input_async', id]]) {
+    event(worker, 'item/completed', { item: reply(key) })
+    assert.equal(requests.list(main)[0].ref, ref)
+  }
+  event(worker, 'item/completed', { item: response })
+  event(worker, 'item/completed', { item: response })
+  assert.deepEqual(requests.list(main), [])
+  await assert.rejects(requests.respond(main, ref, { answers: ['왼쪽', '두 번째'] }))
+  const check = () => {
+    const rows = requests.answeredQuestions(main, [])
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].kind, 'answered')
+    assert.equal(rows[0].name, 'worker')
+    assert.deepEqual(rows[0].titles, ['방향?', '이유?'])
+    assert.doesNotMatch(JSON.stringify(rows), /call-1|private|question_reply|paneId|options|ref/)
+  }
+  check()
+  assert.deepEqual(requests.answeredQuestions(member('b', 'main'), []), [])
+  worker.assigned = false
+  assert.deepEqual(requests.answeredQuestions(main, []), [])
+  worker.assigned = true
+  requests.remove(worker)
+  requests.history(worker, [
+    { id: 'follow', status: 'completed', items: [response] },
+    { id: 'turn', startedAt: 1700000000, status: 'completed', items: [item] },
+  ])
+  check()
+  assert.deepEqual(requests.list(main), [])
+  assert.equal(requests.answeredQuestions(main, [])[0].at, 1700000000000)
+})
+
+test('inline chat: swapping one request for another in a turn event refreshes the owner', () => {
+  const { main, worker, requests, event, changes } = fixture()
+  event(worker, command, { command: 'pwd' }, 1)
+  assert.equal(requests.list(main)[0].kind, 'command')
+  changes.length = 0
+  event(worker, 'turn/completed', { turn: { id: 'turn', status: 'completed', items: [asyncItem] } })
+  assert.deepEqual(requests.list(main).map(r => r.kind), ['async'])
+  assert.deepEqual(changes, [worker])
+})
+
+test('inline chat: only an actual answer closes a question, including on resume after interruption', () => {
+  const { main, worker, requests, event } = fixture()
+  const reply = (index, prefix = '') => ({ type: 'userMessage', content: [{ type: 'text', text:
+    prefix + '<send_user_message_question_reply>\n' + JSON.stringify([{ answer: 'private', question: '방향?',
+      questionItemId: JSON.stringify(['request_user_input_async', asyncItem.id, index]) }]) +
+    '\n</send_user_message_question_reply>' }] })
+  event(worker, 'item/completed', { item: asyncItem })
+  const [card] = requests.list(main)
+  for (const item of [reply(0, '예시를 읽어줘 '), reply(2)]) {
+    event(worker, 'item/completed', { item })
+    assert.equal(requests.list(main)[0]?.ref, card.ref)
+    assert.deepEqual(requests.answeredQuestions(main, []), [])
+  }
+  const items = [asyncItem, reply(0), { ...asyncItem, id: 'cancelled', questions: [{ title: '취소됨?' }] }]
+  for (const status of ['interrupted', 'failed']) {
+    requests.remove(worker)
+    requests.history(worker, [{ id: 'turn', status, items }])
+    assert.deepEqual(requests.list(main), [])
+    assert.deepEqual(requests.answeredQuestions(main, []).map(row => row.titles), [['방향?', '이유?']])
+  }
+})
+
+test('inline chat: completed, cancelled and unconfirmed questions have distinct outcomes', async () => {
+  const { main, worker, requests, event, runtime } = fixture()
+  event(worker, 'item/completed', { item: asyncItem })
+  const [pending] = requests.list(main)
+  await requests.respond(main, pending.ref, { answers: ['왼쪽', 'private'] })
+  event(worker, 'item/completed', { item: { ...asyncItem, id: 'unknown' } })
+  runtime.request = async () => { throw new Error('connection lost') }
+  await assert.rejects(requests.respond(main, requests.list(main)[0].ref, { answers: ['왼쪽', 'private'] }))
+  event(worker, 'item/completed', { item: { ...asyncItem, id: 'interrupted' } })
+  event(worker, 'turn/completed', { turn: { id: 'turn', status: 'interrupted' } })
+  assert.deepEqual(requests.list(main), [])
+  const rows = requests.answeredQuestions(main, [])
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].key, pending.ref)
+  assert.doesNotMatch(JSON.stringify(rows), /private/)
+})
+
+test('inline chat: questions and approvals share message order without duplicating the provider form', () => {
+  const { chatRows } = require('../dist/runtime/shared/chat-rows')
+  const { main, worker, requests, event } = fixture()
+  const messages = [
+    { role: 'user', turnId: 'turn', itemId: 'start', at: 1000, text: '질문' },
+    { role: 'assistant', turnId: 'turn', itemId: 'original', at: 1000, text: '방향?' },
+    { role: 'assistant', turnId: 'turn', itemId: 'end', at: 5000, text: '답변' },
+  ]
+  requests.history(main, [{ id: 'turn', status: 'inProgress', startedAt: 1, items: [asyncItem] }])
+  requests.history(worker, [{ id: 'turn', status: 'inProgress', startedAt: 2, items: [asyncItem] }])
+  event(worker, command, { command: 'pwd' }, 1)
+  const activity = [{ kind: 'completed', key: 'child', at: 3000, name: 'UI', title: '화면 수정' }]
+  const view = chatRows({ messages, requests: requests.list(main, messages), activity })
+  assert.deepEqual(view.rows.map(row => row.kind), ['message', 'question', 'question', 'completed', 'message', 'approval'])
+  assert.equal(view.rows[1].card.own, true)
+  assert.equal(view.rows[2].card.name, 'worker')
+  assert.equal(view.rows[5].card.kind, 'command')
+  assert.equal(view.rows[5].card.name, 'worker')
+  assert.equal(messages.length, 3)
+})
+
+test('inline chat: approvals do not replace assistant text and keep their independent references', () => {
+  const { chatRows } = require('../dist/runtime/shared/chat-rows')
+  const messages = [{ role: 'assistant', text: 'before', at: 10 }, { role: 'assistant', text: 'after', at: 40 }]
+  const requests = [
+    { kind: 'command', own: true, ref: 'main', at: 30, messageIndex: 0 },
+    { kind: 'permissions', own: false, ref: 'worker', at: 20 },
+    { kind: 'terminal', own: false, ref: 'other' },
+  ]
+  const order = pending => chatRows({ messages, requests: pending }).rows.map(r => r.card?.ref ?? r.message.text)
+  assert.deepEqual(order(requests), ['before', 'worker', 'main', 'after', 'other'])
+  assert.deepEqual(order(requests.slice(1)), ['before', 'worker', 'after', 'other'])
 })
 
 test('u-question: a reply during an active turn does not replace its original chat input or enter chat history', async t => {

@@ -1809,7 +1809,7 @@ test('u-card: scoped controls, independent question entries and original termina
     details: ['echo <script>', '실행 경로 · /work'], decisions: ['accept', 'decline'], blocking: true }
   const show = overrides => render(AgentRequest, { card: { ...card, ...overrides }, active: true })
   const command = show({})
-  assert.match(command, /API 작업자/)
+  assert.match(command, /API 작업자 에이전트에서 요청/)
   assert.match(command, /echo &lt;script&gt;/)
   assert.match(command, /작업자 탭 열기/)
   assert.match(command, /한 번 허용/)
@@ -1830,6 +1830,55 @@ test('u-card: scoped controls, independent question entries and original termina
   const fallback = show({ own: true, kind: 'terminal', decisions: undefined, details: [] })
   assert.match(fallback, /터미널 열기/)
   assert.doesNotMatch(fallback, /data-decision|허용|성공/)
+})
+
+test('main chat keeps worker actions separate from a previous turn completion', t => {
+  global.window = { munni: { quick: { isWindow: false } } }
+  t.after(() => { delete global.window })
+  const { ChatRows, ChatStatus } = require('../src/renderer/QuickChat')
+  const { chatRows } = require('../src/shared/chat-rows')
+  const { sessions: [session] } = fixture()
+  const question = { kind: 'async', ref: 'q', name: 'UI', details: [], blocking: false, own: false,
+    questions: [{ title: '색상?', options: [], free: true }] }
+  const approval = { kind: 'command', ref: 'opaque-approval', paneId: 'worker', at: 400, name: 'UI', blocking: true, own: false,
+    details: ['npm test', '테스트 실행', '실행 경로 · /repo'], decisions: ['accept', 'decline'] }
+  const show = (requests, activity = [], changes = {}) => {
+    const chat = { state: 'done', messages: [], requests, activity, ...changes }
+    const { rows } = chatRows(chat)
+    return render(ChatRows, { rows, label: 'Codex', active: true }) + render(ChatStatus, { rows, session, chat })
+  }
+  for (const cards of [[question, approval], [question], [approval]]) {
+    const html = show(cards)
+    assert.doesNotMatch(html, /작업 완료/)
+    if (cards.includes(question)) assert.match(html, /chat-question.*색상\?.*답변 보내기/s)
+    if (cards.includes(approval)) {
+      assert.match(html, /chat-approval.*data-chat-item="approval\/worker\/400".*UI.*명령 실행.*작업자 탭 열기.*<pre.*npm test.*테스트 실행.*실행 경로 · \/repo.*한 번 허용.*거절/s)
+      assert.doesNotMatch(html, /opaque-approval/)
+      assert.equal(html.match(/npm test/g).length, 1)
+    }
+  }
+  assert.match(show([{ ...approval, own: true, name: '메인', sending: true }]),
+    /메인 에이전트에서 요청.*터미널 열기.*data-decision="accept" disabled.*응답 전송 중/s)
+  const fallback = show([{ ...approval, kind: 'terminal', details: [], decisions: undefined }])
+  assert.match(fallback, /터미널 확인 필요.*작업자 탭 열기/s)
+  assert.doesNotMatch(fallback, /한 번 허용|거절/)
+  assert.match(show([approval], [], { historyError: true }), /이력을 불러오지 못했어요/)
+  assert.match(show([]), /작업 완료/)
+  const done = { kind: 'completed', name: 'UI', title: '테마 수정', key: 'first', at: 100 }
+  assert.match(show([question], [done]), /UI · 작업 완료.*테마 수정.*색상\?/s)
+  assert.equal(show([], [done]).match(/작업 완료/g).length, 1)
+  const answered = { kind: 'answered', key: 'q', name: 'UI', at: 200, own: false, titles: ['색상?'] }
+  // A reply can be acknowledged before the worker's next turn starts.
+  assert.doesNotMatch(show([], [answered]), /작업 완료/)
+  const resumed = show([], [done, answered], { workerRunning: true })
+  assert.match(resumed, /UI · 작업 완료.*테마 수정.*답변 완료.*색상\?/s)
+  assert.equal(resumed.match(/작업 완료/g).length, 1)
+  // An approval-only turn has no question row to suppress the old status.
+  assert.doesNotMatch(show([], [], { workerRunning: true }), /작업 완료/)
+  assert.match(show([], [], { workerRunning: true, historyError: true }), /이력을 불러오지 못했어요/)
+  assert.match(show([], [answered], { state: 'running', workerRunning: true }), /작업 중/)
+  assert.match(show([], [answered], { messages: [{ role: 'assistant', text: '끝', at: 300 }] }), /작업 완료/)
+  assert.match(show([], [{ ...answered, own: true }]), /작업 완료/)
 })
 
 test('u-card: hide only the matching visible live alert and retain separate Task questions', () => {

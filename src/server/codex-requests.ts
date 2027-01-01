@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { CodexAppError } from '../runtime/codex-app'
 import type { CodexEvent } from '../runtime/codex-live'
-import type { AgentRequestCard, RequestAnswer, RequestDecision, RequestQuestion } from '../shared/quick'
+import type { AgentRequestCard, AnsweredQuestion, QuickMessage, RequestAnswer, RequestDecision, RequestQuestion } from '../shared/quick'
 import type { CodexRuntime, CodexSession } from './codex-runtime'
 
 type Fields = Record<string, unknown>
@@ -9,8 +9,10 @@ type Description = Omit<AgentRequestCard, 'ref' | 'name' | 'paneId' | 'own' | 's
 type Form = Description & { result?: (answer: RequestAnswer) => object }
 type Pending = {
   ref: string
+  at: number
   turnId: string | null
   itemId?: string
+  questionCount?: number
   event?: CodexEvent
   form: Form
   sending?: boolean
@@ -19,7 +21,11 @@ type Thread = {
   turn?: string
   ended: Map<string, boolean>
   resolved: Set<string | number>
-  answered: Set<string>
+  // A reply can arrive before its form. Retain only the lowest answered
+  // field index, so an out-of-range TUI reply cannot retire that form.
+  answered: Map<string, number>
+  retired: Set<string>
+  history: Map<string, { key: string; at: number; titles: string[]; itemId?: string; turnId: string | null }>
   files: Map<string, string[]>
   pending: Map<string, Pending>
 }
@@ -205,20 +211,46 @@ function asyncInput(itemId: string, fields: RequestQuestion[], answer: RequestAn
   return open + '\n' + JSON.stringify(body).replaceAll('<', '\\u003c') + '\n' + close
 }
 
-function replied(content: unknown) {
-  const ids = new Set<string>()
-  if (!Array.isArray(content)) return ids
+// The TUI serializes [tool, call ID, index]. Chat submissions use the bare
+// agentMessage ID. Preserve the exact ID too for providers that expose it.
+function* replied(content: unknown) {
+  if (!Array.isArray(content)) return
   for (const part of content) {
     if (part?.type !== 'text' || typeof part.text !== 'string') continue
-    for (const match of part.text.matchAll(/<send_user_message_question_reply>([\s\S]*?)<\/send_user_message_question_reply>/g)) {
+    const message = part.text.trim()
+    if (!message.startsWith(open) || !message.endsWith(close)) continue
+    let records
+    try { records = JSON.parse(message.slice(open.length, -close.length)) } catch { continue }
+    if (!Array.isArray(records)) continue
+    for (const row of records) {
+      if (!text(row?.questionItemId) || !text(row.question) || !text(row.answer)) continue
+      yield { id: row.questionItemId, index: 0 }
+      if (!row.questionItemId.startsWith('[')) continue
       try {
-        const records = JSON.parse(match[1])
-        if (Array.isArray(records)) for (const row of records)
-          if (text(row?.questionItemId) && text(row.question) && text(row.answer)) ids.add(row.questionItemId)
-      } catch { /* Plain text is not a structured reply. */ }
+        const key = JSON.parse(row.questionItemId)
+        if (Array.isArray(key) && key.length === 3 && key[0] === 'request_user_input_async' &&
+            text(key[1]) && Number.isSafeInteger(key[2]) && key[2] >= 0) yield { id: key[1], index: key[2] }
+      } catch { /* Treat a non-tuple identifier as opaque. */ }
     }
   }
-  return ids
+}
+
+function messageIndex(messages: QuickMessage[], turnId: string | null, itemId?: string) {
+  if (!itemId) return
+  const index = messages.findIndex(m => m.role === 'assistant' && m.turnId === turnId && m.itemId === itemId)
+  return index >= 0 ? index : undefined
+}
+
+// Keep only validated question titles. Free text, secret fields, RPCs and
+// worker transcript contents must never be copied into the owner's history.
+function remember(state: Thread, request: Pending) {
+  const { ref, at, turnId, event, form } = request
+  const itemId = event ? undefined : request.itemId
+  if (!form.questions || state.history.has(itemId ?? ref)) return false
+  const titles = form.questions.map(q => q.title)
+  state.history.set(itemId ?? ref, { key: ref, at, turnId, itemId, titles })
+  if (state.history.size > 120) state.history.delete(state.history.keys().next().value!)
+  return true
 }
 
 function filePaths(changes: unknown) {
@@ -242,7 +274,7 @@ export class CodexRequests {
   constructor(
     private runtime: Pick<CodexRuntime, 'session' | 'owner' | 'respond' | 'request'>,
     private access: Access,
-    private changed: (owner: CodexSession) => void,
+    private changed: (owner: CodexSession, reason?: 'turn') => void,
     private canSend: (owner: CodexSession) => boolean,
   ) {}
 
@@ -254,16 +286,18 @@ export class CodexRequests {
   private state(owner: CodexSession) {
     let state = this.threads.get(owner)
     if (!state) {
-      state = { ended: new Map(), resolved: new Set(), answered: new Set(), files: new Map(), pending: new Map() }
+      state = { ended: new Map(), resolved: new Set(), answered: new Map(), retired: new Set(),
+        history: new Map(), files: new Map(), pending: new Map() }
       this.threads.set(owner, state)
     }
     return state
   }
 
   remove(owner: CodexSession) {
-    const pending = this.threads.get(owner)?.pending.size
+    const state = this.threads.get(owner)
     this.threads.delete(owner)
-    if (pending) this.changed(owner)
+    // A detached worker may no longer have a live owner lookup.
+    if (state?.pending.size || state?.history.size || state?.turn) this.changed(owner)
   }
 
   private visible(viewer: CodexSession, owner: CodexSession) {
@@ -272,15 +306,67 @@ export class CodexRequests {
     return this.access(viewer, owner)
   }
 
-  list(viewer: CodexSession) {
+  // A worker can keep running after its last request disappears. Use the
+  // same live ownership check as the cards, without exposing its transcript.
+  hasRunningWorker(viewer: CodexSession) {
+    for (const [owner, state] of this.threads) {
+      if (state.turn && owner !== viewer && this.visible(viewer, owner)) return true
+    }
+    return false
+  }
+
+  answeredQuestions(viewer: CodexSession, messages: QuickMessage[]) {
+    const rows: AnsweredQuestion[] = []
+    for (const [owner, state] of this.threads) {
+      if (!state.history.size) continue
+      const target = this.visible(viewer, owner)
+      if (!target) continue
+      for (const { key, at, turnId, itemId, titles } of state.history.values()) {
+        const own = viewer === owner
+        rows.push({ kind: 'answered', key, at, name: target.name, own, titles,
+          messageIndex: own ? messageIndex(messages, turnId, itemId) : undefined })
+      }
+    }
+    // Bound the aggregate across workers as well as the per-thread cache.
+    const recent: AnsweredQuestion[] = []
+    let remaining = 320_000
+    for (const row of rows.sort((a, b) => b.at - a.at)) {
+      remaining -= row.titles.reduce((n, title) => n + title.length, 0)
+      if (remaining < 0 || recent.length === 120) break
+      recent.push(row)
+    }
+    return recent.reverse()
+  }
+
+  // Non-blocking questions and standalone approvals may have no live
+  // turn signal. Keep their contents out of the layout snapshot.
+  pendingWait(sessionId: string) {
+    const owner = this.runtime.session(sessionId)
+    const state = owner && this.threads.get(owner)
+    if (!owner || !state?.pending.size || !this.visible(owner, owner)) return
+    // A pending question must not hide an approval.
+    let question: Pending | undefined
+    for (const request of state.pending.values()) {
+      if (request.event && request.event.method !== 'item/tool/requestUserInput')
+        return { kind: 'permission', since: request.at } as const
+      // A restored async form can precede a fresh question in insertion order.
+      // Keep both cards, but derive the indicator from the active turn.
+      if (!question || request.turnId === state.turn) question = request
+    }
+    if (question) return { kind: 'question', since: question.at,
+      ...(state.turn && question.turnId !== state.turn && { previousTurn: true }) } as const
+  }
+
+  list(viewer: CodexSession, messages: QuickMessage[] = []) {
     const cards: AgentRequestCard[] = []
     for (const [owner, state] of this.threads) {
       if (!state.pending.size) continue
       const target = this.visible(viewer, owner)
       if (!target) continue
-      for (const { ref, form, sending } of state.pending.values()) {
+      for (const { ref, form, sending, turnId, itemId, at } of state.pending.values()) {
         const { kind, details, questions, decisions, blocking } = form
-        cards.push({ ref, name: target.name, paneId: target.paneId, own: owner === viewer,
+        cards.push({ ref, at, name: target.name, paneId: target.paneId, own: owner === viewer,
+          messageIndex: owner === viewer && kind === 'async' ? messageIndex(messages, turnId, itemId) : undefined,
           kind, details, questions, decisions, blocking, sending })
       }
     }
@@ -301,13 +387,19 @@ export class CodexRequests {
     return this.find(viewer, ref).target.paneId
   }
 
-  private item(state: Thread, turnId: string, item: unknown, historical = false) {
+  private item(state: Thread, turnId: string, item: unknown, historical = false, at = Date.now()) {
     if (!object(item)) return
     if (item.type === 'userMessage') {
-      for (const id of replied(item.content)) {
-        state.answered.add(id)
-        for (const r of state.pending.values()) if (!r.event && r.itemId === id) state.pending.delete(r.ref)
+      let changed = false
+      for (const { id, index } of replied(item.content)) {
+        state.answered.set(id, Math.min(index, state.answered.get(id) ?? Infinity))
+        for (const r of state.pending.values()) if (!r.event && r.itemId === id && index < (r.questionCount ?? 0)) {
+          remember(state, r)
+          state.pending.delete(r.ref)
+          changed = true
+        }
       }
+      return changed
     } else if (item.type === 'fileChange' && text(item.id) && turnId === state.turn) {
       if (historical && state.files.has(item.id)) return
       const paths = filePaths(item.changes)
@@ -326,14 +418,18 @@ export class CodexRequests {
       }
       return changed
     } else if (item.type === 'agentMessage' && text(item.id) && Array.isArray(item.questions) && item.questions.length &&
-               !state.answered.has(item.id) && (historical || !state.ended.has(turnId))) {
+               (historical || !state.ended.has(turnId))) {
       for (const r of state.pending.values()) if (!r.event && r.itemId === item.id) return
       const ref = randomUUID()
       const input = questions(item.questions, true)
       const form: Form = input
         ? { kind: 'async', details: [], questions: input.fields, blocking: false }
         : terminal(false)
-      state.pending.set(ref, { ref, form, turnId, itemId: item.id })
+      const request = { ref, form, turnId, itemId: item.id, at, questionCount: item.questions.length }
+      if ((state.answered.get(item.id) ?? Infinity) < request.questionCount) return remember(state, request)
+      if (state.retired.has(item.id) || state.ended.get(turnId)) return
+      state.pending.set(ref, request)
+      return true
     }
   }
 
@@ -346,30 +442,43 @@ export class CodexRequests {
     }
     for (const r of state.pending.values()) {
       if (r.turnId !== id || (!r.event && !cancelled)) continue
-      if (!r.event && r.itemId) state.answered.add(r.itemId)
+      if (!r.event && r.itemId) state.retired.add(r.itemId)
       state.pending.delete(r.ref)
     }
   }
 
   // Read newest-first history only for structured questions and answers.
   // A page can never create an approval or recreate a retired RPC.
-  history(owner: CodexSession, turns: { id: string; status: string; items: unknown[] }[]) {
+  history(owner: CodexSession, turns: { id: string; status: string; startedAt?: number; items: unknown[] }[]) {
     if (!this.current(owner)) return
     const state = this.state(owner)
     const before = state.pending.size
+    const running = !!state.turn
     let updated = false
     const latest = turns[0]
     if (!state.turn && latest?.status === 'inProgress' && !state.ended.has(latest.id)) state.turn = latest.id
+    // Index replies before forms, including replies made before interruption.
+    // Never recreate an unanswered prompt belonging to a cancelled turn.
     for (const turn of turns) {
       if (!Array.isArray(turn?.items) || !text(turn.id)) continue
-      const interrupted = turn.status !== 'completed' && turn.status !== 'inProgress'
       for (const item of turn.items) {
-        if (object(item) && item.type === 'userMessage') this.item(state, turn.id, item)
-        else if (!interrupted && !state.ended.get(turn.id) && this.item(state, turn.id, item, true)) updated = true
+        if (object(item) && item.type === 'userMessage' && this.item(state, turn.id, item)) updated = true
       }
-      if (turn.status !== 'inProgress') this.finish(state, turn.id, interrupted)
+    }
+    // Process the oldest questions first so a bounded history keeps recent ones.
+    for (const turn of [...turns].reverse()) {
+      if (!Array.isArray(turn?.items) || !text(turn.id)) continue
+      const interrupted = turn.status !== 'completed' && turn.status !== 'inProgress'
+      if (interrupted) this.finish(state, turn.id, true)
+      for (const item of turn.items) {
+        if (!object(item) || item.type === 'userMessage') continue
+        if (state.ended.get(turn.id) && item.type !== 'agentMessage') continue
+        if (this.item(state, turn.id, item, true, turn.startedAt ? turn.startedAt * 1000 : undefined)) updated = true
+      }
+      if (turn.status === 'completed') this.finish(state, turn.id, false)
     }
     if (updated || before !== state.pending.size) this.changed(owner)
+    else if (running !== !!state.turn) this.changed(owner, 'turn')
   }
 
   receive(owner: CodexSession, event: CodexEvent) {
@@ -377,6 +486,7 @@ export class CodexRequests {
     if (!this.current(owner) || params.threadId !== owner.threadId) return
     const state = this.state(owner)
     const before = state.pending.size
+    const running = !!state.turn
     let updated = false
     const turn = object(params.turn) ? params.turn : undefined
     const turnId = turn?.id ?? params.turnId
@@ -389,7 +499,7 @@ export class CodexRequests {
       const ref = randomUUID()
       const itemId = text(params.itemId) ? params.itemId : undefined
       const form = rpcForm(event, itemId ? state.files.get(itemId) : undefined)
-      state.pending.set(ref, { ref, turnId: text(turnId) ? turnId : null, itemId, event, form })
+      state.pending.set(ref, { ref, at: Date.now(), turnId: text(turnId) ? turnId : null, itemId, event, form })
     } else if (method === 'serverRequest/resolved') {
       for (const r of state.pending.values()) {
         if (r.event?.id !== undefined && r.event.id === params.requestId) {
@@ -415,6 +525,7 @@ export class CodexRequests {
       }
     }
     if (updated || before !== state.pending.size) this.changed(owner)
+    else if (running !== !!state.turn) this.changed(owner, 'turn')
   }
 
   async respond(viewer: CodexSession, ref: string, answer: RequestAnswer) {
@@ -438,6 +549,8 @@ export class CodexRequests {
           ...(active ? { expectedTurnId: active } : {}),
         }, AbortSignal.timeout(3500))
       }
+      if (itemId && !event) state.answered.set(itemId, 0)
+      if (remember(state, request) && !state.pending.has(ref)) this.changed(owner)
     } catch (error) {
       // A steer can race turn completion. A rejected RPC is safe to retry by
       // hand, but a lost reply or a question resolved elsewhere is not.
@@ -451,7 +564,7 @@ export class CodexRequests {
     } finally {
       if (request.sending && state.pending.delete(ref)) {
         if (event?.id !== undefined) state.resolved.add(event.id)
-        else if (itemId) state.answered.add(itemId)
+        else if (itemId && state.answered.get(itemId) !== 0) state.retired.add(itemId)
         this.changed(owner)
       }
     }

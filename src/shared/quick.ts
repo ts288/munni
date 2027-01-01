@@ -12,6 +12,8 @@ export type RequestQuestion = {
 }
 export type AgentRequestCard = {
   ref: string
+  at?: number
+  messageIndex?: number
   name: string
   paneId: string
   own: boolean
@@ -25,9 +27,28 @@ export type AgentRequestCard = {
 export type RequestTarget = QuickTarget & { conversation: string; ref: string }
 export type RequestAnswer = { decision: RequestDecision } | { answers: string[] }
 export type ChatResponse = RequestTarget & { answer: RequestAnswer }
+// Informational rows never enter the model transcript or carry a response handle.
+export type WorkerCompletion = {
+  kind: 'completed'
+  key: string
+  at: number
+  name: string
+  title: string
+}
+export type AnsweredQuestion = {
+  kind: 'answered'
+  key: string
+  at: number
+  name: string
+  own: boolean
+  titles: string[]
+  messageIndex?: number
+}
+export type ChatActivity = WorkerCompletion | AnsweredQuestion
 export type QuickMessage = {
   role: 'user' | 'assistant'
   text: string
+  at?: number
   itemId?: string
   turnId?: string
   final?: boolean
@@ -37,6 +58,8 @@ export type QuickMessage = {
 export type QuickSnapshot = {
   conversation: string
   requests?: AgentRequestCard[]
+  activity?: ChatActivity[]
+  workerRunning?: boolean
   messages: QuickMessage[]
   complete?: { turnId: string; version: string }
   terminalConfirmed?: boolean

@@ -332,6 +332,8 @@ export class Chat {
     const data = {
       terminalConfirmed: source.terminalConfirmed,
       requests: conversation && view.mode === 'chat' ? source.requests : undefined,
+      workerRunning: conversation && view.mode === 'chat' ? source.workerRunning : undefined,
+      activity: conversation && view.mode === 'chat' ? source.activity : undefined,
       conversation,
       messages,
       complete,

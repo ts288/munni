@@ -1,7 +1,7 @@
 import type { CodexRuntime, CodexSession } from './codex-runtime'
 import type { CodexRequests } from './codex-requests'
 import { HistoryClient, LiveHistory, readHistory, readTurns } from './chat-history'
-import type { ChatResponse, ChatSource, ChatStop, RequestTarget } from '../shared/quick'
+import type { ChatResponse, ChatSource, ChatStop, RequestTarget, WorkerCompletion } from '../shared/quick'
 import { createHash, randomUUID } from 'node:crypto'
 import { internalPrompt, uncertainDelivery, type QuickMessage, type QuickSend, type QuickTarget } from '../shared/quick'
 import type { AgentStart, AgentSignal } from '../shared/types'
@@ -67,6 +67,7 @@ export class QuickChat {
     private changed: (id: string) => void,
     private codex?: Pick<CodexRuntime, 'session' | 'subscribe' | 'request'>,
     private requests?: CodexRequests,
+    private completions?: (viewer: CodexSession, taskId?: string | null) => WorkerCompletion[],
   ) {}
 
   // Server startup needs no history process. HistoryClient connects on list.
@@ -507,9 +508,16 @@ export class QuickChat {
       connected && !chat.failed && !chat.pending && !['waiting', 'running', 'error'].includes(state)
         ? chat.complete
         : undefined
+    const viewer = chat.live && connected ? chat.live.member : undefined
+    const activity = viewer ? [
+      ...this.requests?.answeredQuestions(viewer, chat.messages) ?? [],
+      ...this.completions?.(viewer, session.taskId) ?? [],
+    ] : undefined
     return {
       conversation: chat.token,
-      requests: chat.live && connected ? this.requests?.list(chat.live.member) : undefined,
+      requests: viewer ? this.requests?.list(viewer, chat.messages) : undefined,
+      workerRunning: viewer && this.requests?.hasRunningWorker(viewer),
+      activity: activity?.length ? activity : undefined,
       messages: chat.messages,
       complete,
       terminalConfirmed: !!complete && !!chat.stopped && chat.turn === complete.turnId,

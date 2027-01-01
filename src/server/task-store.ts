@@ -48,6 +48,7 @@ export class TaskStore {
       }
       // Older stores have no revision. Persist the initial value on the next mutation.
       if (task.revision === undefined) task.revision = 1
+      if (task.status !== 'completed' || !Number.isFinite(task.completedAt)) delete task.completedAt
       if (!Number.isSafeInteger(task.revision) || task.revision < 1) throw new Error('Invalid Task revision')
       if (tasks.has(task.id)) throw new Error(`Duplicate Task ID: ${task.id}`)
       tasks.set(task.id, task)
@@ -180,6 +181,11 @@ export class TaskStore {
       if (!taskStatuses.includes(patch.status)) throw new Error('Invalid Task status')
       task.status = patch.status
     }
+    // Editing an already completed task must not move it down the chat log.
+    // Older task files only have the last update time.
+    if (task.status === 'completed') {
+      task.completedAt = previous.status === 'completed' ? previous.completedAt ?? previous.updatedAt : task.updatedAt
+    } else delete task.completedAt
     if (patch.workingDirectory !== undefined) {
       task.workingDirectory = patch.workingDirectory === null ? null : directory(patch.workingDirectory)
     }

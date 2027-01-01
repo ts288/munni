@@ -855,7 +855,7 @@ test('u-history: switching chats restores the visible item when an older page mo
   assert.equal(worker.scrollTop, 60)
 })
 
-function cardFixture(t) {
+function cardFixture(t, mainState = 'ready') {
   const { CodexRequests } = require('../dist/runtime/server/codex-requests')
   const { QuickChat } = require('../dist/runtime/server/quick-chat')
   const worker = { ...view, sessionId: 'worker', paneId: 'worker-pane' }
@@ -886,7 +886,7 @@ function cardFixture(t) {
   const sessions = {
     info: id => ({ processStatus: 'running', quick: id === view.sessionId }),
     foreground: () => 'codex', quickStart() {}, codexSuspended: () => false,
-    quickState: id => id === worker.sessionId ? 'waiting' : 'ready',
+    quickState: id => id === worker.sessionId ? 'waiting' : mainState,
   }
   const caller = id => ({ provider: 'codex', conversationId: runtime.session(id).threadId })
   const server = new QuickChat(sessions, { current: pane }, { caller }, () => {}, runtime, requests)
@@ -918,6 +918,25 @@ function cardFixture(t) {
   }
   return { child, worker, open, event, cancel, approval, gate, writes, notifications, chat }
 }
+
+test('worker activity: the main chat refreshes after approval and worker completion without taking over the turn', async t => {
+  const { approval, gate, chat, open, event, notifications } = cardFixture(t, 'done')
+  approval(7)
+  const { conversation, requests: [card] } = await open('main')
+  gate.resolve()
+  await chat.respond('main', { ...view, conversation, ref: card.ref, answer: { decision: 'accept' } })
+  const resumed = await chat.read('main', view)
+  assert.deepEqual(resumed.requests, [])
+  assert.equal(resumed.workerRunning, true)
+  assert.equal(resumed.state, 'done')
+  assert.equal(resumed.stopVersion, undefined)
+  assert.equal(resumed.steerVersion, undefined)
+  assert.equal((await open('quick')).workerRunning, true)
+  notifications.length = 0
+  event('turn/completed', { turn: { id: 'first', status: 'completed' } })
+  assert.ok(notifications.some(([display, id]) => display === 'main' && id === view.sessionId))
+  assert.ok(!(await chat.read('main', view)).workerRunning)
+})
 
 test('u-card: first click reserves only its request across windows, retaining the main draft and worker cards', async t => {
   const { approval, child, worker, gate, chat, open, writes, notifications } = cardFixture(t)

@@ -236,7 +236,13 @@ module.exports = async function checkQuick(win, read, until) {
     assert.equal(launches[1].provider, 'claude')
     const paneB = (await snapshot()).tabs.find(t => t.id === other.tabId).pages.at(-1)
     await view.wait(active(paneB.id))
-    await until('document.querySelectorAll(".sessions-section .session-select").length === 2')
+    await until('document.querySelectorAll(".sessions-section li .session-select").length === 2')
+    await until('document.querySelectorAll(".agent-group-toggle[aria-expanded=false]").length === 2')
+    await read('document.querySelector(".agent-group-toggle").click()')
+    await until('document.querySelectorAll(".agent-group ul:not([hidden])").length === 1')
+    await read('document.querySelector(".sessions-section [aria-pressed=true]").click()')
+    await until('document.querySelectorAll(".sessions-section > ul > li").length === 2')
+    await read('localStorage.setItem("munni.groupAgentsByWorkspace", "false")')
     assert.equal(await read(focus(main.paneId)), true)
     await view.close('Escape')
     assert.equal(await read(focus(main.paneId)), true)
@@ -255,6 +261,8 @@ module.exports = async function checkQuick(win, read, until) {
     const loaded = once(win.webContents, 'did-finish-load')
     win.webContents.reload()
     await loaded
+    await until('document.querySelectorAll(".agent-group-toggle[aria-expanded=false]").length === 2')
+    assert.deepEqual(await read('Array.from(document.querySelectorAll(".agent-group ul"), list => list.checkVisibility())'), [false, false])
     // Wait for the first painted frame before hiding the workbench. The
     // renderer announces readiness after attachment, once a frame arrives.
     await until('!!document.querySelector(".terminal-pane.is-active .vt-line") && !!document.querySelector(".terminal-pane.is-active .vt-input:not([readonly])")')

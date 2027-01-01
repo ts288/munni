@@ -67,7 +67,10 @@ export function createTerminalServer(dataDirectory: string) {
   const layoutViewers = new Set<Socket>()
   let stopping = false
   let reports: WorkerReports
+  let invalidateCompletions: (() => void) | undefined
   const emit = (event: ServerEvent) => {
+    if (event.event === 'task.changed' || event.event === 'plan.changed' || event.event === 'work.changed')
+      invalidateCompletions?.()
     if (!stopping) reports?.changed(event)
     for (const [socket, attached] of clients) {
       if (!desktops.has(socket)) continue
@@ -248,6 +251,7 @@ export function createTerminalServer(dataDirectory: string) {
     layoutEvent({ event: 'layout.changed' })
   }, codex)
   const routing = new PlanRouting(plans, work, sessions, agents, codex)
+  invalidateCompletions = () => routing.invalidateCompletions()
   const services = { layout, agents, sessions, tasks, plans, choices, routing }
   const changed = (sessionId: string) => emit({ event: 'quick.changed', sessionId })
   function refreshOwners(plan: Plan) {
@@ -266,13 +270,29 @@ export function createTerminalServer(dataDirectory: string) {
       // Closed, reassigned or ambiguous terminals cannot delegate a decision.
       return
     }
-  }, owner => {
+  }, (owner, reason) => {
+    if (reason === 'turn') {
+      // The worker already receives its own turn events. Only the plan
+      // author's chat needs to refresh its completion label.
+      try {
+        const grant = routing.workerOwner(owner)
+        const main = grant && codex.owner(grant.mainThreadId)
+        if (main?.generation === owner.generation && main.groupId === owner.groupId) changed(main.sessionId)
+      } catch { /* The worker is no longer assigned to this terminal. */ }
+      return
+    }
+    emit({ event: 'layout.changed' })
     for (const { id } of sessions.list()) {
       const viewer = codex.session(id)
       if (viewer?.generation === owner.generation && viewer.groupId === owner.groupId) changed(id)
     }
-  }, owner => ['ready', 'running', 'done', 'error'].includes(sessions.quickState(owner.sessionId, 'codex')))
-  const quick = new QuickChat(sessions, layout, agents, changed, codex, interactions)
+  }, owner => {
+    // The pending question itself can put the worker in waiting. This
+    // guard is specific to its reply, separate from free-form chat sends.
+    return ['ready', 'running', 'waiting', 'done', 'error'].includes(sessions.quickState(owner.sessionId, 'codex'))
+  })
+  const quick = new QuickChat(sessions, layout, agents, changed, codex, interactions,
+    (member, taskId) => routing.completedWorkers(member, taskId))
   reports = new WorkerReports(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), sessions, routing)
   const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations, requests)
   async function codexRequest(params: RequestCaller, start: RequestStart | undefined,
@@ -552,6 +572,9 @@ export function createTerminalServer(dataDirectory: string) {
               if (session.agent) {
                 session.agentCwd = agents.directory(session.id, session.agent)
                 session.conversationRef = agents.reference(session.id, session.agent)
+                if (session.agent === 'codex' && !session.agentWait) {
+                  session.agentWait = interactions.pendingWait(session.id)
+                }
                 if (session.taskId && /^[1-9]\d*$/.test(session.name)) session.name = layout.taskName(session.taskId)
               }
             }
@@ -906,10 +929,13 @@ export function createTerminalServer(dataDirectory: string) {
             if (patch.parentTaskId !== undefined && patch.parentTaskId !== before.parentTaskId) checkWorker(taskId)
             const task = tasks.update(taskId, patch, revision)
             const changes = (Object.keys(task) as (keyof typeof task)[])
-              .filter(key => key !== 'updatedAt' && key !== 'revision' && before[key] !== task[key])
+              .filter(key => key !== 'updatedAt' && key !== 'completedAt' && key !== 'revision' && before[key] !== task[key])
               .map(key => key + ' · ' + (before[key] ?? '—') + ' → ' + (task[key] ?? '—'))
             if (changes.length) work.track(taskId, 'task', changes.join(' / '))
             emit({ event: 'task.changed' })
+            if (task.parentTaskId && (before.status === 'completed' || task.status === 'completed')) {
+              for (const session of sessions.list()) if (session.taskId === task.parentTaskId) changed(session.id)
+            }
             return respond(task)
           }
           case 'task.delete': {

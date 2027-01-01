@@ -3,6 +3,7 @@ import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { TerminalSession } from '../shared/types'
 import { afterSend, uncertainDelivery } from '../shared/quick'
+import { chatRows } from '../shared/chat-rows'
 import type { ChatEdit, ChatSnapshot, ChatView, Editor, QuickMessage, RequestAnswer } from '../shared/quick'
 import { AgentRequest } from './AgentRequest'
 import { Icon } from './icons'
@@ -98,6 +99,39 @@ const Answer = memo(function Answer({ message, name }: { message: QuickMessage; 
   )
 })
 
+export function ChatRows({ rows, label, active, act }: {
+  rows: ReturnType<typeof chatRows>['rows']
+  label: string
+  active: boolean
+  act: (ref: string, answer?: RequestAnswer) => Promise<void>
+}) {
+  return rows.map((row, index) => {
+    if (row.kind === 'completed') return (
+      <div className="chat-completion" key={'done/' + row.key} data-chat-item={'done/' + row.key}>
+        <div className="answer-by"><Icon name="check" size={14} />{row.name} · 작업 완료</div>
+        {row.title}
+      </div>
+    )
+    if (row.kind === 'answered') return (
+      <div className="chat-answered" key={'answered/' + row.key} data-chat-item={'question/' + row.key}>
+        <div className="answer-by"><Icon name="check" size={14} />{row.own ? label : row.name} · 답변 완료</div>
+        {row.titles.map((title, i) => <p key={i}>{title}</p>)}
+      </div>
+    )
+    if ('card' in row) return <AgentRequest key={row.kind + '/' + row.key} card={row.card}
+      active={active} respond={answer => act(row.key, answer)} reveal={() => void act(row.key)} />
+    const { message } = row
+    const key = itemKey(message)
+    return message.role === 'user' ? (
+      <div className="quick-user" key={key ?? index} data-chat-item={key}>
+        {message.text}
+      </div>
+    ) : (
+      <Answer key={key ?? index} message={message} name={label} />
+    )
+  })
+}
+
 const status = {
   ready: '',
   starting: '에이전트 연결 중',
@@ -106,6 +140,35 @@ const status = {
   unavailable: '터미널 연결과 미전송 입력을 확인해 주세요.',
   done: '작업 완료',
   error: '작업이 중단됐어요.',
+}
+
+export function ChatStatus({ chat, rows, session, reveal }: {
+  chat?: ChatSnapshot
+  rows: ReturnType<typeof chatRows>['rows']
+  session: TerminalSession
+  reveal: () => void
+}) {
+  const state = chat?.state ?? 'starting'
+  const covered = state === 'waiting' && chat?.requests?.some(r => r.own && r.blocking)
+  const blocked = (state === 'waiting' && !covered) || state === 'unavailable' || chat?.historyError || chat?.deliveryUncertain
+  // An answered worker question can precede its next turn. Keep the main
+  // turn's status off worker rows, even between the reply and turn/started.
+  const last = rows.at(-1)
+  const hideDone = state === 'done' && (chat?.workerRunning || !!chat?.requests?.length ||
+    last?.kind === 'completed' || (last?.kind === 'answered' && !last.own))
+  if (!blocked && (!status[state] || covered || hideDone)) return null
+  return <div role="status" className={'quick-status ' + state}>
+    {chat?.deliveryUncertain
+      ? '전송을 확인하지 못했어요. 다시 보내기 전에 터미널을 확인해 주세요.'
+      : chat?.historyError ? 'Codex 이력을 불러오지 못했어요.'
+      : state === 'done' && session.taskId && !rows.length && !/^\d+$/.test(session.name)
+        ? session.name + ' · 작업 완료' : status[state]}
+    {blocked && (
+      <button type="button" onClick={reveal}>
+        {quick.isWindow ? '본창 열기' : '터미널 열기'} <Icon name="expand" size={14} />
+      </button>
+    )}
+  </div>
 }
 
 // A new active pane registers synchronously before the old pane's cleanup.
@@ -149,11 +212,19 @@ export function QuickChat({
   const input = useRef<HTMLTextAreaElement>(null)
   const history = useRef<HTMLDivElement>(null)
   const showSent = useRef(false)
+  const followActivity = useRef(false)
   const composing = useRef(false)
   const accepting = useRef(false)
   const busy = useRef(false)
   const mirror = useRef<HTMLDivElement>(null)
   function update(next?: ChatSnapshot) {
+    const prev = current.current
+    const log = history.current
+    if (log && prev && next && prev.conversation === next.conversation &&
+        (prev.activity?.length !== next.activity?.length || prev.requests?.length !== next.requests?.length ||
+          prev.workerRunning !== next.workerRunning)) {
+      followActivity.current = log.scrollHeight - log.clientHeight - log.scrollTop <= 4
+    }
     if (next?.state !== 'running' || next.conversation !== current.current?.conversation) setStopRequested(undefined)
     current.current = next
     setChat(next)
@@ -219,7 +290,8 @@ export function QuickChat({
       } catch {
         if (!disposed && n === seq) {
           if (current.current)
-            update({ ...current.current, state: 'unavailable', requests: undefined, lease: undefined, complete: undefined })
+            update({ ...current.current, state: 'unavailable', requests: undefined, activity: undefined,
+              lease: undefined, complete: undefined })
           setError('대화 연결을 확인할 수 없어요. 터미널에서 다시 연결해 주세요.')
         }
       }
@@ -313,17 +385,39 @@ export function QuickChat({
     if (el.selectionStart !== editor.start || el.selectionEnd !== editor.end)
       el.setSelectionRange(editor.start, editor.end)
   }, [editor, terminal, ghost])
-  const hasHistory = !!(chat?.messages.length || chat?.pendingText)
+  const { rows } = useMemo(() => chatRows(chat ?? { messages: [] }),
+    [chat?.messages, chat?.activity, chat?.requests])
+  const hasHistory = !!(chat?.messages.length || chat?.pendingText || (rows.length && chat?.state !== 'starting'))
   useLayoutEffect(() => {
     const el = history.current
     if (!el || !positionKey || !hasHistory) return
     restorePosition(positionKey, el, pendingKey)
   }, [positionKey, pendingKey, terminal, hasHistory])
+  const requestKeys = rows.flatMap(row => 'card' in row ? [row.key] : []).join(',')
+  const [offscreen, setOffscreen] = useState<HTMLElement>()
   useLayoutEffect(() => {
-    if (!showSent.current) return
+    const root = history.current
+    setOffscreen(undefined)
+    if (!root || !requestKeys) return
+    const requests = [...root.querySelectorAll<HTMLElement>('.agent-request')]
+    const hidden = new Set<HTMLElement>()
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) hidden.delete(entry.target as HTMLElement)
+        else hidden.add(entry.target as HTMLElement)
+      }
+      setOffscreen(requests.find(item => hidden.has(item)))
+    }, { root })
+    for (const item of requests) observer.observe(item)
+    return () => observer.disconnect()
+  }, [requestKeys, positionKey, terminal])
+  useLayoutEffect(() => {
+    if (!showSent.current && !followActivity.current) return
+    const follow = followActivity.current
+    followActivity.current = false
     showSent.current = false
     const el = history.current
-    if (el && chat?.pendingText) el.scrollTop = el.scrollHeight
+    if (el && (follow || chat?.pendingText)) el.scrollTop = el.scrollHeight
   }, [chat])
   function request(c: ChatSnapshot): ChatEdit {
     return { ...view, editor: c.editor, conversation: c.conversation, lease: c.lease! }
@@ -458,9 +552,6 @@ export function QuickChat({
   }
 
   if (terminal) return null
-  const state = chat?.state ?? 'starting'
-  const covered = state === 'waiting' && chat?.requests?.some(r => r.own && r.blocking)
-  const blocked = (state === 'waiting' && !covered) || state === 'unavailable' || chat?.historyError || chat?.deliveryUncertain
   return (
     <section className="quick-chat" data-pane-id={paneId}>
       <div
@@ -473,35 +564,15 @@ export function QuickChat({
         }}
       >
         <div className="chat-column">
-          {chat?.messages.map((message, index) => {
-            const key = itemKey(message)
-            return message.role === 'user' ? (
-              <div className="quick-user" key={key ?? index} data-chat-item={key}>
-                {message.text}
-              </div>
-            ) : (
-              <Answer key={key ?? index} message={message} name={label} />
-            )
-          })}
+          <ChatRows rows={rows} label={label} active={active} act={act} />
           {chat?.pendingText && <div className="quick-user pending">{chat.pendingText}</div>}
-          {((status[state] && !covered) || blocked) && (
-            <div role="status" className={'quick-status ' + state}>
-              {chat?.deliveryUncertain
-                ? '전송을 확인하지 못했어요. 다시 보내기 전에 터미널을 확인해 주세요.'
-                : chat?.historyError ? 'Codex 이력을 불러오지 못했어요.' : status[state]}
-              {blocked && (
-                <button type="button" onClick={reveal}>
-                  {quick.isWindow ? '본창 열기' : '터미널 열기'} <Icon name="expand" size={14} />
-                </button>
-              )}
-            </div>
-          )}
+          <ChatStatus chat={chat} rows={rows} session={session} reveal={reveal} />
         </div>
       </div>
-      {!!chat?.requests?.length && <div className="agent-requests" role="region" aria-label="대기 중인 요청">
-        {chat.requests.map(card => <AgentRequest key={card.ref} card={card} active={active}
-          respond={answer => act(card.ref, answer)} reveal={() => void act(card.ref)} />)}
-      </div>}
+      {offscreen && <button type="button" className="chat-request-jump" onClick={() =>
+        offscreen.scrollIntoView({ block: 'start' })}>
+        {offscreen.classList.contains('chat-question') ? '답변할 질문 보기' : '대기 중인 요청 보기'}
+      </button>}
       {requestError && <p className="quick-error" role="alert">{requestError}
         <button type="button" onClick={() => setRequestError('')}>닫기</button>
       </p>}

@@ -79,7 +79,8 @@ function fixture(t) {
   const warnings = []
   t.mock.method(console, 'log', line => output.push(line))
   t.mock.method(console, 'error', line => warnings.push(line))
-  const keys = ['MUNNI_SESSION_ID', 'MUNNI_PANE_ID', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID', 'MUNNI_CODEX_GROUP']
+  // managedFixture opts in explicitly. A parent Munni window can export this flag.
+  const keys = ['MUNNI_SESSION_ID', 'MUNNI_PANE_ID', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID', 'MUNNI_CODEX_GROUP', 'MUNNI_CODEX_MANAGED']
   const original = { ...process.env }
   for (const key of keys) delete process.env[key]
   t.after(() => {
@@ -4428,6 +4429,32 @@ test('u-boundary: worker reports enter only the owner conversation through the s
   assert.deepEqual(shells.flatMap(s => s.writes), ['\x1b[<35;1;2M'])
 })
 
+test('inline chat: only the owner sees the named child completion, independently of reports and live tabs', async t => {
+  const { a, b, desktop, events } = await boundary(t)
+  const read = member => desktop.request('chat.read', { ...member.source, main: true })
+  const taskId = a.worker.source.taskId
+  const task = await request('task.get', { taskId })
+  await cliRequest('plan.report', { ...a.worker.source, key: 'progress', text: '작업 완료 여부를 확인 중' })
+  assert.equal((await read(a.main)).activity, undefined)
+  const start = events.length
+  const done = await request('task.update', { taskId, revision: task.revision, patch: { status: 'completed' } })
+  const snapshot = await read(a.main)
+  assert.equal(snapshot.activity.length, 1)
+  assert.equal(snapshot.activity[0].kind, 'completed')
+  assert.equal(snapshot.activity[0].title, task.title)
+  assert.equal(snapshot.activity[0].at, done.updatedAt)
+  assert.doesNotMatch(JSON.stringify(snapshot), /작업 완료 여부를 확인 중/)
+  assert.ok(events.slice(start).some(e => e.event === 'quick.changed' && e.sessionId === a.main.sessionId))
+  assert.equal((await read(b.main)).activity, undefined)
+  assert.equal((await read(a.worker)).activity, undefined)
+  await a.worker.close()
+  assert.deepEqual((await read(a.main)).activity, snapshot.activity)
+  const edit = await request('task.update', { taskId, patch: { description: '설명 수정' } })
+  assert.deepEqual((await read(a.main)).activity, snapshot.activity)
+  await request('task.update', { taskId, revision: edit.revision, patch: { status: 'in_progress' } })
+  assert.equal((await read(a.main)).activity, undefined)
+})
+
 test('u-boundary: worker questions and approval decisions return to the requesting thread from main chat', async t => {
   const { a, b, desktop } = await boundary(t)
   const { CodexLive } = require('../dist/runtime/runtime/codex-live')
@@ -4455,7 +4482,106 @@ test('u-boundary: worker questions and approval decisions return to the requesti
     [a.worker.threadId, 2, { decision: 'decline' }],
   ])
   assert.deepEqual((await chat(a.main)).requests, [])
+  const [answered] = (await chat(a.main)).activity
+  assert.deepEqual(answered.titles, ['대상?'])
+  assert.equal(answered.name, question.name)
+  assert.equal(answered.own, false)
+  assert.equal((await chat(b.main)).activity, undefined)
   assert.equal((await chat(b.main)).requests.length, 2)
+  assert.deepEqual(a.worker.shell.writes, [])
+})
+
+test('standalone MCP approval and terminal-only async question keep the worker waiting independently', async t => {
+  const { a, b, desktop } = await boundary(t)
+  const state = async member => (await desktop.request('layout.snapshot', {})).sessions.find(s => s.id === member.sessionId)
+  const cards = async () => (await desktop.request('chat.read', { ...a.main.source, main: true })).requests
+  a.worker.event('mcpServer/elicitation/request', { turnId: null, mode: 'form', serverName: 'local',
+    message: '확인', requestedSchema: { type: 'object', properties: {} } }, 70)
+  assert.deepEqual((await cards()).map(r => r.kind), ['confirmation'])
+  assert.equal((await state(a.worker)).agentWait?.kind, 'permission')
+  assert.equal((await state(b.worker)).agentWait, undefined)
+  a.worker.turn('inProgress')
+  a.worker.event('item/tool/requestUserInput', { turnId: 'shared', itemId: 'q', isBlocking: false,
+    questions: [{ id: 'q', question: 'terminal-only title', isSecret: true }] }, 71)
+  assert.deepEqual((await cards()).map(r => r.kind), ['confirmation', 'terminal'])
+  a.worker.event('serverRequest/resolved', { requestId: 70 })
+  const pending = await state(a.worker)
+  assert.equal(pending.agentWait?.kind, 'question')
+  assert.equal(pending.agentState, 'running')
+  assert.doesNotMatch(JSON.stringify([pending.agentWait, await cards()]), /terminal-only title/)
+  a.worker.event('serverRequest/resolved', { requestId: 71 })
+  assert.equal((await state(a.worker)).agentWait, undefined)
+  assert.equal((await state(a.worker)).agentState, 'running')
+})
+
+test('main can answer a waiting worker while a separate command approval stays open on that thread', async t => {
+  const { a, b, desktop, calls } = await boundary(t)
+  const { CodexLive } = require('../dist/runtime/runtime/codex-live')
+  const approvals = []
+  t.mock.method(CodexLive.prototype, 'respond', (event, value) => approvals.push([event.params.threadId, event.id, value]))
+  const read = member => desktop.request('chat.read', { ...member.source, main: true })
+  const { sessionId, threadId, source: { taskId } } = a.worker
+  const state = async () => (await desktop.request('layout.snapshot', {})).sessions.find(s => s.id === sessionId)
+  const ask = id => a.worker.event('item/completed', { turnId: 'shared', item: {
+    type: 'agentMessage', id, delivery: 'async', text: '', questions: [{ title: '색상?', options: ['민트', '보라'] }],
+  } })
+  a.worker.turn('inProgress')
+  ask('color')
+  assert.equal((await state()).agentWait.kind, 'question')
+  const note = await request('work.add', { taskId, sessionId, kind: 'question', summary: '색상 대기' })
+  assert.equal((await read(a.worker)).state, 'waiting')
+  const { conversation, requests: [question] } = await read(a.main)
+  const reply = (ref, answer) => desktop.request('chat.respond', {
+    ...a.main.source, main: true, conversation, ref, answer,
+  })
+  const color = { answers: ['보라'] }
+  const steers = () => calls.filter(c => c.method === 'turn/steer')
+  await desktop.request('session.attach', { sessionId })
+  await desktop.request('session.composition', { sessionId, active: true })
+  await assert.rejects(reply(question.ref, color))
+  assert.equal(steers().length, 0)
+  await desktop.request('session.composition', { sessionId, active: false })
+  await reply(question.ref, color)
+  await assert.rejects(reply(question.ref, color))
+  await request('work.add', { taskId, kind: 'resolution', resolves: note.seq, summary: '보라' })
+  assert.equal((await state()).agentState, 'running')
+  assert.equal((await state()).agentWait, undefined)
+
+  for (const first of ['question', 'approval']) {
+    ask(first)
+    const id = first === 'question' ? 31 : 32
+    a.worker.event('item/commandExecution/requestApproval', { itemId: 'cmd-' + id, turnId: 'shared', command: 'pwd' }, id)
+    const cards = (await read(a.main)).requests
+    assert.deepEqual(cards.map(r => r.kind), ['async', 'command'])
+    assert.deepEqual((await read(b.main)).requests, [])
+    const [q, cmd] = cards
+    assert.equal(q.paneId, cmd.paneId)
+    const approve = async () => {
+      await reply(cmd.ref, { decision: 'accept' })
+      a.worker.event('serverRequest/resolved', { requestId: id })
+    }
+    if (first === 'question') {
+      await reply(q.ref, color)
+      assert.equal(approvals.length, 0)
+      assert.deepEqual((await read(a.main)).requests.map(r => r.ref), [cmd.ref])
+      assert.equal((await state()).agentState, 'waiting')
+      await approve()
+    } else {
+      await approve()
+      assert.deepEqual((await read(a.main)).requests.map(r => r.ref), [q.ref])
+      assert.equal((await state()).agentWait.kind, 'question')
+      await reply(q.ref, color)
+    }
+    assert.deepEqual((await read(a.main)).requests, [])
+    assert.equal((await state()).agentState, 'running')
+    assert.equal((await state()).agentWait, undefined)
+  }
+  assert.deepEqual(approvals, [31, 32].map(id => [threadId, id, { decision: 'accept' }]))
+  assert.deepEqual(steers().map(({ params }) => {
+    assert.equal(params.threadId, threadId)
+    assert.equal(params.expectedTurnId, 'shared')
+    return JSON.parse(params.input[0].text.split('\n')[1])[0]
+  }), ['color', 'question', 'approval'].map(questionItemId => ({ answer: '보라', question: '색상?', questionItemId })))
   assert.deepEqual(a.worker.shell.writes, [])
 })
 

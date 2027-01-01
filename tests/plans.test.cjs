@@ -103,6 +103,28 @@ test('unsupported fields and attempts to inject completed work fail without pers
   assert.equal(plans.show(id).prs[0].commits.length, 2)
 })
 
+test('a Task completion keeps its time on edits and reloads until it is reopened', t => {
+  const { id, tasks, file } = fixture(t)
+  let now = 1000
+  t.mock.method(Date, 'now', () => now)
+  const done = tasks.update(id, { status: 'completed' }, tasks.get(id).revision)
+  assert.equal(done.completedAt, 1000)
+  now = 2000
+  const restored = new TaskStore(file)
+  const changed = restored.update(id, { title: 'new', status: 'completed' }, done.revision)
+  assert.equal(changed.completedAt, 1000)
+  assert.equal(changed.updatedAt, 2000)
+  const legacy = JSON.parse(readFileSync(file, 'utf8'))
+  delete legacy[0].completedAt
+  writeFileSync(file, JSON.stringify(legacy))
+  const old = new TaskStore(file)
+  now = 3000
+  assert.equal(old.update(id, { description: 'edited' }).completedAt, 2000)
+  const reopened = old.update(id, { status: 'in_progress' }, old.get(id).revision)
+  assert.equal(reopened.completedAt, undefined)
+  assert.equal(old.update(id, { status: 'completed' }, reopened.revision).completedAt, 3000)
+})
+
 test('Task status requires a matching revision, including after legacy restore and reload', t => {
   const { id, file } = fixture(t)
   const data = JSON.parse(readFileSync(file, 'utf8'))

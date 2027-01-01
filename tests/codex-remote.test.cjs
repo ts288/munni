@@ -54,6 +54,9 @@ test('u-remote: a shared App Server delivers approvals, worker instructions and 
   let skills
   let calls = 0
   let shell
+  let receivedAnswer = false
+  let workerStep = 0
+  let workerOutput
   provider = createServer(async (req, res) => {
     if (!req.url.endsWith('/responses')) return res.writeHead(404).end()
     let body = ''
@@ -63,12 +66,29 @@ test('u-remote: a shared App Server delivers approvals, worker instructions and 
     if (tool) shell = tool.output
     const main = tools?.some(item => item.name === 'exec_command')
     if (main) skills ??= JSON.stringify(input).split('You are running in a verified Munni terminal.').length - 1
-    const step = main && !JSON.stringify(input).includes('worker probe') && !input.some(item => item.call_id === 'call2') ? tool ? 2 : 1 : 3
+    const isWorker = JSON.stringify(input).includes('worker probe')
+    const step = main && !isWorker && !input.some(item => item.call_id === 'call2') ? tool ? 2 : 1 : 3
     const response = { id: 'r' + ++calls, status: 'in_progress', output: [] }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     const send = data => res.write('data: ' + JSON.stringify(data) + '\n\n')
     send({ type: 'response.created', response })
-    if (step <= 2) {
+    if (isWorker && tools?.length !== 0) {
+      receivedAnswer ||= input.some(item => item.role === 'user' &&
+        JSON.stringify(item).includes('send_user_message_question_reply') && JSON.stringify(item).includes('보라'))
+      const result = input.find(item => item.type === 'function_call_output' && item.call_id === 'worker-call-1')
+      if (result) workerOutput = result.output
+      const index = workerStep++
+      const item = [
+        { name: 'request_user_input_async',
+          arguments: JSON.stringify({ questions: [{ title: '색상?', options: ['민트', '보라'] }] }) },
+        { name: 'exec_command', arguments: JSON.stringify({ cmd: 'echo munni-remote-probe',
+          sandbox_permissions: 'require_escalated', justification: 'Allow munni-remote-probe?' }) },
+      ][index]
+      if (item) {
+        send({ type: 'response.output_item.done', output_index: 0,
+          item: { type: 'function_call', id: 'worker-fc-' + index, call_id: 'worker-call-' + index, ...item } })
+      }
+    } else if (step <= 2) {
       const args = step === 1
         ? { cmd: 'printf "%s/%s/%s" "$MUNNI_SESSION_ID" "$MUNNI_PANE_ID" "$CODEX_THREAD_ID"' }
         : { cmd: 'echo munni-remote-probe', sandbox_permissions: 'require_escalated', justification: 'Allow munni-remote-probe?' }
@@ -154,9 +174,15 @@ test('u-remote: a shared App Server delivers approvals, worker instructions and 
   const worker = runtime.join('w', member)
   assert.equal(await worker.ready, remote)
   const workerParams = codexThreadParams({ cwd, mode: 'start', sessionId: 'w', paneId: 'wp', roots: [],
-    model: 'gpt-5.4', effort: 'medium', approval: 'on-request', sandbox: 'workspace-write' }, 'tab', 'child')
+    model: 'gpt-6.3-astra', effort: 'high', approval: 'on-request', sandbox: 'workspace-write' }, 'tab', 'child')
   const workerEvents = []
-  runtime.subscribe(worker, event => workerEvents.push(event))
+  const { CodexRequests } = require('../dist/runtime/server/codex-requests')
+  const requests = new CodexRequests(runtime, (viewer, owner) =>
+    viewer === member && owner === worker ? { name: 'worker', paneId: 'wp' } : undefined, () => {}, () => true)
+  runtime.subscribe(worker, event => {
+    workerEvents.push(event)
+    requests.receive(worker, event)
+  })
   await runtime.openThread(worker, 'thread/start', workerParams)
   await injectContext(runtime, worker, skillCatalog())
   assert.notEqual(worker.threadId, member.threadId)
@@ -170,7 +196,22 @@ test('u-remote: a shared App Server delivers approvals, worker instructions and 
   routing.bindWorker(worker, 'child', id)
   const task = 'Munni 구현 위임 · worker probe'
   const assigned = await routing.deliver(plan, 'child', worker, task, () => {})
+  const cards = () => requests.list(member)
+  await waitFor(() => cards().length === 2, 'worker question and approval')
+  const question = cards().find(card => card.kind === 'async')
+  const command = cards().find(card => card.kind === 'command')
+  assert.equal(question.questions[0].title, '색상?')
+  assert.equal(command.paneId, question.paneId)
+  assert.match(command.details[0], /^(?:\/bin\/(?:ba|z)?sh -lc 'echo munni-remote-probe'|echo munni-remote-probe)$/)
+  await requests.respond(member, question.ref, { answers: ['보라'] })
+  assert.deepEqual(cards().map(card => card.ref), [command.ref])
+  assert.equal(workerOutput, undefined)
+  await requests.respond(member, command.ref, { decision: 'accept' })
   await waitFor(() => workerEvents.some(e => e.method === 'turn/completed'), 'worker dispatch completed')
+  assert.ok(receivedAnswer, 'the worker received the answer')
+  assert.match(workerOutput, /munni-remote-probe/)
+  assert.deepEqual(cards(), [])
+  console.log('worker received the answer and the separately approved command output')
   assert.equal((await routing.history(worker, text => text === task)).received, assigned)
   const store = new InboxStore(join(root, 'inbox.json'))
   const reports = new WorkerReports(store, sessions, routing)

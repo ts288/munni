@@ -10,7 +10,9 @@ import type { PlanStore } from './plan-store'
 import type { TaskStore } from './task-store'
 import type { SessionManager } from './session-manager'
 import { withLocalDev } from '../runtime/dev-link'
-import { unfinishedImplementation } from '../shared/work'
+import { unfinishedImplementation, type WorkNode } from '../shared/work'
+import type { WorkerCompletion } from '../shared/quick'
+import { taskLabel } from '../shared/layout'
 
 function current({ taskId, planId, revision }: PlanTarget, plans: PlanStore) {
   const plan = plans.show(taskId)
@@ -38,12 +40,17 @@ function deliveryId(plan: Plan, target: string) {
 export class PlanRouting {
   private readonly owners = new WeakMap<CodexSession, WorkerOwner>()
   private readonly deliveries = new Map<string, Delivery>()
+  private readonly completions = new Map<string, { ref: string; rows: WorkerCompletion[] }>()
 
   constructor(private plans: PlanStore, private work: WorkStore, private sessions: SessionManager,
     private agents: AgentLinks, readonly codex: CodexRuntime) {}
 
   author(plan: Plan) {
-    const root = this.work.show(plan.taskId).nodes.find(n => n.id === plan.taskId)
+    return this.resolveAuthor(plan, this.work.show(plan.taskId).nodes)
+  }
+
+  private resolveAuthor(plan: Plan, nodes: WorkNode[]) {
+    const root = nodes.find(n => n.id === plan.taskId)
     if (!root || root.parentTaskId || (root.ownPlan && (root.ownPlan.id !== plan.id ||
         root.ownPlan.revision !== plan.revision))) throw new Error('Check the current root plan.')
     const receipt = root.implementation
@@ -53,6 +60,40 @@ export class PlanRouting {
       throw new Error('The implementation recipient differs from the plan author.')
     const ref = root.mainRef ?? valid?.conversationRef
     return { ref, sessionId: ref ? undefined : valid?.sessionId, delivered: !!valid }
+  }
+
+  invalidateCompletions() {
+    this.completions.clear()
+  }
+
+  // A report can be a scope check or a blocker. Only verified child Task
+  // status is completion evidence, including after the worker tab has closed.
+  completedWorkers(main: CodexSession, taskId?: string | null): WorkerCompletion[] {
+    if (!taskId || !main.threadId) return []
+    try {
+      if (this.member(main.sessionId, taskId) !== main) return []
+      let saved = this.completions.get(taskId)
+      if (!saved) {
+        const plan = this.plans.show(taskId)
+        saved = { ref: '', rows: [] }
+        if (plan?.status === 'confirmed' && plan.workers.length) {
+          const { nodes } = this.work.show(taskId)
+          const { ref } = this.resolveAuthor(plan, nodes)
+          if (ref) {
+            saved.ref = ref
+            for (const node of nodes) {
+              if (node.parentTaskId !== taskId || !node.worker || node.status !== 'completed') continue
+              saved.rows.push({ kind: 'completed', key: node.id, at: node.completedAt ?? node.updatedAt,
+                name: node.tabName ?? '작업자', title: taskLabel(node.title) })
+            }
+          }
+        }
+        this.completions.set(taskId, saved)
+      }
+      const ref = createHash('sha256').update('codex/' + main.threadId).digest('hex')
+      if (ref === saved.ref) return saved.rows
+    } catch { /* An unavailable plan must not break or expose the chat. */ }
+    return []
   }
 
   member(sessionId: string, taskId: string) {

@@ -79,6 +79,11 @@ export function projectTurns(data: Turn[]) {
     }
     if (counts.size)
       (group.find((m) => m.role === 'assistant') ?? answer).logs = Array.from(counts, ([k, v]) => k + ' ' + v + '건')
+    // Timing is for placing local chat activity, never part of the answer version.
+    for (const message of group) {
+      const time = message.final ? turn.completedAt ?? turn.startedAt : turn.startedAt
+      if (time && Number.isFinite(time)) message.at = time * 1000
+    }
     messages.push(...group)
   }
   const visible = recent(messages)
@@ -215,6 +220,8 @@ export class LiveHistory {
       } else if (turn.status === 'inProgress' && page.status !== 'inProgress') {
         turn.status = page.status
       }
+      turn.startedAt ??= page.startedAt
+      turn.completedAt ??= page.completedAt
       this.merge(turn, page.items, 'page')
     }
     this.turns.length = Math.min(this.turns.length, 120)
@@ -237,7 +244,8 @@ export class LiveHistory {
     if (update) {
       if (turn.status === 'inProgress') {
         turn.status = update.status
-        turn.startedAt = update.startedAt
+        turn.startedAt = update.startedAt ?? turn.startedAt
+        turn.completedAt = update.completedAt
       }
       this.merge(turn, update.items ?? [], method === 'turn/completed' ? 'completed' : 'started')
     } else if (delta) {

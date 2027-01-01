@@ -9,6 +9,61 @@ const { InboxStore } = require('../dist/runtime/server/inbox-store')
 const { WorkerReports } = require('../dist/runtime/server/worker-reports')
 const { PlanRouting } = require('../dist/runtime/server/plan-review')
 
+test('inline chat: show only the active plan author’s verified child completions in the chat timeline', async t => {
+  const { createHash } = require('node:crypto')
+  const { QuickChat } = require('../dist/runtime/server/quick-chat')
+  const { chatRows } = require('../dist/runtime/shared/chat-rows')
+  const plan = { id: 'p', taskId: 'root', status: 'confirmed', revision: 2, workers: [{ taskId: 'child' }] }
+  const author = { sessionId: 'main', threadId: 'owner', groupId: 'A', generation: 1 }
+  const other = { sessionId: 'peer', threadId: 'another', groupId: 'B', generation: 2 }
+  const mainRef = createHash('sha256').update('codex/owner').digest('hex')
+  const child = { id: 'child', title: '선택한 폴더 연결', tabName: '03 · 세션 연결', worker: plan.workers[0],
+    parentTaskId: 'root', updatedAt: 2500, status: 'in_progress' }
+  const root = { id: 'root', mainRef }
+  const work = { show: () => ({ nodes: [root, child, { ...child, id: 'other', worker: undefined, status: 'completed' }] }) }
+  const sessions = {
+    info: () => ({ taskId: 'root', processStatus: 'running' }),
+    managedCodex: () => true, codexSuspended: () => false, foreground: () => 'codex',
+    quickStart() {}, quickState: () => 'done',
+  }
+  const codex = {
+    session: id => id === author.sessionId ? author : other,
+    owner: id => id === author.threadId ? author : other,
+    subscribe: () => () => {},
+    request: async () => ({ data: [{ id: 'turn', status: 'completed', startedAt: 1, completedAt: 3, items: [
+      { type: 'userMessage', id: 'start', content: [{ type: 'text', text: '시작' }] },
+      { type: 'agentMessage', id: 'end', phase: 'final_answer', text: '검증 결과' },
+    ] }] }),
+  }
+  const agents = { caller: id => ({ provider: 'codex', conversationId: codex.session(id).threadId }) }
+  const routing = new PlanRouting({ show: () => plan }, work, sessions, agents, codex)
+  const pane = { sessionId: 'main', tabId: 'tab', paneId: 'pane' }
+  const chat = new QuickChat(sessions, { current: () => pane }, agents, () => {}, codex, undefined,
+    (member, taskId) => routing.completedWorkers(member, taskId))
+  t.after(() => chat.dispose())
+  const show = () => chat.show(pane, true)
+  show()
+  await new Promise(setImmediate)
+  const initial = show()
+  assert.equal(initial.activity, undefined)
+  child.status = 'completed'
+  routing.invalidateCompletions()
+  const result = show()
+  assert.deepEqual(result.activity, [{ kind: 'completed', key: 'child', name: child.tabName, title: child.title, at: 2500 }])
+  assert.deepEqual(chatRows(result).rows.map(r => r.kind), ['message', 'completed', 'message'])
+  assert.deepEqual(result.messages, initial.messages)
+  assert.deepEqual(result.complete, initial.complete)
+  assert.deepEqual(routing.completedWorkers(other, 'root'), [])
+  assert.deepEqual(routing.completedWorkers(author, 'another'), [])
+  root.mainRef = undefined
+  routing.invalidateCompletions()
+  assert.equal(show().activity, undefined)
+  root.mainRef = mainRef
+  child.status = 'in_progress'
+  routing.invalidateCompletions()
+  assert.equal(show().activity, undefined)
+})
+
 test('u-report: App Server delivery, offline recovery, reconnect, keyed retries and control boundaries', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'munni-inbox-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))

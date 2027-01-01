@@ -12,6 +12,7 @@ export interface Task {
   workingDirectory: string | null
   createdAt: number
   updatedAt: number
+  completedAt?: number
 }
 
 export type TaskPatch = Partial<Pick<Task, 'title' | 'description' | 'status' | 'workingDirectory' | 'parentTaskId'>>
@@ -45,7 +46,7 @@ export interface TerminalSession {
   agent?: 'codex' | 'claude'
   agentState?: AgentState
   agentVersion?: number
-  agentWait?: { kind: WaitKind; since: number }
+  agentWait?: { kind: WaitKind; since: number; running?: true; previousTurn?: true }
   agentCwd?: string
   conversationRef?: string
   initialCwd: string

@@ -384,13 +384,13 @@ async function test() {
   const cards = [
     { ref: 'approval', name: 'API', paneId: peer.paneId, kind: 'command', details: ['pwd'],
       blocking: true, own: false, decisions: ['accept', 'decline'] },
-    { ref: 'input', name: 'UI', paneId: peer.paneId, kind: 'questions', details: [], blocking: false,
+    { ref: 'input', name: 'API', paneId: peer.paneId, kind: 'async', details: [], blocking: false,
       own: false, questions: [{ title: '위치', options: [{ label: '왼쪽' }, { label: '오른쪽' }], free: false },
         { title: '의견', options: [], free: true }] },
   ]
   QuickChat.prototype.show = function (...args) {
     const source = show.apply(this, args)
-    return source.threadId === longChat.conversationId ? { ...source, requests: cards } : source
+    return source.threadId === longChat.conversationId ? { ...source, state: 'done', requests: cards } : source
   }
   QuickChat.prototype.respond = async function (input) {
     responses.push(input)
@@ -401,7 +401,17 @@ async function test() {
     const mainDraft = await read(draft + '.value')
     web.send('quick:changed', pane.sessionId)
     await until('document.querySelectorAll(".agent-request").length === 2')
+    assert.equal(await read('!!document.querySelector(".quick-status.done")'), false)
+    assert.equal(await read('document.querySelectorAll(".quick-history .chat-column .chat-question").length'), 1)
+    assert.equal(await read('document.querySelectorAll(".quick-history .chat-column .agent-request").length'), 2)
+    assert.equal(await read('!!document.querySelector(".agent-requests")'), false)
+    assert.match(await read('document.querySelector(".chat-question").innerText'), /API/)
+    assert.match(await read('document.querySelector(".chat-approval").innerText'), /API 에이전트에서 요청[\s\S]*pwd/)
+    assert.ok(await read('!!document.querySelector(".quick-history .chat-approval [data-decision=decline]")'))
     assert.ok(Math.abs(await position() - before) < 1)
+    await until('document.querySelector(".chat-request-jump")?.textContent.includes("대기 중인 요청")')
+    await click('.chat-request-jump')
+    await until('(() => { const item = document.querySelector(".chat-approval").getBoundingClientRect(); const log = document.querySelector(".quick-history").getBoundingClientRect(); return item.top >= log.top - 1 && item.top < log.bottom })()')
     await read('document.querySelector(".agent-request input").focus()')
     key('Down')
     await until('document.querySelectorAll(".agent-request input")[1].checked')
@@ -412,14 +422,21 @@ async function test() {
     await until('!!document.querySelector(".agent-request[aria-busy=true]")')
     assert.equal(await read('document.querySelector("[data-decision=decline]").disabled'), false)
     await capture('worker-questions')
+    // Return to the original paragraph while the reply is pending. Removing
+    // the form must not take a reader back to the end of the conversation.
+    await scrollTo('log.scrollTop + ' + await position() + ' - (' + before + ')')
+    assert.ok(Math.abs(await position() - before) < 1)
     pending.resolve()
     await until('document.querySelectorAll(".agent-request").length === 1')
     assert.equal(responses.length, 1)
     assert.deepEqual(responses[0].answer, { answers: ['오른쪽', '화면 유지'] })
     assert.equal(responses[0].editor, undefined)
-    cards.length = 0
-    web.send('quick:changed', pane.sessionId)
+    assert.equal(responses[0].ref, 'input')
+    await click('[data-decision=decline]')
     await until('!document.querySelector(".agent-request")')
+    await until('!!document.querySelector(".quick-status.done")')
+    assert.equal(responses[1].ref, 'approval')
+    assert.deepEqual(responses[1].answer, { decision: 'decline' })
     assert.equal(await read(draft + '.value'), mainDraft)
     assert.ok(Math.abs(await position() - before) < 1)
   } finally {

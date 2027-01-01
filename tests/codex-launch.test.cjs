@@ -64,10 +64,11 @@ for (const name of ['zsh', 'bash']) {
     skip: !existsSync(shell), timeout: 10000,
   }, async t => {
     const { home, cli } = fixture(t)
-    const original = { SHELL: process.env.SHELL, HOME: process.env.HOME, PATH: process.env.PATH, ZDOTDIR: process.env.ZDOTDIR }
+    const original = { SHELL: process.env.SHELL, HOME: process.env.HOME, PATH: process.env.PATH, ZDOTDIR: process.env.ZDOTDIR,
+      MUNNI_CODEX_MANAGED: process.env.MUNNI_CODEX_MANAGED }
     const dot = join(home, 'my config')
     mkdirSync(dot)
-    Object.assign(process.env, { SHELL: shell, HOME: home, PATH: '/usr/bin:/bin', ZDOTDIR: dot })
+    Object.assign(process.env, { SHELL: shell, HOME: home, PATH: '/usr/bin:/bin', ZDOTDIR: dot, MUNNI_CODEX_MANAGED: '0' })
     t.after(() => {
       for (const [key, value] of Object.entries(original)) {
         if (value === undefined) delete process.env[key]
