@@ -154,6 +154,7 @@ export async function launchCodex(file: string, args: string[]) {
     env, encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
   })
   if (!parsed || version?.status !== 0 || version.stdout.trim() !== 'codex-cli 0.180.0') {
+    if (purpose === 'worker') throw new Error('Tree workers require the managed Codex App Server launcher.')
     if (process.execve) process.execve(executable, [executable, '--no-daemon', ...args], env as Record<string, string>)
     return run(executable, ['--no-daemon', ...args], env)
   }

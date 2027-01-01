@@ -15,7 +15,7 @@ import type { WorkerChoices } from '../runtime/worker-choices'
 
 type WorkerRequest = Extract<Request, { method: 'plan.launch' | 'plan.dispatch' }>
 type Services = {
-  layout: Layout; agents: AgentLinks; sessions: SessionManager; routing?: PlanRouting
+  layout: Layout; agents: AgentLinks; sessions: SessionManager; routing: PlanRouting
   tasks: TaskStore; plans: PlanStore; choices: WorkerChoices
 }
 type Reservation = {
@@ -50,13 +50,13 @@ function parent(plan: Plan, link: PaneLink, { layout, agents, sessions, routing 
   layout.checkLink(link, plan.taskId)
   agents.caller(link.sessionId, link, plan.taskId)
   if (sessions.info(link.sessionId).taskId !== plan.taskId) throw new Error('Launch from the parent Task terminal')
-  if (routing) {
-    const author = routing.author(plan)
-    if (!author.ref && !author.sessionId && sessions.list().filter(s =>
-        s.taskId === plan.taskId && sessions.foreground(s.id)).length > 1)
-      throw new Error('Select the original main terminal in Tree before launching workers.')
-    return routing.main(plan, link.sessionId)
-  }
+  const author = routing.author(plan)
+  if (!author.ref && !author.sessionId && sessions.list().filter(s =>
+      s.taskId === plan.taskId && sessions.foreground(s.id)).length > 1)
+    throw new Error('Select the original main terminal in Tree before launching workers.')
+  const main = routing.main(plan, link.sessionId, author)
+  if (!main) throw new Error('Tree 작업자에게 위임하려면 Munni에서 관리하는 Codex App Server로 메인 대화를 열어 주세요.')
+  return main
 }
 
 // Called by codex.launch before joining the parent's server. The launcher
@@ -74,6 +74,17 @@ export function workerOwner(services: Services, workerId: string, sessionId: str
   return slot.main
 }
 
+// Pin the actual thread before the first dispatch. A worker can be restored
+// into a different PTY while the main and its App Server are still running.
+export function bindWorkerLaunch(sessions: SessionManager, workerId: string, worker: CodexSession) {
+  const slot = reservations.get(sessions)?.get(workerId)
+  if (!slot || slot.pane.sessionId !== worker.sessionId || !worker.threadId ||
+      slot.main.groupId !== worker.groupId || slot.main.generation !== worker.generation ||
+      (slot.threadId && slot.threadId !== worker.threadId))
+    throw new Error('The assigned worker conversation changed during launch.')
+  slot.threadId = worker.threadId
+}
+
 // Only for the failure of this fresh launch, before a thread has been bound.
 export function cancelWorkerLaunch({ sessions, layout, agents }: Services, workerId: string, sessionId: string) {
   const slots = reservations.get(sessions)
@@ -85,14 +96,22 @@ export function cancelWorkerLaunch({ sessions, layout, agents }: Services, worke
   layout.killSession(sessionId)
 }
 
-function route(request: WorkerRequest, services: Services, plan: Plan, main?: CodexSession) {
+function route(request: WorkerRequest, services: Services, plan: Plan, main: CodexSession) {
   const { layout, agents, sessions, tasks, choices, plans, routing } = services
   const { taskId, workerId, link, revision } = request.params
   const { cwd } = assignment(plan, workerId, tasks)
-  const live = sessions.list().filter(s => s.taskId === workerId && s.processStatus === 'running')
   const slots = reservations.get(sessions) ?? new Map<string, Reservation>()
   reservations.set(sessions, slots)
   const slot = slots.get(workerId)
+  const running = sessions.list().filter(s => s.processStatus === 'running')
+  // A restoring PTY has not published its Task yet. A second launch must
+  // wait for it, even when no launch reservation survived a server restart.
+  if (running.some(s => sessions.restoring(s.id)?.taskId === workerId))
+    throw new Error('Wait for the assigned worker conversation to reconnect.')
+  const live = running.filter(s => s.taskId === workerId)
+  const active = live.filter(s => sessions.managedCodex(s.id) || sessions.foreground(s.id) ||
+    (slot?.pane.sessionId === s.id && !slot.threadId))
+  if (active.length > 1) throw new Error('Check the competing worker terminals before dispatch.')
 
   function verifyWorker(id: string) {
     const session = sessions.info(id)
@@ -102,15 +121,10 @@ function route(request: WorkerRequest, services: Services, plan: Plan, main?: Co
     const directory = agent && agents.directory(id, agent)
     if (cwd && realpathSync(directory ?? session.initialCwd) !== realpathSync(cwd))
       throw new Error('이 에이전트의 작업 폴더가 배정된 worktree와 달라요.')
-    const worker = routing?.member(id, workerId)
-    if (!main && !worker && !sessions.managedCodex(id)) return
-    if (!main || !worker || worker.groupId !== main.groupId || worker.generation !== main.generation ||
-        worker.threadId === main.threadId || (slot && (slot.pane.sessionId !== id ||
-          (slot.threadId && slot.threadId !== worker.threadId))))
+    const worker = routing.member(id, workerId)
+    if (!worker || !routing.owns(main, worker) || slots.get(workerId) !== slot ||
+        (slot?.threadId && (slot.threadId !== worker.threadId || slot.main.threadId !== main.threadId)))
       throw new Error('Check the assigned worker conversation and execution group.')
-    if (slot) slot.threadId = worker.threadId
-    else if (agents.capture(id, workerId)?.agent.conversationId !== worker.threadId)
-      throw new Error('Verify the restored worker conversation first.')
     return worker
   }
 
@@ -118,34 +132,36 @@ function route(request: WorkerRequest, services: Services, plan: Plan, main?: Co
     const { sessionId } = request.params
     const worker = verifyWorker(sessionId)
     const prompt = workerPrompt(plan, workerId)
-    if (worker && routing) {
-      return routing.deliver(plan, workerId, worker, prompt, () => {
-        const latest = plans.show(taskId)
-        if (!latest || latest.status !== 'confirmed' || latest.id !== plan.id ||
-            contentRevision(latest) !== contentRevision(plan) || parent(latest, link, services) !== main ||
-            assignment(latest, workerId, tasks).cwd !== cwd || verifyWorker(sessionId) !== worker)
-          throw new Error('Check the current worker assignment.')
-      }).then(turnId => ({ sessionId, revision, turnId }))
-    }
-    sessions.sendReview(sessionId, workerId, prompt, 'worker')
-    return { sessionId, revision }
+    return routing.deliver(plan, workerId, worker, prompt, () => {
+      const latest = plans.show(taskId)
+      if (!latest || latest.status !== 'confirmed' || latest.id !== plan.id ||
+          contentRevision(latest) !== contentRevision(plan) || parent(latest, link, services) !== main ||
+          assignment(latest, workerId, tasks).cwd !== cwd || verifyWorker(sessionId) !== worker)
+        throw new Error('Check the current worker assignment.')
+    }).then(turnId => ({ sessionId, revision, turnId }))
   }
 
-  if (live.length) {
-    if (main && live.length === 1 && slot && slot.pane.sessionId === live[0].id &&
-        slot.planId === plan.id && slot.cwd === cwd && slot.pane.paneId === live[0].paneId) {
-      const pane = layout.current(live[0].id)
-      if (pane.tabId && (sessions.foreground(live[0].id) || slot.threadId)) verifyWorker(live[0].id)
-      else if (!pane.tabId || slot.main !== main || slot.content !== contentRevision(plan))
+  if (active.length) {
+    const session = active[0]
+    const { tabId } = layout.current(session.id)
+    if (!tabId) throw new Error('Reopen the assigned worker terminal.')
+    if (slot && !slot.threadId && slot.pane.sessionId === session.id) {
+      if (slot.main !== main || slot.content !== contentRevision(plan) || slot.planId !== plan.id ||
+          slot.cwd !== cwd || slot.pane.paneId !== session.paneId)
         throw new Error('Check the pending worker launch.')
-      return { ...slot.pane, tabId: pane.tabId, reused: true }
+      return { ...slot.pane, tabId, reused: true }
     }
-    throw new Error('Worker already has a running terminal: ' + live[0].id)
+    verifyWorker(session.id)
+    const pane = { sessionId: session.id, paneId: session.paneId, tabId, taskId: workerId, name: session.name }
+    // Never substitute the current Tree preferences for a restored launch.
+    if (!slot?.threadId) return { ...pane, reused: true, restored: true }
+    return { ...pane, model: slot.pane.model, effort: slot.pane.effort, reused: true }
   }
+  if (live.length) throw new Error('Worker already has a running terminal: ' + live[0].id)
   const profile = execution(workerProfile(plan, workerId, choices.read(taskId)).selected)
   const pane = layout.addPage(link.tabId, { cwd }, { taskId: workerId, execution: profile })
   const result = { ...pane, ...profile }
-  if (main) slots.set(workerId, { pane: result, main, link, planId: plan.id, content: contentRevision(plan), cwd })
+  slots.set(workerId, { pane: result, main, link, planId: plan.id, content: contentRevision(plan), cwd })
   return result
 }
 
@@ -160,14 +176,14 @@ export function launchWorker(request: WorkerRequest, services: Services) {
   agents.prune()
   const main = parent(plan, link, services)
   const { group } = assignment(plan, workerId, tasks)
-  if (!main || !group?.repository) return route(request, services, plan, main)
+  if (!group?.repository) return route(request, services, plan, main)
   // The worker marker alone does not establish ownership of the shared
   // integration checkout or the PR branch. Reuse the read-only group audit.
   const target = request.method === 'plan.dispatch' ? request.params.sessionId : undefined
-  const lease = target && services.routing?.member(target, workerId)
-  return groupGit(plan, group, 'status').then(status => {
+  const lease = target && services.routing.member(target, workerId)
+  return groupGit(plan, group, 'status').then(async status => {
     const latest = plans.show(taskId)
-    if (target && (!lease || services.routing?.member(target, workerId) !== lease))
+    if (target && (!lease || services.routing.member(target, workerId) !== lease))
       throw new Error('The worker conversation changed during checkout verification.')
     if (!status.prepared || !latest || latest.id !== plan.id || latest.revision !== revision ||
         latest.status !== 'confirmed' || parent(latest, link, services) !== main)

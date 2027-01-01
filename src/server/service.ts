@@ -8,7 +8,7 @@ import { CodexRuntime, type CodexSession } from './codex-runtime'
 import { CodexRequests } from './codex-requests'
 import { RequestStore } from './request-store'
 import { createServer, type Socket } from 'node:net'
-import { cancelWorkerLaunch, launchWorker, workerOwner } from './worker-launch'
+import { bindWorkerLaunch, cancelWorkerLaunch, launchWorker, workerOwner } from './worker-launch'
 import { constants, copyFileSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
@@ -25,9 +25,10 @@ import { conversationKey, ConversationStore } from '../runtime/conversation-stor
 import { saveLayout } from '../runtime/layout-store'
 import { PlanRouting, requestDevFix, requestReview, requestRevision, requestImplementation } from './plan-review'
 import { PlanStore } from './plan-store'
+import type { Plan } from '../shared/plan'
 import { SessionManager } from './session-manager'
 import { WorkStore } from './work-store'
-import { Inbox } from './inbox'
+import { WorkerReports } from './worker-reports'
 import { InboxStore } from './inbox-store'
 import { TaskStore } from './task-store'
 import { WorkerChoices } from '../runtime/worker-choices'
@@ -65,9 +66,9 @@ export function createTerminalServer(dataDirectory: string) {
   const clients = new Map<Socket, Set<string>>()
   const layoutViewers = new Set<Socket>()
   let stopping = false
-  let inbox: Inbox
+  let reports: WorkerReports
   const emit = (event: ServerEvent) => {
-    if (!stopping) inbox?.changed(event)
+    if (!stopping) reports?.changed(event)
     for (const [socket, attached] of clients) {
       if (!desktops.has(socket)) continue
       if (event.event === 'session.output' && !attached.has(event.sessionId)) continue
@@ -173,7 +174,7 @@ export function createTerminalServer(dataDirectory: string) {
     const agent = agents.caller(id)
     if (agent) quick.bind({ ...agent, paneId, sessionId: id, source: 'resume' })
   }, (id, submitted) => {
-    inbox.input(id)
+    reports.input(id)
     if (submitted) quick.input(id)
   }, paneId => {
     if (stopping) return
@@ -185,25 +186,14 @@ export function createTerminalServer(dataDirectory: string) {
     quick.remove(id)
     agents.prune()
     endRequest(id, true)
-  }, { hasParent: hasManagedParent, review: sendManagedReview })
-
-  function hasManagedParent(workerId: string): boolean {
-    const parent = tasks.get(workerId).parentTaskId
-    return !!parent && sessions.list().some(session => {
-      if (session.taskId !== parent || sessions.codexSuspended(session.id)) return false
-      const member = codex.session(session.id)
-      return member && codex.task(member) === parent
-    })
-  }
+  }, sendManagedReview)
 
   async function sendManagedReview(id: string, taskId: string, prompt: string) {
     const plan = plans.show(taskId)
     const member = plan && routing.main(plan, id)
     if (!member) throw new Error('Check the original plan conversation.')
-    const reply = await codex.request(member, 'turn/start', {
-      input: [{ type: 'text', text: prompt }],
-    }, AbortSignal.timeout(3500)) as { turn?: { id?: string } }
-    if (!reply?.turn?.id || routing.main(plan, id) !== member)
+    const turn = await routing.start(member, prompt)
+    if (!turn || routing.main(plan, id) !== member)
       throw new Error('Check delivery in the original conversation.')
   }
 
@@ -260,20 +250,17 @@ export function createTerminalServer(dataDirectory: string) {
   const routing = new PlanRouting(plans, work, sessions, agents, codex)
   const services = { layout, agents, sessions, tasks, plans, choices, routing }
   const changed = (sessionId: string) => emit({ event: 'quick.changed', sessionId })
+  function refreshOwners(plan: Plan) {
+    routing.refreshOwners(plan)
+    for (const session of sessions.list()) if (session.taskId === plan.taskId) changed(session.id)
+  }
   const interactions = new CodexRequests(codex, (viewer, owner) => {
     try {
       const { name, paneId, taskId, processStatus } = sessions.info(owner.sessionId)
-      if (processStatus !== 'running' || sessions.codexSuspended(owner.sessionId) ||
-          agents.caller(owner.sessionId)?.conversationId !== owner.threadId) return
-      if (viewer !== owner) {
-        const root = codex.task(viewer)
-        if (!root || !taskId || tasks.get(taskId).parentTaskId !== root) return
-        const link = conversations.get('codex/' + owner.threadId)
-        if (link?.taskId !== taskId || link.mainConversationId !== viewer.threadId) return
-        const plan = plans.show(root)
-        if (plan?.status !== 'confirmed' || !plan.workers.some(w => w.taskId === taskId) ||
-            routing.member(owner.sessionId, taskId) !== owner || routing.main(plan, viewer.sessionId) !== viewer) return
-      }
+      if (viewer === owner) {
+        if (processStatus !== 'running' || sessions.codexSuspended(owner.sessionId) ||
+            agents.caller(owner.sessionId)?.conversationId !== owner.threadId) return
+      } else if (!routing.owns(viewer, owner)) return
       return { name: taskId ? layout.taskName(taskId) : name, paneId }
     } catch {
       // Closed, reassigned or ambiguous terminals cannot delegate a decision.
@@ -286,7 +273,7 @@ export function createTerminalServer(dataDirectory: string) {
     }
   }, owner => ['ready', 'running', 'done', 'error'].includes(sessions.quickState(owner.sessionId, 'codex')))
   const quick = new QuickChat(sessions, layout, agents, changed, codex, interactions)
-  inbox = new Inbox(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), tasks, sessions, agents, { plans, routing })
+  reports = new WorkerReports(new InboxStore(join(dataDirectory, 'work', 'inbox.json')), sessions, routing)
   const workspaces = new Workspaces(dataDirectory, layout, sessions, tasks, agents, conversations, requests)
   async function codexRequest(params: RequestCaller, start: RequestStart | undefined,
     agent: AgentIdentity, taskId: string | null) {
@@ -453,6 +440,14 @@ export function createTerminalServer(dataDirectory: string) {
       lease.activate()
       if (independent && taskId) layout.assignTask(sessionId, undefined, taskId)
       agents.fromRuntime(member, agent)
+      if (parent?.threadId && taskId) {
+        bindWorkerLaunch(sessions, taskId, member)
+        routing.bindWorker(member, taskId, parent.threadId)
+      } else if (saved?.mainConversationId) {
+        const root = codex.task(member)
+        const plan = root && plans.show(root)
+        if (plan) refreshOwners(plan)
+      }
       bound = true
       if (include || mode === 'fork') conversations.includeSkills(agent, hash, false)
       quick.bind(agent)
@@ -477,7 +472,7 @@ export function createTerminalServer(dataDirectory: string) {
     function endComposition(id: string) {
       if (!composing.delete(id)) return
       sessions.composition(id, socket, false)
-      if (!stopping && attached.has(id)) inbox.input(id)
+      if (!stopping && attached.has(id)) reports.input(id)
     }
     clients.set(socket, attached)
     socket.on('error', () => socket.destroy())
@@ -521,7 +516,8 @@ export function createTerminalServer(dataDirectory: string) {
           if ((!desktop && !standalone) || source !== undefined || fromSessionId !== undefined) {
             if (!source || !fromSessionId || fromSessionId !== source.sessionId)
               throw new Error('Verify the calling terminal before controlling a session.')
-            worker = agents.checkControl(source, sessionId, matchesGroup)?.worker
+            worker = agents.checkControl(source, sessionId, matchesGroup,
+              (main, worker) => routing.owns(main, worker), request.method === 'session.write')
           }
         }
         switch (request.method) {
@@ -746,15 +742,12 @@ export function createTerminalServer(dataDirectory: string) {
           case 'tab.close':
             workspaces.capture(request.params.tabId)
             return respond(layout.closeTab(request.params.tabId))
-          case 'inbox.send':
-            return respond(inbox.send(request.params, request.params.text, request.params.key))
-          case 'inbox.read':
-            return respond(inbox.read(request.params, request.params.unread, request.params.after))
-          case 'inbox.ack':
-            return respond(inbox.ack(request.params, request.params.ids))
-          case 'inbox.wait':
-            return inbox.wait(request.params, request.params.timeout, socket, respond,
-              error => sendMessage(socket, { id: request.id, ok: false, error: error.message }))
+          case 'plan.report': {
+            const { agent, groupId } = request.params
+            if (agent?.provider !== 'codex' || !matchesGroup(agent.conversationId, groupId))
+              throw new Error('Report from the assigned managed Codex worker.')
+            return respond(reports.submit(request.params))
+          }
           case 'work.show':
             return respond(work.show(request.params.taskId, request.params.since, request.params.before, request.params.scope))
           case 'work.add': {
@@ -840,6 +833,7 @@ export function createTerminalServer(dataDirectory: string) {
             const before = plans.show(taskId)
             const saved = plans.update(taskId, plan, reason)
             if (before?.revision !== saved.revision) {
+              refreshOwners(saved)
               const entry = saved.history.at(-1)!
               work.track(taskId, 'plan', [entry.reason, ...entry.changes].filter(Boolean).join(' · '), saved.revision,
                 agent && createHash('sha256').update(conversationKey(agent)).digest('hex'))
@@ -856,7 +850,10 @@ export function createTerminalServer(dataDirectory: string) {
             const plan = request.method === 'plan.confirmAssigned'
               ? plans.confirm(taskId, revision, true, request.params.dependencies)
               : plans.confirm(taskId, revision)
-            if (plan.revision !== revision) work.track(taskId, 'plan', 'Confirmed plan · Rev. ' + revision, plan.revision)
+            if (plan.revision !== revision) {
+              refreshOwners(plan)
+              work.track(taskId, 'plan', 'Confirmed plan · Rev. ' + revision, plan.revision)
+            }
             return respond(plan)
           }
           case 'plan.phaseStatus': {
@@ -929,7 +926,7 @@ export function createTerminalServer(dataDirectory: string) {
             try { conversations.removeTask(taskId) } catch (error) { console.error('Could not remove conversation links', error) }
             if (task.parentTaskId) work.track(task.parentTaskId, 'task', 'Removed · ' + task.title)
             try { work.remove(taskId) } catch (error) { console.error('Could not remove Task history', error) }
-            try { inbox.remove(taskId) } catch (error) { console.error('Could not remove Task reports', error) }
+            try { reports.remove(taskId) } catch (error) { console.error('Could not remove Task reports', error) }
             // A failed cleanup cannot roll back the already committed Task deletion.
             try { plans.remove(taskId) } catch (error) { console.error('Could not remove Task plan', error) }
             try { removeDevLink(dataDirectory, taskId) } catch (error) { console.error('Could not remove Dev link', error) }
@@ -1042,7 +1039,7 @@ export function createTerminalServer(dataDirectory: string) {
         (!layout.incompleteRestore || recoveryCopy)) persistLayout()
     clearInterval(agentTimer)
     quick.dispose()
-    inbox.stop()
+    reports.stop()
     void codex.stop()
     server.close()
     for (const socket of clients.keys()) {

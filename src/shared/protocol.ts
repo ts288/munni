@@ -1,7 +1,7 @@
 import type { ChatResponse, ChatStop, QuickAgent, QuickSnapshot, QuickTarget, QuickSend, RequestTarget } from './quick'
 import type { CommitLink, RegisterCommit, BoardChange, RequestBoard, RequestCaller, RequestCatalog, RequestStart, RequestUpdate } from './requests'
 import type { Activity, Evidence, Note, TestReport, Work } from './work'
-import type { InboxCaller, InboxPage, Report } from './inbox'
+import type { WorkerReport } from './inbox'
 import type { Plan, TestPlan } from './plan'
 import type { WorkerExecution } from './worker-execution'
 import type {
@@ -10,7 +10,7 @@ import type {
   AgentSignal, AgentState, AgentIdentity, AgentStart, AgentResume, PairRequest, TaskChoice, WorkspaceResult,
 } from './types'
 
-export const protocolVersion = 3
+export const protocolVersion = 4
 export interface ServerInfo {
   protocolVersion: number
   buildVersion: string
@@ -49,10 +49,7 @@ export interface CodexInvocation {
 
 export interface Methods {
   'codex.launch': [CodexInvocation, { remote: string; threadId: string }]
-  'inbox.send': [InboxCaller & { text: string; key?: string }, Report]
-  'inbox.read': [InboxCaller & { unread?: boolean; after?: number }, InboxPage]
-  'inbox.wait': [InboxCaller & { timeout: number }, InboxPage]
-  'inbox.ack': [InboxCaller & { ids: number[] }, { acked: number[] }]
+  'plan.report': [WorkerReport, { id: number; created: boolean }]
   'work.show': [{ taskId: string; since?: number; before?: number; scope?: { workspaceId:string; conversationRef:string } }, Work]
   'work.add': [Note & { link?: PaneLink }, Activity]
   'work.evidence': [{ taskId: string; seq: number }, Evidence]
@@ -63,7 +60,8 @@ export interface Methods {
   'plan.implement': [import('./plan').PlanTarget, undefined]
   'plan.implementAssigned': [import('./plan').PlanTarget, undefined]
   'plan.show': [{ taskId: string }, Plan | null]
-  'plan.launch': [{ taskId: string; workerId: string; revision: number; link: PaneLink }, PaneInfo & WorkerExecution]
+  'plan.launch': [{ taskId: string; workerId: string; revision: number; link: PaneLink },
+    (PaneInfo & WorkerExecution & { reused?: boolean }) | (PaneInfo & { reused: true; restored: true })]
   'plan.dispatch': [{ taskId: string; workerId: string; revision: number; link: PaneLink; sessionId: string }, { sessionId: string; revision: number; turnId?: string }]
   'plan.tests': [{ taskId: string }, TestPlan[]]
   'plan.update': [{ taskId: string; plan: unknown; reason?: string; link?: PaneLink }, Plan]

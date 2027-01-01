@@ -1,7 +1,6 @@
 import { commitCommand } from './commit'
 import { requestCommand } from './requests'
 import { contextCommand } from './context'
-import { inboxCommand } from './inbox'
 import { testCommand } from './test-results'
 import { UsageError } from './common'
 import { layoutCommand } from './layout'
@@ -14,14 +13,13 @@ async function main(args: string[]) {
   if (group === '_codex' && command) return (await import('./codex.js')).launchCodex(command, rest)
   if (group === 'commit') return commitCommand(command, rest)
   if (group === 'request') return requestCommand(command, rest)
-  if (group === 'inbox') return inboxCommand(command, rest)
   if (group === 'context') return contextCommand(command, rest)
   if (group === 'test') return testCommand(command, rest)
   if (group === 'plan') return planCommand(command, rest)
   if (group === 'task') return taskCommand(command, rest)
   if (group === 'pane' || group === 'tab') return layoutCommand(group, command, rest)
   if (group === '--help' || !group) {
-    console.log('Usage: munni <session|request|commit|task|plan|context|inbox|test|pane|tab> <command>\n\nRun munni <group> --help for commands.')
+    console.log('Usage: munni <session|request|commit|task|plan|context|test|pane|tab> <command>\n\nRun munni <group> --help for commands.')
     return
   }
   if (group === 'session') return sessionCommand(command, rest)

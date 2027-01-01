@@ -90,7 +90,7 @@ function loginArgs(env: NodeJS.ProcessEnv, resume?: AgentIdentity, worker?: Work
   if (worker) {
     // Only the validated enum values can reach this login shell, never plan text.
     const { model, effort } = execution(worker)
-    return ['-l', '-i', '-c', `${codex('worker')} --model ${model} -c 'model_reasoning_effort="${effort}"'\n${login}`]
+    return ['-l', '-i', '-c', `${codex('worker')} --model ${model} -c 'model_reasoning_effort="${effort}"' || exit $?\n${login}`]
   }
   if (!resume) return ['-l']
   conversationKey(resume)
@@ -146,10 +146,7 @@ export class SessionManager {
     private readonly onInput?: (id: string, submitted: boolean) => void,
     private readonly beforeCleanExit?: (paneId: string) => void,
     private readonly onAgentExit?: (id: string) => void,
-    private readonly managed?: {
-      hasParent: (workerId: string) => boolean
-      review: (id: string, taskId: string, prompt: string) => Promise<void>
-    }) {}
+    private readonly managedReview?: (id: string, taskId: string, prompt: string) => Promise<void>) {}
 
   restoring(id: string) {
     return this.sessions.get(id)?.restoring
@@ -400,9 +397,7 @@ export class SessionManager {
     delete env.MUNNI_CODEX_GROUP
     // The desktop opts new servers in. Standalone embedders can still use
     // the local CLI, and the launcher checks the selected binary's version.
-    // A Claude or --no-daemon parent has no App Server to join.
-    const legacyWorker = worker && taskId && this.managed && !this.managed.hasParent(taskId)
-    if (env.MUNNI_CODEX_MANAGED === '1' && !legacyWorker) env.MUNNI_CODEX_LAUNCH = randomUUID()
+    if (worker || env.MUNNI_CODEX_MANAGED === '1') env.MUNNI_CODEX_LAUNCH = randomUUID()
     else delete env.MUNNI_CODEX_LAUNCH
     // Launchers such as Codex disable color for their own output. Each new
     // interactive PTY should start in truecolor and honor its shell's settings.
@@ -569,32 +564,29 @@ export class SessionManager {
     return activity.state === 'idle' ? 'ready' : activity.state
   }
 
-  sendReview(id: string, taskId: string, prompt: string, recipient: 'main' | 'worker' = 'main', implementation = false) {
+  sendReview(id: string, taskId: string, prompt: string, implementation = false) {
     const session = this.get(id)
     const agent = this.foreground(id)
     if (session.managed?.suspended) throw new Error('Reopen the selected Codex conversation to verify this terminal.')
     if (session.info.taskId !== taskId || !agent || session.agent !== agent) {
-      throw new Error(`Select a live ${recipient} Codex or Claude terminal for this workspace.`)
+      throw new Error('Select a live main Codex or Claude terminal for this workspace.')
     }
     const state = session.activity?.state
-    if (state !== 'idle' && state !== 'done' && state !== 'error') throw new Error(`Wait for the ${recipient} agent to finish or answer its prompt first.`)
+    if (state !== 'idle' && state !== 'done' && state !== 'error') throw new Error('Wait for the main agent to finish or answer its prompt first.')
     // Cover the interval before the first report, hook or screen update. A CLI
     // without hooks must still be able to retry after a lost request.
-    const guard = implementation || (recipient === 'worker' && session.activity?.reporting)
-    if (guard && session.implementationSentAt !== undefined && Date.now() - session.implementationSentAt < 3000) {
-      throw new Error(`Implementation request already sent. Wait for the ${recipient} agent to respond.`)
+    if (implementation && session.implementationSentAt !== undefined && Date.now() - session.implementationSentAt < 3000) {
+      throw new Error('Implementation request already sent. Wait for the main agent to respond.')
     }
-    if (session.draftInput || session.composing?.size) throw new Error(`Finish the current input in the ${recipient} terminal first.`)
+    if (session.draftInput || session.composing?.size) throw new Error('Finish the current input in the main terminal first.')
     if (session.managed) {
-      if (!this.managed || recipient !== 'main' || implementation ||
+      if (!this.managedReview || implementation ||
           !['ready', 'done', 'error'].includes(this.quickState(id, 'codex')))
         throw new Error('Verify the managed conversation before sending.')
-      return this.managed.review(id, taskId, prompt)
+      return this.managedReview(id, taskId, prompt)
     }
     this.write(id, '\x1b[200~' + prompt + '\x1b[201~\r')
-    // Only legacy agents use a synthetic submit to track worker dispatch.
-    if (recipient === 'worker' && !session.activity?.reporting) session.activity?.signal('submit')
-    if (guard) session.implementationSentAt = Date.now()
+    if (implementation) session.implementationSentAt = Date.now()
   }
 
   // IME pre-edit text lives in the renderer until it is committed. Track
@@ -604,28 +596,6 @@ export class SessionManager {
     if (!session) return
     if (active) (session.composing ??= new Set()).add(client)
     else session.composing?.delete(client)
-  }
-
-  wakeInbox(taskId: string) {
-    // A Task can be attached to multiple terminals. Never guess a recipient
-    // or paste into a shell, an approval, a live turn or an unfinished draft.
-    const candidates = this.list().filter(s => s.taskId === taskId && this.foreground(s.id))
-    if (candidates.length !== 1) return
-    const session = this.get(candidates[0].id)
-    const { info, screen } = session
-    this.refreshAgents(info.id)
-    const { agent, activity } = session
-    if (session.managed?.suspended || !agent || !activity || session.restoring || session.draftInput || session.composing?.size ||
-        info.cols * info.rows > 50000) return
-    // Inbox routes managed nudges through the verified plan author directly.
-    if (session.managed) return
-    if (activity.settling) return 'settling'
-    // Even a reported idle state doesn't prove that it is safe to paste text.
-    // Require the visible composer before sending an automatic wake.
-    if ((activity.state !== 'idle' && activity.state !== 'done') ||
-        titleCue(agent, screen.title()) || screenCue(screen.frame()) !== 'ready') return
-    this.sendReview(info.id, taskId, '<munni>하위 Task 보고가 도착했어요. munni inbox read --unread --json 으로 조회하고 처리한 ID만 munni inbox ack 로 확인해 주세요.</munni>')
-    return 'sent'
   }
 
   write(id: string, data: string) {

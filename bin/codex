@@ -45,6 +45,10 @@ while [ -n "$remaining" ]; do
     if [ -n "$MUNNI_CODEX_LAUNCH" ] && [ -x "$MUNNI_CLI" ]; then
       exec "$MUNNI_CLI" _codex "$cli" "$@"
     fi
+    if [ "$MUNNI_CODEX_PURPOSE" = worker ]; then
+      echo "munni: Tree workers require a managed Codex App Server." >&2
+      exit 1
+    fi
     set -- --no-daemon "$@"
   fi
   unset MUNNI_CODEX_LAUNCH MUNNI_CODEX_PURPOSE

@@ -41,7 +41,7 @@ flowchart LR
     F -.-> G["Dev 환경 검증"]
 ```
 
-하위 에이전트는 상위 작업의 수신함으로 결과를 보냅니다. 에이전트를 선택하면 계획과 실제 Git 이력, 테스트 결과를 함께 볼 수 있습니다.
+Tree 작업자는 계획을 작성한 메인과 같은 Codex App Server에서 지시를 받고 결과를 보고합니다. 에이전트를 선택하면 계획과 실제 Git 이력, 테스트 결과를 함께 볼 수 있습니다.
 Docker Compose를 쓰는 프로젝트라면 Dev 환경에 배포할 서비스도 미리 확인할 수 있습니다.
 
 ## 시작하기
@@ -124,7 +124,7 @@ npm start
 | 브랜치 확인과 병렬 작업 통합 | [Git worktree](docs/git-worktrees.md) |
 | 시나리오 실행과 테스트 근거 확인 | [테스트](docs/testing.md) |
 | 로컬 Compose 프로젝트 설정과 배포 | [Dev 배포](docs/dev-deployment.md) |
-| 터미널 세션 관리와 작업 기록, 하위 에이전트 보고 조회 | [CLI](docs/cli.md) |
+| 터미널 세션 관리와 작업 기록, 하위 에이전트의 결과 보고 | [CLI](docs/cli.md) |
 | 서버와 화면 구성, 로컬 저장 방식 이해 | [아키텍처](docs/architecture.md) |
 | 소켓, 알림, 세션 복원 문제 해결 | [문제 해결](docs/troubleshooting.md) |
 

@@ -20,7 +20,6 @@ const { desktopMethods } = require('../dist/runtime/shared/protocol')
 
 const { layoutCommand } = require('../dist/runtime/cli/layout')
 const { sessionCommand } = require('../dist/runtime/cli/session')
-const { inboxCommand } = require('../dist/runtime/cli/inbox')
 const { taskCommand } = require('../dist/runtime/cli/task')
 const { planCommand } = require('../dist/runtime/cli/plan')
 const { sessionStart } = require('../dist/runtime/cli/resume')
@@ -675,222 +674,46 @@ async function workspaceFixture(t) {
   return { ...f, root, child, main, worker, shell, close, open, path }
 }
 
-test('inbox reports use the linked parent, survive restart and leave terminal input untouched', async t => {
-  const { root, child, main, worker, shells, last, restart } = await workspaceFixture(t)
-  const report = '완료\n\x1b[201~\rNever paste this'
-  await assert.rejects(sessionCommand('send', [main.sessionId, '--enter', report]), /inbox send/)
-  await assert.rejects(sessionCommand('key', [main.sessionId, 'enter']), /inbox send/)
-  await inboxCommand('send', [report, '--key', 'rev1.complete', '--json'])
-  const message = last()
-  assert.equal(message.fromTaskId, child.id)
-  assert.equal(message.fromSessionId, worker.sessionId)
-  assert.equal(message.toTaskId, root.id)
-  assert.equal(message.text, report)
-  await inboxCommand('send', [report, '--key', 'rev1.complete'])
-  assert.deepEqual(last(), message)
-  await assert.rejects(inboxCommand('send', ['other', '--key', 'rev1.complete']), /different content/)
-  await assert.rejects(request('inbox.send', { ...main, text: 'root' }), /child Task/)
-  await assert.rejects(request('inbox.read', { ...worker, taskId: root.id }), /changed/)
-  await assert.rejects(request('inbox.ack', { ...worker, ids: [message.id] }), /Unknown report/)
-  assert.deepEqual((await request('inbox.read', worker)).messages, [])
-  assert.deepEqual(shells[0].writes, [])
-  restart()
-  const restored = await request('tab.create', { taskId: root.id })
-  process.env.MUNNI_SESSION_ID = restored.sessionId
-  process.env.MUNNI_PANE_ID = restored.paneId
-  await inboxCommand('wait', ['--json'])
-  assert.deepEqual(last(), { messages: [message], more: false })
-  await inboxCommand('read', ['--unread', '--json'])
-  assert.deepEqual(last().messages, [message])
-  await assert.rejects(inboxCommand('ack', [String(message.id), '99999']), /Unknown report/)
-  assert.equal((await request('inbox.read', { ...restored, unread: true })).messages.length, 1)
-  await inboxCommand('ack', [String(message.id), '--json'])
-  await inboxCommand('ack', [String(message.id), '--json'])
-  assert.deepEqual(last().acked, [message.id])
-  restart()
-  const again = await request('tab.create', { taskId: root.id })
-  assert.deepEqual((await request('inbox.read', { ...again, unread: true })).messages, [])
-  assert.ok((await request('inbox.read', again)).messages[0].ackedAt)
-})
-
-test('inbox waits subscribe only to the current Task, recheck ownership and suppress the wake', async t => {
-  const { main, worker, shells, root } = await workspaceFixture(t)
-  shells[0].output('\x1b[2J\x1b[H› Type a message')
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const wait = request('inbox.wait', { ...main, timeout: 120 })
-  const other = request('inbox.wait', { ...worker, timeout: 2 })
-  await new Promise(setImmediate)
-  const sent = await request('inbox.send', { ...worker, text: 'private reply' })
-  assert.deepEqual((await wait).messages, [sent])
-  t.mock.timers.tick(3500)
-  assert.deepEqual(await other, { timedOut: true, messages: [], more: false })
-  assert.deepEqual(shells[0].writes, [])
-  await request('inbox.ack', { ...main, ids: [sent.id] })
-  const changed = request('inbox.wait', { ...main, timeout: 10 })
-  const rejected = assert.rejects(changed, /changed/)
-  await new Promise(setImmediate)
-  await request('task.detach', { sessionId: main.sessionId, taskId: root.id })
-  await request('inbox.send', { ...worker, text: 'no longer attached' })
-  await rejected
-  t.mock.timers.tick(4000)
-  assert.deepEqual(shells[0].writes, [])
-})
-
-test('terminal mouse reports do not count as a composer draft or keep deferring inbox delivery', async t => {
+test('worker reports require a linked managed worker and never write into a local terminal', async t => {
   const { main, worker, shells } = await workspaceFixture(t)
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  shells[0].output('\x1b[2J\x1b[H› Type a message')
-  await request('inbox.send', { ...worker, key: 'pointer', text: 'review ready' })
-  t.mock.timers.tick(2900)
-  const inputs = ['\x1b[<0;4;2M', '\x1b[<0;4;2m', '\x1b[M !!', '\x1b[32;4;2M', '\x1b[<65;1;1M'.repeat(3), '\x1b[<35;4;2M']
-  for (const data of inputs) await request('session.write', { sessionId: main.sessionId, data })
-  assert.deepEqual(shells[0].writes, inputs)
-  t.mock.timers.tick(100)
-  assert.match(shells[0].writes.at(-1), /munni inbox read/)
+  await assert.rejects(sessionCommand('send', [main.sessionId, '--enter', 'report']), /plan report/)
+  await assert.rejects(planCommand('report', ['message']), /--key/)
+  await assert.rejects(planCommand('report', ['message', '--key', 'r1']), /managed Codex worker/)
+  await assert.rejects(cliRequest('plan.report', { ...worker, key: 'r1', text: 'wrong' }), /managed Codex worker/)
+  assert.ok(shells.every(s => !s.writes.length))
 })
 
-test('a Tree request restarts the quiet interval for pending worker reports', async t => {
-  const { main, worker, shells, root } = await workspaceFixture(t)
-  const plan = await request('plan.update', { taskId: root.id, plan: {
-    goal: 'Check', approach: 'Review', tests: [], prs: [],
-  } })
-  shells[0].output('\x1b[2J\x1b[H› Type a message')
-  await request('layout.snapshot', {})
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  await request('inbox.send', { ...worker, text: 'finished' })
-  t.mock.timers.tick(2900)
-  await request('plan.implementAssigned', {
-    taskId: root.id, sessionId: main.sessionId, planId: plan.id, revision: plan.revision,
-  })
-  t.mock.timers.tick(2999)
-  assert.equal(shells[0].writes.length, 1)
-  t.mock.timers.tick(1)
-  assert.match(shells[0].writes.at(-1), /<munni>.*inbox read/)
-})
-
-test('idle wake batches worker reports, waits through drafts and approvals and contains no report text', async t => {
-  const { main, worker, root, shells } = await workspaceFixture(t)
-  const second = await request('task.create', { parentTaskId: root.id, title: 'API' })
-  const api = await request('tab.create', { taskId: second.id })
-  const write = data => request('session.write', { sessionId: main.sessionId, data })
-  const ready = () => shells[0].output('\x1b[2J\x1b[H› Type a message')
-  const signal = signal => request('agent.signal', { ...main, provider: 'codex', conversationId: 'thread-a', signal })
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  shells[0].output('\x1b[2J\x1b[H• Working (1s • esc to interrupt)')
-  await request('layout.snapshot', {})
-  const sent = await Promise.all([worker, api].map((link, i) => request('inbox.send',
-    { ...link, key: 'review', text: 'sensitive ' + i + '\x1b[201~\r' })))
-  t.mock.timers.tick(3100)
-  assert.deepEqual(shells[0].writes, [])
-  await signal('stop')
-  await write('사용자 초안')
-  t.mock.timers.tick(90000)
-  assert.deepEqual(shells[0].writes, ['사용자 초안'])
-  await write('\x15')
-  shells[0].output('\x1b[2J\x1b[HPress enter to confirm or esc to cancel')
-  t.mock.timers.tick(3100)
-  assert.equal(shells[0].writes.length, 2)
-  ready()
-  await signal('interrupt')
-  t.mock.timers.tick(2999)
-  assert.equal(shells[0].writes.length, 2)
-  t.mock.timers.tick(1)
-  assert.equal(shells[0].writes.length, 3)
-  const notice = shells[0].writes.at(-1)
-  assert.match(notice, /^\x1b\[200~<munni>.*inbox read --unread.*<\/munni>\x1b\[201~\r$/)
-  assert.doesNotMatch(notice, /sensitive/)
-  ready()
-  t.mock.timers.tick(5000)
-  assert.equal(shells[0].writes.length, 3)
-  const page = await request('inbox.read', { ...main, unread: true })
-  assert.deepEqual(page.messages, sent)
-  assert.ok(sent[1].id > sent[0].id)
-})
-
-test('inbox wakes defer during Korean IME input and refuse an ambiguous destination or a shell', async t => {
-  const { main, worker, shells, shell } = await workspaceFixture(t)
-  const gui = new ServerClient(() => {}, () => {})
-  t.after(() => gui.dispose())
-  await gui.connect(false)
-  const views = new Screens(gui, () => {})
-  await views.attach(main.sessionId)
-  const compose = active => views.input(main.sessionId, { kind: 'composition', active })
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  shells[0].output('\x1b[2J\x1b[H› Type a message')
-  await compose(true)
-  await request('inbox.send', { ...worker, text: 'first' })
-  t.mock.timers.tick(5000)
-  assert.deepEqual(shells[0].writes, [])
-  await compose(false)
-  shells[2].process = 'claude'
-  shells[2].output('\x1b[2J\x1b[H❯ ')
-  t.mock.timers.tick(3100)
-  assert.deepEqual(shells[0].writes, [])
-  assert.deepEqual(shells[2].writes, [])
-  shells[2].process = 'zsh'
-  await request('task.detach', { sessionId: shell.sessionId, taskId: main.taskId })
-  await compose(true)
-  gui.dispose()
-  await new Promise(setImmediate)
-  t.mock.timers.tick(3100)
-  assert.equal(shells[0].writes.length, 1)
-  assert.deepEqual(shells[2].writes, [])
-})
-
-test('a headless parent wakes after the last frame of a hookless turn settles', async t => {
-  const { main, worker, shells } = await workspaceFixture(t)
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
-  const paint = text => shells[0].output('\x1b[2J\x1b[H' + text + '\r\n› Type a message')
-  paint('• Working (7s • esc to interrupt)')
-  await request('inbox.send', { ...worker, text: 'finished' })
-  t.mock.timers.tick(3000)
-  assert.deepEqual(shells[0].writes, [])
-  paint('• Finished the update')
-  t.mock.timers.tick(3000)
-  t.mock.timers.tick(5000)
-  assert.equal(shells[0].writes.length, 1)
-  assert.deepEqual((await request('inbox.read', { ...main, unread: true })).messages.map(m => m.text), ['finished'])
-})
-
-test('a disconnected inbox waiter leaves its report available for the idle parent', async t => {
-  const { main, worker, shells } = await workspaceFixture(t)
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  shells[0].output('\x1b[2J\x1b[H› Type a message')
-  const client = await runtime.connectSocket()
-  sendMessage(client, { id: 2, method: 'inbox.wait', params: { ...main, timeout: 60 } })
-  await new Promise(setImmediate)
-  client.destroy()
-  await new Promise(setImmediate)
-  await request('inbox.send', { ...worker, text: 'result' })
-  t.mock.timers.tick(3100)
-  assert.equal(shells[0].writes.length, 1)
-  assert.equal((await request('inbox.read', { ...main, unread: true })).messages.length, 1)
-})
-
-test('inbox pages, retries and storage failures never skip or overwrite reports', async t => {
+test('report journal keeps legacy history, stable receipts and delivery across restarts and refuses corrupt storage', t => {
   const { InboxStore } = require('../dist/runtime/server/inbox-store')
   const { dir } = fixture(t)
-  const file = join(dir, 'journal.json')
+  const file = join(dir, 'inbox.json')
+  const old = { fromTaskId: 'child', fromSessionId: 'w', toTaskId: 'main', text: 'legacy', at: 42, id: 1 }
+  writeFileSync(file, JSON.stringify({ cursor: 2, messages: [old, { ...old, id: 2, ackedAt: 50 }] }))
+  const input = { ...old, key: 'result', mainThreadId: 'main-thread', text: 'summary' }
   const store = new InboxStore(file)
-  const worker = { fromTaskId: 'a', fromSessionId: 's', toTaskId: 'b' }
-  assert.throws(() => store.send({ ...worker, text: '가'.repeat(3000) }), /8 KiB/)
-  assert.throws(() => store.send({ ...worker, text: ' ' }), /nonempty/)
-  for (let id = 1; id <= 51; id++) store.send({ ...worker, text: 'report ' + id, key: 'r' + id })
-  const page = store.read('b', true)
-  assert.equal(page.messages.length, 50)
-  assert.equal(page.more, true)
-  assert.equal(store.read('b', true, 50).messages[0].id, 51)
-  store.ack('b', page.messages.map(m => m.id))
+  assert.equal(store.pendingTasks().size, 0)
+  assert.deepEqual(store.append(input), { id: 3, created: true })
+  assert.deepEqual(store.append(input), { id: 3, created: false })
+  assert.throws(() => store.append({ ...input, mainThreadId: 'different' }), /owner/)
+  assert.throws(() => store.append({ ...input, text: '한'.repeat(2731) }), /8 KiB/)
+  assert.throws(() => store.append({ ...input, key: ' ' }), /key/)
+  assert.throws(() => store.append({ ...input, text: '   ' }), /nonempty/)
+  assert.deepEqual(store.batch('main', 'wrong-thread'), [])
+  const attempt = require('node:crypto').randomUUID()
+  store.mark([3], attempt)
+  store.append({ ...input, key: 'result-2' })
   const restored = new InboxStore(file)
-  assert.deepEqual(restored.read('b', true).messages.map(m => m.id), [51])
-  assert.equal(restored.send({ ...worker, text: 'report 1', key: 'r1' }).created, false)
-  restored.remove('a')
-  assert.equal(restored.send({ ...worker, text: 'next' }).message.id, 52)
-  writeFileSync(file, '{broken')
+  assert.deepEqual(restored.batch('main', 'main-thread').map(m => m.id), [3])
+  restored.mark([3], attempt, true)
+  assert.deepEqual(new InboxStore(file).batch('main', 'main-thread').map(m => m.id), [4])
+  assert.deepEqual(JSON.parse(readFileSync(file)).messages[0], old)
+  restored.remove('child')
+  assert.equal(new InboxStore(file).pendingTasks().size, 0)
+  writeFileSync(file, 'truncated')
   const broken = new InboxStore(file)
-  assert.throws(() => broken.send({ ...worker, text: 'new' }), /Cannot load inbox/)
-  assert.throws(() => broken.read('b'), /Cannot load inbox/)
-  assert.equal(readFileSync(file, 'utf8'), '{broken')
+  assert.throws(() => broken.append(input), /Cannot load inbox/)
+  assert.throws(() => broken.batch('main', 'main-thread'), /Cannot load inbox/)
+  assert.equal(readFileSync(file, 'utf8'), 'truncated')
 })
 
 test('server stop with an open workspace resumes main and worker only after their own SessionStart', async t => {
@@ -2207,14 +2030,14 @@ test('OSC 7501 follows the foreground agent, keeps Task questions and releases a
   assert.equal(await state(), 'running')
 })
 
-test('dispatch reserves a reporting worker without inferring a running state from input', t => {
+test('implementation reserves a reporting main without inferring a running state from input', t => {
   const { dir, shells } = fixture(t)
   const manager = new SessionManager(() => {})
   manager.create({ sessionId: 's', paneId: 'p', tabId: 'tab', taskId: 'worker' }, () => {}, dir)
   const shell = shells[0]
   shell.process = 'codex'
   shell.output('\x1b]7501;state=idle:app=codex\x07')
-  const dispatch = () => manager.sendReview('s', 'worker', 'Do the work', 'worker')
+  const dispatch = () => manager.sendReview('s', 'worker', 'Do the work', true)
   dispatch()
   assert.equal(manager.layoutSessions()[0].agentState, 'idle')
   manager.agentSignal('s', 'interrupt')
@@ -2736,15 +2559,16 @@ test('test runner rechecks membership if deletion lands after the initial work s
   assert.equal(existsSync(marker), false)
 })
 
-test('plan launch uses the saved Tree choice in a fresh Codex PTY, preserves approval and rejects duplicate or stale launches', async t => {
+test('plan launch uses the saved Tree choice in a fresh Codex PTY, preserves approval and reuses the same worker and rejects stale launches', async t => {
   const { WorkerChoices } = require('../dist/runtime/runtime/worker-choices')
-  const { dir, shells, last } = fixture(t)
+  const { dir, shells, last, connect, texts } = await managedFixture(t)
   const choices = new WorkerChoices(dir)
   const { id: taskId } = await request('task.create', { title: 'Feature', projectId: dir })
   const { id: workerId } = await request('task.create', { title: 'Backend', parentTaskId: taskId })
   const { id: ui } = await request('task.create', { title: 'Client', parentTaskId: taskId })
-  const main = await request('tab.create', { taskId })
-  process.env.MUNNI_SESSION_ID = main.sessionId
+  const main = await connect(await request('tab.create', { taskId }))
+  await request('task.detach', { sessionId: main.sessionId, taskId })
+  await request('task.attach', { sessionId: main.sessionId, taskId })
   const launch = (id, revision) => planCommand('launch', [taskId, id, '--revision', String(revision), '--json'])
   const suggestion = { model: 'gpt-6.2-astra', effort: 'high', reason: 'API boundary' }
   const plan = { goal: 'Feature', approach: 'Two tasks', tests: [], prs: [], phases: [
@@ -2775,10 +2599,20 @@ test('plan launch uses the saved Tree choice in a fresh Codex PTY, preserves app
   assert.equal(pane.model, chosen.model)
   assert.equal(pane.effort, chosen.effort)
   assert.equal(shells[1].options.cwd, worktree)
-  assert.match(shells[1].args.at(-1), /^codex --no-daemon --model gpt-6\.3-astra -c 'model_reasoning_effort="xhigh"'\n/)
+  assert.match(shells[1].args.at(-1), /MUNNI_CODEX_PURPOSE=worker .* --model gpt-6\.3-astra -c 'model_reasoning_effort="xhigh"' \|\| exit \$\?\n/)
+  const launcher = join(dir, 'codex')
+  writeFileSync(launcher, '#!/bin/sh\nexit 19\n', { mode: 0o755 })
+  // Failure before codex.launch must end the worker PTY, not leave a fresh shell reserved.
+  const failed = require('node:child_process').spawnSync('/bin/sh', ['-c', shells[1].args.at(-1)], {
+    env: { SHELL: '/usr/bin/true', MUNNI_CLI: join(dir, 'munni') },
+  })
+  assert.equal(failed.status, 19)
   choices.set(taskId, 'phase/backend', null)
   assert.deepEqual(choices.read(taskId), {})
-  await assert.rejects(launch(workerId, confirmed.revision), /already has a running terminal/)
+  await connect(pane, 'worker')
+  await launch(workerId, confirmed.revision)
+  assert.equal(last().sessionId, pane.sessionId)
+  assert.equal(last().reused, true)
   assert.deepEqual(await request('plan.show', { taskId }), confirmed)
   await launch(ui, confirmed.revision)
   const { tabs, sessions } = await request('layout.snapshot', {})
@@ -2916,12 +2750,9 @@ test('a real zsh command and interactive consent prompt notify the correct Munni
 })
 
 test('Tree implementation binds the reviewed phases once, gates both launch and dispatch, and delivers the original document', async (t) => {
-  const { dir, shells, last } = fixture(t)
+  const { dir, shells, last, connect, texts } = await managedFixture(t)
   const { id: taskId } = await request('task.create', { title: 'Goal', projectId: dir })
-  const main = await request('tab.create', { taskId })
-  process.env.MUNNI_SESSION_ID = main.sessionId
-  shells[0].process = 'codex'
-  await request('layout.snapshot', {})
+  const main = await connect(await request('tab.create', { taskId }))
   const phases = ['read', 'write', 'api', 'client', 'worker'].map((id, index) => ({
     id,
     title: String(index + 1).padStart(2, '0') + ' · ' + id,
@@ -2966,7 +2797,7 @@ test('Tree implementation binds the reviewed phases once, gates both launch and 
   const draft = await request('plan.update', { taskId, plan, reason: 'earlier-deleted-text' })
   const implement = { taskId, planId: draft.id, revision: draft.revision, sessionId: main.sessionId }
   await request('plan.implementAssigned', implement)
-  const prompt = shells[0].writes[0]
+  const prompt = texts(main)[0]
   assert.match(prompt, /--assign.*plan dispatch/s)
   const dependencies = JSON.parse(prompt.match(/--dependencies '([^']+)'/)[1])
   assert.deepEqual(dependencies, { read: [], write: [], api: ['read', 'write'], client: ['api'], worker: ['api'] })
@@ -3004,8 +2835,7 @@ test('Tree implementation binds the reviewed phases once, gates both launch and 
   assert.equal(ctx.checks.find((t) => t.id === 'local').taskId, c)
   const launch = async (id) => {
     await planCommand('launch', [taskId, id, '--revision', String(assigned.revision), '--json'])
-    shells.at(-1).process = 'codex'
-    return last()
+    return connect(last(), 'worker')
   }
   const finish = (id) => request('task.update', { taskId: id, revision: 1, patch: { status: 'completed' } })
   const dispatch = (id, sessionId) =>
@@ -3029,17 +2859,19 @@ test('Tree implementation binds the reviewed phases once, gates both launch and 
   await assert.rejects(dispatch(d, api.sessionId), /선행 작업/)
   await assert.rejects(dispatch(c, main.sessionId), /terminal/)
   await request('session.write', { sessionId: api.sessionId, data: 'typed draft' })
-  await assert.rejects(dispatch(c, api.sessionId), /input/)
+  await assert.rejects(dispatch(c, api.sessionId), /draft/)
   await request('session.write', { sessionId: api.sessionId, data: '\x03' })
   await dispatch(c, api.sessionId)
-  await assert.rejects(dispatch(c, api.sessionId), /worker agent/)
-  const input = shell.writes.at(-1)
-  assert.match(input, /munni inbox send/)
-  assert.equal(input.match(/\x1b\[201~/g).length, 1)
+  await dispatch(c, api.sessionId)
+  assert.equal(texts(api).length, 1)
+  assert.deepEqual(shell.writes, ['typed draft', '\x03'])
+  const input = texts(api)[0]
+  assert.match(input, /munni plan report/)
+  assert.ok(!input.includes('\x1b[201~'))
   assert.ok(!input.includes('\x9b'))
   assert.ok(!input.includes('earlier-deleted-text'))
   const { history, ...exact } = assigned
-  assert.deepEqual(JSON.parse(input.slice(6, -7).split('\n').at(-1)), exact)
+  assert.deepEqual(JSON.parse(input.split('\n').at(-1)), exact)
   await finish(c)
   await launch(d)
   await launch(e)
@@ -3102,7 +2934,7 @@ test('group planning, worktree handoff, merge, integration test and Dev guards s
   const { execFileSync } = require('node:child_process')
   const { runDev } = require('../dist/runtime/main/plan-dev')
   const { testCommand } = require('../dist/runtime/cli/test-results')
-  const { dir, shells, last } = fixture(t)
+  const { dir, shells, last, connect, texts } = await managedFixture(t)
   const repository = join(dir, 'repo')
   const worktree = join(dir, 'combined')
   mkdirSync(repository)
@@ -3112,10 +2944,7 @@ test('group planning, worktree handoff, merge, integration test and Dev guards s
     'core.hooksPath': '/dev/null', 'commit.gpgsign': 'false' })) git(repository, 'config', name, value)
   git(repository, 'commit', '--allow-empty', '-m', 'base')
   const { id: taskId } = await request('task.create', { title: 'App', projectId: repository })
-  const main = await request('tab.create', { taskId })
-  process.env.MUNNI_SESSION_ID = main.sessionId
-  shells[0].process = 'codex'
-  await request('layout.snapshot', {})
+  const main = await connect(await request('tab.create', { taskId }))
   const phases = ['api', 'ui', 'join'].map(id => ({ id, title: 'Task ' + id, summary: 'Details ' + id,
     commitIds: ['c-' + id], dependsOn: id === 'join' ? ['api', 'ui'] : [], testIds: id === 'api' ? ['unit'] : [],
     execution: { model: 'gpt-6.3-astra', effort: id === 'join' ? 'xhigh' : 'high', reason: id } }))
@@ -3139,7 +2968,7 @@ test('group planning, worktree handoff, merge, integration test and Dev guards s
   const draft = await update({})
   const target = { taskId, sessionId: main.sessionId, planId: draft.id, revision: draft.revision }
   await request('plan.implementAssigned', target)
-  assert.match(shells[0].writes[0], /prepare.*mergePhaseId.*integrate.*Dev 환경 배포 및 테스트/s)
+  assert.match(texts(main)[0], /prepare.*mergePhaseId.*integrate.*Dev 환경 배포 및 테스트/s)
   const approved = await request('plan.confirmAssigned', { taskId, revision: draft.revision })
   const { revision } = approved
   assert.deepEqual(approved.groups, [group])
@@ -3166,17 +2995,17 @@ test('group planning, worktree handoff, merge, integration test and Dev guards s
   git(setup.agents.api.worktree, 'switch', setup.agents.api.branch)
   await launch(a)
   assert.equal(shells[1].options.cwd, setup.agents.api.worktree)
-  shells[1].process = 'codex'
-  const worker = last()
-  const bind = cwd => request('agent.bind', { ...worker, provider: 'codex', conversationId: 'worker-api', source: 'startup', cwd })
-  await bind(repository)
-  const dispatch = () => request('plan.dispatch', { taskId, workerId: a, revision, link: main, sessionId: worker.sessionId })
-  assert.equal((await request('session.list')).find(s => s.id === worker.sessionId).agentCwd, repository)
+  const worker = await connect(last(), 'worker')
+  const { AgentLinks } = require('../dist/runtime/server/agent-links')
+  const directory = t.mock.method(AgentLinks.prototype, 'directory', () => repository)
+  const dispatch = () => request('plan.dispatch', { taskId, workerId: a, revision, link: main.source, sessionId: worker.sessionId })
   await assert.rejects(dispatch(), /worktree/)
-  assert.equal(shells[1].writes.length, 0)
-  await bind(setup.agents.api.worktree)
+  assert.equal(texts(worker).length, 0)
+  directory.mock.restore()
+  assert.equal((await request('session.list')).find(s => s.id === worker.sessionId).agentCwd, setup.agents.api.worktree)
   await dispatch()
-  assert.equal(shells[1].writes.length, 1)
+  assert.equal(texts(worker).length, 1)
+  assert.equal(shells[1].writes.length, 0)
   await assert.rejects(launch(m), /선행/)
   const finish = async id => {
     const { task } = await request('task.show', { taskId: id })
@@ -3189,7 +3018,7 @@ test('group planning, worktree handoff, merge, integration test and Dev guards s
     git(cwd, 'commit', '-m', phase)
     if (phase === 'api') {
       const { tabId } = worker
-      const input = { link: worker, taskId: id, sha: git(cwd,'rev-parse','HEAD'),
+      const input = { link: worker.source, taskId: id, sha: git(cwd,'rev-parse','HEAD'),
         worktreeId: (await require('../dist/runtime/runtime/git-status').repositoryIdentity(cwd)).worktreeId }
       await request('requests.change',{action:'record',enabled:false,tabId,revision:0})
       await assert.rejects(request('commit.register',input), /recording is off/)
@@ -3222,7 +3051,7 @@ test('group planning, worktree handoff, merge, integration test and Dev guards s
   assert.equal(await run(revision), 'verified')
   await assert.rejects(action('cleanup'), /터미널/)
   await request('plan.devFix', { ...target, revision, body: '다시 확인\x1b[201~' })
-  assert.match(shells[0].writes.at(-1), /Dev 환경 수정 요청.*다시 확인\\u001b/s)
+  assert.match(texts(main).at(-1), /Dev 환경 수정 요청.*다시 확인\\u001b/s)
   writeFileSync(join(worktree, 'ui'), 'changed')
   await assert.rejects(run(revision), /최종 worktree/)
   writeFileSync(join(worktree, 'ui'), 'ui')
@@ -4428,11 +4257,11 @@ test('a previously missing turn that predates a chat send cannot confirm it', as
 
 // Keep the actual terminal server, App Server sockets, launch reservations,
 // AgentLinks and stores. Control only the provider's responses and timing.
-async function boundary(t) {
+async function managedFixture(t) {
   const { randomUUID } = require('node:crypto')
   const { CodexLive } = require('../dist/runtime/runtime/codex-live')
   const { CodexAppError } = require('../dist/runtime/runtime/codex-app')
-  const { dir, service, shells } = fixture(t)
+  const { dir, service, shells, last } = fixture(t)
   const original = process.env.MUNNI_CODEX_MANAGED
   process.env.MUNNI_CODEX_MANAGED = '1'
   const sockets = []
@@ -4450,7 +4279,7 @@ async function boundary(t) {
   const markers = new Map()
   const executable = join(__dirname, 'helpers/codex-app-server.cjs')
   t.mock.method(require('node:child_process'), 'spawn', (file, args, options) => {
-    assert.equal(file, executable)
+    if (file !== executable) return spawn(file, args, options)
     markers.set(args[2], options.env.MUNNI_CODEX_GROUP)
     return spawn(file, args, options)
   })
@@ -4480,7 +4309,7 @@ async function boundary(t) {
     const socket = await runtime.connectSocket()
     sockets.push(socket)
     const params = { sessionId, paneId, model, effort, executable, purpose, mode: 'start',
-      roots: [], cwd: dir, path: process.env.PATH, capability: shell.options.env.MUNNI_CODEX_LAUNCH }
+      roots: [], cwd: shell.options.cwd, path: process.env.PATH, capability: shell.options.env.MUNNI_CODEX_LAUNCH }
     const { threadId, remote } = await new Promise((resolve, reject) => {
       readMessages(socket, reply => {
         if (reply.id === 1) reply.ok ? resolve(reply.result) : reject(new Error(reply.error))
@@ -4500,6 +4329,24 @@ async function boundary(t) {
     }
     return { ...pane, agent, source, threadId, remote, shell, turn, event, close }
   }
+  async function connect(pane, purpose) {
+    const member = await launch(pane, purpose)
+    handlers.set(member.threadId, () => ({ turn: { id: randomUUID() } }))
+    if (!purpose) {
+      process.env.MUNNI_SESSION_ID = member.sessionId
+      process.env.MUNNI_CODEX_GROUP = member.source.groupId
+      process.env.CODEX_THREAD_ID = member.threadId
+    }
+    return member
+  }
+  const texts = member => calls.filter(c => c.method === 'turn/start' &&
+    c.params.threadId === member.threadId).map(c => c.params.input[0].text)
+  return { dir, last, connect, texts, launch, events, calls, desktop, handlers, shells }
+}
+
+async function boundary(t) {
+  const fixture = await managedFixture(t)
+  const { dir, launch } = fixture
   async function plan(title, beside) {
     const { id: taskId } = await request('task.create', { title, projectId: dir })
     const pane = beside
@@ -4527,8 +4374,112 @@ async function boundary(t) {
   const b = await plan('B', a.pane)
   assert.equal(a.worker.tabId, b.worker.tabId)
   assert.notEqual(a.main.remote, b.main.remote)
-  return { a, b, launch, events, calls, desktop, handlers, shells }
+  return { a, b, ...fixture }
 }
+
+test('u-boundary: worker reports enter only the owner conversation through the same App Server', { timeout: 15000 }, async t => {
+  const { a, b, handlers, desktop, shells, last, dir, texts, events } = await boundary(t)
+  const { sessionId } = a.main
+  const source = a.worker.source
+  const report = { ...source, key: 'one', text: 'private A result' }
+  await assert.rejects(cliRequest('plan.report', { ...report, groupId: b.worker.source.groupId }), /managed Codex worker/)
+  await assert.rejects(cliRequest('plan.report', { ...report, agent: a.main.agent }), /worker terminal/)
+  await assert.rejects(cliRequest('plan.report', { ...report, ...a.main.source }), /assigned worker/)
+  await assert.rejects(cliRequest('plan.report', { ...report, paneId: b.worker.paneId }), /worker terminal/)
+  const journal = () => JSON.parse(readFileSync(join(dir, 'work/inbox.json'))).messages
+  handlers.set(a.main.threadId, () => ({ turn: { id: 'delivered' } }))
+  handlers.set(a.worker.threadId, () => ({ turn: { id: 'dispatch' } }))
+  await a.dispatch()
+  assert.equal(texts(a.worker).length, 1)
+  await desktop.request('session.attach', { sessionId })
+  await desktop.request('session.composition', { sessionId, active: true })
+  process.env.MUNNI_SESSION_ID = source.sessionId
+  process.env.MUNNI_PANE_ID = source.paneId
+  process.env.MUNNI_CODEX_GROUP = source.groupId
+  process.env.CODEX_THREAD_ID = a.worker.threadId
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = async () => {
+    t.mock.timers.tick(3100)
+    await new Promise(setImmediate)
+  }
+  await planCommand('report', [report.text, '--key', report.key, '--json'])
+  assert.deepEqual(last(), { id: 1, created: true })
+  assert.deepEqual(await cliRequest('plan.report', report), { id: 1, created: false })
+  assert.equal(journal()[0].text, report.text)
+  await tick()
+  assert.equal(texts(a.main).length, 0)
+  await desktop.request('session.composition', { sessionId, active: false })
+  a.main.turn('inProgress')
+  await tick()
+  assert.equal(texts(a.main).length, 0)
+  a.main.event('item/commandExecution/requestApproval', { turnId: 'shared', itemId: 'main', command: 'pwd' }, 2)
+  await tick()
+  assert.equal(texts(a.main).length, 0)
+  a.main.event('serverRequest/resolved', { requestId: 2 })
+  a.main.turn('completed')
+  await desktop.request('session.write', { sessionId, data: '\x1b[<35;1;2M' })
+  await tick()
+  assert.equal(texts(a.main).length, 1)
+  assert.match(texts(a.main)[0], /private A result/)
+  assert.ok(journal()[0].deliveredAt)
+  assert.deepEqual(texts(b.main), [])
+  assert.deepEqual(texts(b.worker), [])
+  assert.doesNotMatch(JSON.stringify(events), /private A result/)
+  assert.deepEqual(shells.flatMap(s => s.writes), ['\x1b[<35;1;2M'])
+})
+
+test('u-boundary: worker questions and approval decisions return to the requesting thread from main chat', async t => {
+  const { a, b, desktop } = await boundary(t)
+  const { CodexLive } = require('../dist/runtime/runtime/codex-live')
+  const answers = []
+  t.mock.method(CodexLive.prototype, 'respond', (event, value) => answers.push([event.params.threadId, event.id, value]))
+  const chat = member => desktop.request('chat.read', { ...member.source, main: true })
+  const respond = (member, snapshot, ref, answer) => desktop.request('chat.respond', {
+    ...member.source, main: true, conversation: snapshot.conversation, ref, answer,
+  })
+  for (const { worker } of [a, b]) {
+    worker.turn('inProgress')
+    worker.event('item/tool/requestUserInput', { itemId: 'question', turnId: 'shared',
+      questions: [{ id: 'choice', question: '대상?', options: [{ label: 'dev' }] }] }, 1)
+    worker.event('item/commandExecution/requestApproval', { itemId: 'cmd', turnId: 'shared', command: 'pwd' }, 2)
+  }
+  const own = await chat(a.main)
+  const other = await chat(b.main)
+  const [question, approval] = own.requests
+  assert.deepEqual(own.requests.map(r => r.kind), ['questions', 'command'])
+  await assert.rejects(respond(b.main, other, approval.ref, { decision: 'accept' }))
+  await respond(a.main, own, question.ref, { answers: ['dev'] })
+  await respond(a.main, own, approval.ref, { decision: 'decline' })
+  assert.deepEqual(answers, [
+    [a.worker.threadId, 1, { answers: { choice: { answers: ['dev'] } } }],
+    [a.worker.threadId, 2, { decision: 'decline' }],
+  ])
+  assert.deepEqual((await chat(a.main)).requests, [])
+  assert.equal((await chat(b.main)).requests.length, 2)
+  assert.deepEqual(a.worker.shell.writes, [])
+})
+
+test('u-boundary: only the original owner sees a worker request and a plan edit revokes it', async t => {
+  const { a, b, desktop } = await boundary(t)
+  const chat = member => desktop.request('chat.read', { ...member.source, main: true })
+  a.worker.turn('inProgress')
+  a.worker.event('item/commandExecution/requestApproval', { turnId: 'shared', itemId: 'c', command: 'pwd' }, 7)
+  const snapshot = await chat(a.main)
+  assert.deepEqual(snapshot.requests.map(r => [r.own, r.kind, r.paneId]), [[false, 'command', a.worker.paneId]])
+  assert.equal((await chat(a.worker)).requests[0].own, true)
+  assert.deepEqual((await chat(b.main)).requests, [])
+  const { taskId } = a.target
+  const plan = await request('plan.show', { taskId })
+  await request('plan.update', { taskId, link: a.main.source, plan: { ...plan, goal: 'changed assignment' } })
+  assert.deepEqual((await chat(a.main)).requests, [])
+  await assert.rejects(desktop.request('chat.respond', { ...a.main.source, main: true,
+    ref: snapshot.requests[0].ref, conversation: snapshot.conversation, answer: { decision: 'accept' } }))
+  await assert.rejects(cliRequest('plan.report', { ...a.worker.source, key: 'revoked', text: 'invalid' }), /assigned/)
+  assert.equal((await chat(a.worker)).requests[0].own, true)
+  const updated = await request('plan.show', { taskId })
+  await request('plan.confirm', { taskId, revision: updated.revision })
+  assert.equal((await chat(a.main)).requests[0].ref, snapshot.requests[0].ref)
+})
 
 test('u-boundary: replacing the author before acceptance and rejecting another plan leave no delivery', { timeout: 15000 }, async t => {
   const { a, b, desktop, launch, handlers, shells } = await boundary(t)
@@ -4586,7 +4537,7 @@ test('u-boundary: two plans isolate worker input, approval waits, late hooks and
   await assert.rejects(cliRequest('chat.stop', { ...b.worker.source, main: true }), /unavailable/)
   await assert.rejects(cliRequest('session.write', { ...target, fromSessionId: b.main.sessionId }), /calling terminal/)
   await assert.rejects(cliRequest('session.read', { ...target, source: { ...a.main.source, groupId: b.main.source.groupId } }))
-  await assert.rejects(cliRequest('session.write', { ...control(a.worker, a.main), data: 'report' }), /inbox send/)
+  await assert.rejects(cliRequest('session.write', { ...control(a.worker, a.main), data: 'report' }), /plan report/)
   assert.match(await cliRequest('session.read', control(a.main, a.worker)), /Type a message/)
   const bChat = await desktop.request('chat.read', { ...b.worker.source, main: true })
   await assert.rejects(desktop.request('chat.send', {

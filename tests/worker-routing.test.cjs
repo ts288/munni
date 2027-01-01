@@ -5,7 +5,7 @@ const { mkdtempSync, mkdirSync, realpathSync, rmSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { groupGit } = require('../dist/runtime/runtime/group-git')
-const { launchWorker, workerOwner, cancelWorkerLaunch } = require('../dist/runtime/server/worker-launch')
+const { launchWorker, workerOwner, bindWorkerLaunch, cancelWorkerLaunch } = require('../dist/runtime/server/worker-launch')
 const { PlanRouting, workerPrompt, requestImplementation } = require('../dist/runtime/server/plan-review')
 
 const profile = { model: 'gpt-6.3-astra', effort: 'high' }
@@ -14,7 +14,7 @@ function fixture(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'munni-routing-')))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const records = {}, roots = {}, plans = {}, members = {}, terminals = {}, sent = [], pages = []
-  const inbox = new Map()
+  const history = new Map()
   function attach(id, groupId) {
     const member = { sessionId: id, groupId, threadId: 'thread-' + id, generation: 1 }
     members[id] = member
@@ -34,6 +34,7 @@ function fixture(t) {
   }
   const sessions = {
     list: () => Object.values(terminals), info: id => terminals[id], refreshAgents() {},
+    restoring: id => terminals[id].restoring,
     foreground: id => members[id] && 'codex', codexSuspended: id => terminals[id].suspended,
     managedCodex: id => !!members[id], quickState: id => terminals[id].state ?? 'ready',
     sendReview: () => assert.fail('unexpected PTY submission'),
@@ -41,17 +42,24 @@ function fixture(t) {
   const agents = {
     prune() {}, caller: id => members[id] && ({ provider: 'codex', conversationId: members[id].threadId }),
     reference: id => members[id]?.threadId, directory: id => terminals[id].initialCwd,
+    workerLink: m => ({ taskId: terminals[m.sessionId].taskId, mainConversationId: m.mainThreadId }),
   }
   const codex = {
     session: id => members[id], owner: thread => Object.values(members).find(m => m.threadId === thread),
     bindTask: (member, task) => assert.equal(member.groupId, task),
+    task: member => member.groupId,
     async request(member, method, params) {
-      if (method === 'thread/turns/list') return { data: inbox.get(member) ?? [] }
+      if (method === 'thread/turns/list') {
+        const turns = history.get(member) ?? []
+        const offset = Number(params.cursor ?? 0)
+        return { data: turns.slice(offset, offset + params.limit),
+          nextCursor: turns.length > offset + params.limit ? String(offset + params.limit) : undefined }
+      }
       assert.equal(method, 'turn/start')
       const text = params.input[0].text
       sent.push({ member, text })
       const turn = { id: 'turn-' + sent.length, items: [{ type: 'userMessage', content: [{ text }] }] }
-      if (!member.drop) inbox.set(member, [turn])
+      if (!member.drop) history.set(member, [turn])
       if (member.lost || member.drop) throw new Error('lost reply')
       return { turn }
     },
@@ -78,10 +86,89 @@ function fixture(t) {
   }
   function start(pane) {
     const main = workerOwner(services, pane.taskId, pane.sessionId)
-    return attach(pane.sessionId, main.groupId)
+    const member = attach(pane.sessionId, main.groupId)
+    bindWorkerLaunch(sessions, pane.taskId, member)
+    member.mainThreadId = main.threadId
+    services.routing.bindWorker(member, pane.taskId, main.threadId)
+    return member
   }
-  return { dir, members, terminals, plans, roots, records, sent, pages, call, start, services, codex, attach }
+  function restore(id, threadId, mainThreadId = members.A.threadId) {
+    terminals[id] = { id, paneId: 'p' + id, taskId: 'A-worker', initialCwd: dir, processStatus: 'running', name: 'restored' }
+    const member = Object.assign(attach(id, 'A'), { threadId, mainThreadId })
+    services.routing.bindWorker(member, 'A-worker', mainThreadId)
+    return member
+  }
+  return { dir, members, terminals, plans, roots, records, sent, pages, call, start, services, codex, attach, restore, history }
 }
+
+test('a local main cannot launch or dispatch Tree workers through terminal input', t => {
+  const f = fixture(t)
+  delete f.members.A
+  delete f.roots.A.mainRef
+  assert.throws(() => f.call('A'), /App Server/)
+  assert.throws(() => f.call('A', 'local'), /App Server/)
+  assert.deepEqual(f.pages, [])
+  assert.deepEqual(f.sent, [])
+})
+
+test('worker reconnect before dispatch keeps the original thread and launch choice in a new PTY', async t => {
+  const f = fixture(t)
+  const first = f.call('A')
+  const member = f.start(first)
+  delete f.members[first.sessionId]
+  f.terminals[first.sessionId].processStatus = 'exited'
+  f.services.choices.read = () => ({ 'phase/code': { ...profile, effort: 'xhigh' } })
+  const restored = f.restore('new', member.threadId)
+  assert.deepEqual(f.call('A'), { taskId: 'A-worker', tabId: 'workspace', paneId: 'pnew', sessionId: 'new',
+    name: 'restored', reused: true, ...profile })
+  assert.equal(f.pages.length, 1)
+  assert.equal((await f.call('A', 'new')).turnId, 'turn-1')
+  assert.equal(f.sent[0].member, restored)
+  delete f.members.new
+  f.terminals.new.processStatus = 'exited'
+  f.restore('other', 'different-thread')
+  assert.throws(() => f.call('A'), /conversation/)
+  assert.throws(() => f.call('A', 'other'), /conversation/)
+  assert.equal(f.sent.length, 1)
+})
+
+test('restored workers require their original owner and no competing launch or restore', async t => {
+  const f = fixture(t)
+  f.terminals.pending = { id: 'pending', processStatus: 'running', restoring: { taskId: 'A-worker' } }
+  assert.throws(() => f.call('A'), /reconnect/)
+  assert.equal(f.pages.length, 0)
+  delete f.terminals.pending
+  f.restore('restored', 'same', f.members.B.threadId)
+  assert.throws(() => f.call('A'), /conversation/)
+  assert.throws(() => f.call('A', 'restored'), /conversation/)
+  f.restore('restored', 'same')
+  const result = f.call('A')
+  assert.equal(result.restored, true)
+  assert.equal(result.reused, true)
+  assert.equal(result.sessionId, 'restored')
+  assert.equal('model' in result || 'effort' in result, false)
+  assert.equal((await f.call('A', 'restored')).turnId, 'turn-1')
+  const g = fixture(t)
+  g.call('A')
+  g.restore('another', 'restored-worker')
+  assert.throws(() => g.call('A'), /competing/)
+  assert.throws(() => g.call('A', 'another'), /competing/)
+  assert.equal(g.sent.length, 0)
+})
+
+test('worker dispatch searches older pages for receipts and accepts new work on a long thread', async t => {
+  const f = fixture(t)
+  const worker = f.restore('restored', 'old-thread')
+  const turns = Array.from({ length: 41 }, (_, i) => ({ id: 'later-' + i, status: 'completed', items: [] }))
+  const text = workerPrompt(f.plans.A, 'A-worker')
+  f.history.set(worker, [...turns, { id: 'original', items: [{ type: 'userMessage', content: [{ text }] }] }])
+  assert.equal((await f.call('A', 'restored')).turnId, 'original')
+  assert.equal(f.sent.length, 0)
+  f.plans.A.revision++
+  f.plans.A.history.push({ revision: f.plans.A.revision })
+  assert.equal((await f.call('A', 'restored')).turnId, 'turn-1')
+  assert.equal(f.sent.length, 1)
+})
 
 test('u-dispatch: concurrent launch, edited assignment and lost acknowledgement', async t => {
   const f = fixture(t)

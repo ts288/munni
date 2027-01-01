@@ -247,10 +247,6 @@ export class AgentActivity {
     this.set(this.prompted ? 'waiting' : 'done')
   }
 
-  get settling() {
-    return !!this.candidate
-  }
-
   private checkCompletion() {
     if (!this.candidate) return
     const elapsed = Date.now() - this.candidate.since

@@ -174,7 +174,6 @@ export class Screens {
     if (input?.kind === 'composition') {
       if (!input.active && view.composing && view.composing !== display) return Promise.resolve()
       view.composing = input.active ? display : undefined
-      // Older servers have no automatic inbox wakes to suppress.
       return this.client.request('session.composition', { sessionId: id, active: input.active }).catch(error => {
         if (error.message !== 'Unknown terminal server method') throw error
       })

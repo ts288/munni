@@ -41,7 +41,7 @@ flowchart LR
     F -.-> G[Verify in Dev]
 ```
 
-Workers report back through the parent Task's inbox. Select any worker to compare its plan with the local Git history and recorded checks.
+Tree workers receive instructions and report results through the plan author's Codex App Server. Select any worker to compare its plan with the local Git history and recorded checks.
 If your project uses Docker Compose, you can also preview which services a Dev deployment will replace.
 
 ## Getting started

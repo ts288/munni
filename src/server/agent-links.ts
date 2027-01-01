@@ -106,6 +106,13 @@ export class AgentLinks {
     return [...this.bound.values()].find(item => item.sessionId === sessionId)
   }
 
+  workerLink(member: CodexSession) {
+    if (!member.threadId) return
+    const link = this.store.get('codex/' + member.threadId)
+    if (link?.mainConversationId && this.sessions.info(member.sessionId).taskId === link.taskId)
+      return { taskId: link.taskId, mainConversationId: link.mainConversationId }
+  }
+
   reference(sessionId: string, provider: AgentIdentity['provider'] | undefined) {
     const agent = this.current(sessionId)
     if (agent && agent.provider === provider) return createHash('sha256').update(conversationKey(agent)).digest('hex')
@@ -201,7 +208,8 @@ export class AgentLinks {
   // For CLI requests only. The transport must independently verify the
   // managed group marker. GUI attachment/input does not impersonate a CLI.
   checkControl(source: SessionSource, targetId: string,
-    matchesGroup: (threadId: string, marker?: string) => boolean) {
+    matchesGroup: (threadId: string, marker?: string) => boolean,
+    owns: (main: CodexSession, worker: CodexSession) => boolean, writing: boolean) {
     const { sessionId, paneId, agent, taskId } = source
     const from = this.sessions.info(sessionId)
     if (from.processStatus !== 'running' || from.paneId !== paneId || (from.taskId ?? null) !== taskId)
@@ -218,18 +226,13 @@ export class AgentLinks {
     if (!taskId || !target.taskId || target.processStatus !== 'running')
       throw new Error('Select a live terminal assigned to this plan.')
     if (this.tasks.get(taskId).parentTaskId === target.taskId)
-      throw new Error('Use munni inbox send to report to a parent Task.')
+      throw new Error('Use munni plan report to report to a parent Task.')
     if (this.tasks.get(target.taskId).parentTaskId !== taskId)
       throw new Error('An agent can only control its own assigned workers.')
     const other = this.codex?.session(targetId)
-    if (!member && !other && !this.sessions.managedCodex(targetId)) return
-    const recipient = this.caller(targetId)
-    if (!member || !other || !recipient || member.groupId !== other.groupId ||
-        member.generation !== other.generation || this.codex?.task(member) !== taskId ||
-        !this.owns(recipient, targetId) || !this.sessions.managedCodex(targetId) ||
-        this.store.get(conversationKey(recipient))?.taskId !== target.taskId)
-      throw new Error('The worker conversation or execution group changed.')
-    return { member, worker: other }
+    if (!writing && !member && !other && !this.sessions.managedCodex(targetId)) return
+    if (!member || !other || !owns(member, other)) throw new Error('The worker conversation or execution group changed.')
+    return other
   }
 
   checkTarget(agent: AgentIdentity, target: string | null) {
@@ -251,6 +254,10 @@ export class AgentLinks {
     }
     const { tabId } = this.layout.current(sessionId)
     this.store.set(agent, taskId, tabId)
+    // Detaching removed the saved group. Restore it only for the current
+    // launcher lease, including when the same main is attached again.
+    const member = taskId && agent.provider === 'codex' && this.codex?.session(sessionId)
+    if (member && this.owns(agent, sessionId)) this.store.rememberGroup(agent.conversationId, member.groupId)
     if (taskId) this.owners.set(sessionId, { id: conversationKey(agent), taskId })
     if (!this.current(sessionId)) this.bind(agent, sessionId)
     else this.changed()

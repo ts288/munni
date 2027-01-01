@@ -16,8 +16,8 @@ const { Screen } = require('../dist/runtime/runtime/screen')
 // This check requires an installed 0.180.0 CLI. Never use the developer's
 // account, config, runtime or provider. Only the two fixed commands below
 // can be returned by the loopback Responses fixture.
-test('u-remote: an empty thread accepts the TUI and broadcasts the same approval', {
-  skip: !process.argv.includes('--live'),
+test('u-remote: a shared App Server delivers approvals, worker instructions and results to the correct threads', {
+  skip: !process.argv.includes('--live') && process.env.npm_config_live !== 'true',
   timeout: 35000,
 }, async t => {
   const root = realpathSync(mkdtempSync('/tmp/mc-'))
@@ -63,7 +63,7 @@ test('u-remote: an empty thread accepts the TUI and broadcasts the same approval
     if (tool) shell = tool.output
     const main = tools?.some(item => item.name === 'exec_command')
     if (main) skills ??= JSON.stringify(input).split('You are running in a verified Munni terminal.').length - 1
-    const step = main && !input.some(item => item.call_id === 'call2') ? tool ? 2 : 1 : 3
+    const step = main && !JSON.stringify(input).includes('worker probe') && !input.some(item => item.call_id === 'call2') ? tool ? 2 : 1 : 3
     const response = { id: 'r' + ++calls, status: 'in_progress', output: [] }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     const send = data => res.write('data: ' + JSON.stringify(data) + '\n\n')
@@ -144,4 +144,44 @@ test('u-remote: an empty thread accepts the TUI and broadcasts the same approval
   assert.ok(shell?.includes('s/p/' + id), 'shell IDs match the subscribed thread')
   console.log('shell IDs verified and same approval visible on both clients')
   await runtime.respond(member, approval(), { decision: 'decline' })
+  await waitFor(() => events.some(e => e.method === 'turn/completed'), 'declined command completed')
+
+  // Exercise both directions against the real App Server and a loopback provider.
+  const { PlanRouting } = require('../dist/runtime/server/plan-review')
+  const { WorkerReports } = require('../dist/runtime/server/worker-reports')
+  const { InboxStore } = require('../dist/runtime/server/inbox-store')
+  runtime.bindTask(member, 'task')
+  const worker = runtime.join('w', member)
+  assert.equal(await worker.ready, remote)
+  const workerParams = codexThreadParams({ cwd, mode: 'start', sessionId: 'w', paneId: 'wp', roots: [],
+    model: 'gpt-5.4', effort: 'medium', approval: 'on-request', sandbox: 'workspace-write' }, 'tab', 'child')
+  const workerEvents = []
+  runtime.subscribe(worker, event => workerEvents.push(event))
+  await runtime.openThread(worker, 'thread/start', workerParams)
+  await injectContext(runtime, worker, skillCatalog())
+  assert.notEqual(worker.threadId, member.threadId)
+  const info = id => ({ id, taskId: id === 's' ? 'task' : 'child', paneId: id === 's' ? 'p' : 'wp', processStatus: 'running' })
+  const sessions = { info, list: () => [info('s'), info('w')], quickState: () => 'ready',
+    managedCodex: () => true, codexSuspended: () => false }
+  const agents = { caller: id => ({ provider: 'codex', conversationId: runtime.session(id).threadId }),
+    workerLink: () => ({ taskId: 'child', mainConversationId: id }) }
+  const plan = { id: 'plan', taskId: 'task', revision: 1 }
+  const routing = new PlanRouting({ show: () => plan }, {}, sessions, agents, runtime)
+  routing.bindWorker(worker, 'child', id)
+  const task = 'Munni 구현 위임 · worker probe'
+  const assigned = await routing.deliver(plan, 'child', worker, task, () => {})
+  await waitFor(() => workerEvents.some(e => e.method === 'turn/completed'), 'worker dispatch completed')
+  assert.equal((await routing.history(worker, text => text === task)).received, assigned)
+  const store = new InboxStore(join(root, 'inbox.json'))
+  const reports = new WorkerReports(store, sessions, routing)
+  t.after(() => reports.stop())
+  const receipt = reports.submit({ taskId: 'child', sessionId: 'w', paneId: 'wp',
+    agent: agents.caller('w'), key: 'verified', text: 'worker result verified' })
+  assert.equal(receipt.created, true)
+  await waitFor(() => !store.pendingTasks().size, 'worker report delivered')
+  const matches = text => text.startsWith('<munni worker-reports=') && text.includes('worker result verified')
+  await waitFor(() => events.filter(e => e.method === 'turn/completed').length >= 2, 'report turn completed')
+  assert.ok((await routing.history(member, matches)).received)
+  assert.equal((await routing.history(worker, matches)).received, undefined)
+  console.log('worker dispatch and return report verified in two threads on one App Server')
 })

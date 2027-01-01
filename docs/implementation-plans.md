@@ -50,16 +50,15 @@ The agent updates the read-only **Next** checklist with `phase-status` using the
 
 Tree groups work by prerequisite depth. For independent planned workers, set `phases[].dependsOn` to `[]`. For dependent workers, list prerequisite phase IDs. Already assigned workers use `workers[].dependsOn` with sibling Task IDs. Some older numbered work-order paragraphs can show a preview. Verify it against the original plan before confirming.
 
-After authorization, the main agent runs the following commands from the linked parent terminal. Confirmation with `--assign` binds missing workers in the reviewed revision and keeps integration scenarios on the parent. Legacy drafts can supply missing edges with `--dependencies '{"search":[],"analysis":[],"api":["search","analysis"]}'`. An actual content edit still requires another review.
+After authorization, the main agent runs the following commands from the original managed Codex terminal. Confirmation with `--assign` binds missing workers in the reviewed revision and keeps integration scenarios on the parent. Legacy drafts can supply missing edges with `--dependencies '{"search":[],"analysis":[],"api":["search","analysis"]}'`. An actual content edit still requires another review.
 
 ```sh
 munni plan confirm "$task" --revision "$revision" --assign --json
 munni plan launch "$task" "$worker" --revision "$confirmed_revision" --json
-munni session read "$session" --lines 40
 munni plan dispatch "$task" "$worker" --session "$session" --revision "$confirmed_revision" --json
 ```
 
-Use the returned revision and worker IDs, and the session ID from launch. Reuse an existing terminal for the same worker. Dispatch only when the agent is ready for input. The server checks dependencies on both launch and dispatch. Mark the prerequisite Tasks completed after verifying their results. Dispatch sends the current plan verbatim, excluding revision history. Documents larger than 128 KiB use version-checked pages. Generic terminal splits and conversation resumes keep their existing behavior.
+Use the returned revision and worker IDs, and the session ID from launch. Reuse an existing terminal for the same worker. A restored conversation can return `reused: true, restored: true` with no model or effort when the original launch settings are unavailable. The App Server verifies readiness before dispatch. The server checks dependencies on both launch and dispatch. Mark the prerequisite Tasks completed after verifying their results. Dispatch sends the current plan verbatim, excluding revision history. Documents larger than 128 KiB use version-checked pages. Generic terminal splits and conversation resumes keep their existing behavior.
 
 See [worker reports](cli.md#worker-reports) for returning results and [Git worktrees](git-worktrees.md) for grouped changes.
 

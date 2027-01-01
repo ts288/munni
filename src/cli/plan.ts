@@ -6,13 +6,15 @@ import { parseFlows } from '../shared/plan-flow'
 import type { TaskStatus } from '../shared/types'
 import { linkedTask } from '../shared/task-link'
 import { runGroupGit } from './plan-git'
-import { currentLink } from './caller'
+import { currentLink, currentPane, agentIdentity } from './caller'
+import { maxReportBytes } from '../shared/inbox'
 import { boolean, parse, parseRevision, readInput, request, string, UsageError } from './common'
 
 const planUsage = {
   'dev-link': 'dev-link <task-id> --revision <number> [--file <dev.json>] [--json]\n  Read or attach local Dev settings to a completed plan without groups. Does not deploy or change the reviewed plan.',
   git: 'git <task-id> <group-id> prepare|status|merge|integrate|publish|cleanup --revision <number> [--allow-push] [--json]',
   show: 'show <task-id> [--json] [--page <number> --revision <number>]',
+  report: 'report (TEXT | --stdin) --key KEY [--json]\n  Save a worker result for automatic delivery to the original main conversation.',
   dispatch: 'dispatch <task-id> <worker-id> --session <session-id> --revision <number> [--json]\n  Deliver the reviewed plan from its author. Managed workers require an idle, verified conversation. Check uncertain delivery before retrying.',
   launch: 'launch <task-id> <worker-id> --revision <number> [--json]\n  Open the assigned worker with the Tree model and effort, or return its existing managed tab.',
   tests: 'tests <task-id> [--json]',
@@ -37,11 +39,22 @@ export async function planCommand(command: string | undefined, args: string[]) {
     ...(command === 'confirm' ? { assign: boolean, dependencies: string } : {}),
     ...(command === 'git' ? { 'allow-push': boolean } : {}),
     ...(command === 'dev-link' ? { file: string, revision: string } : {}),
+    ...(command === 'report' ? { key: string, stdin: boolean } : {}),
     ...(command === 'dispatch' ? { session: string } : {}),
     ...(command === 'show' ? { page: string } : {}),
     ...(progress || ['git', 'show', 'confirm', 'launch', 'dispatch'].includes(command) ? { revision: string } : {}),
   })
   if (values.help) return console.log(help)
+  if (command === 'report') {
+    if (!values.key || typeof values.key !== 'string' || positionals.length !== (values.stdin ? 0 : 1))
+      throw new UsageError(help)
+    const { sessionId, paneId, taskId } = await currentPane()
+    if (!taskId) throw new UsageError('Report from an assigned worker terminal.')
+    const text = values.stdin ? await readInput(process.stdin, maxReportBytes) : positionals[0]
+    const receipt = await request('plan.report', { sessionId, paneId, taskId, agent: agentIdentity(),
+      groupId: process.env.MUNNI_CODEX_GROUP, text, key: values.key })
+    return console.log(JSON.stringify(receipt, null, values.json ? undefined : 2))
+  }
   if (positionals.length !== (command === 'git' ? 3 : progress || command === 'launch' || command === 'dispatch' ? 2 : 1)) throw new UsageError(help)
   const [taskId, itemId] = positionals
   const print = (value: unknown) => console.log(JSON.stringify(value, null, values.json ? undefined : 2))

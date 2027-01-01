@@ -30,15 +30,12 @@ export async function request<M extends keyof Methods>(method: M, params: Method
             // Keep older servers' recovery operations available so
             // users can inspect and save existing work before a server upgrade.
             const legacy = response.ok
-              ? response.result === undefined || [1, 2].includes((response.result as ServerInfo)?.protocolVersion)
+              ? response.result === undefined || [1, 2, 3].includes((response.result as ServerInfo)?.protocolVersion)
               : response.error === 'Unknown terminal server method'
             if (!legacy || !['session.list', 'session.read', 'session.write'].includes(method)) return reject(error)
             console.error('munni: ' + (error as Error).message)
           }
-          // Only a subscribed inbox wait may exceed the normal RPC timeout.
-          const command = { id: 1, method, params } as Request
-          if (command.method === 'inbox.wait') socket.setTimeout(command.params.timeout * 1000 + 5000)
-          sendMessage(socket, command)
+          sendMessage(socket, { id: 1, method, params } as Request)
           return
         }
         if (response.id !== 1) return
