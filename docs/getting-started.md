@@ -30,8 +30,7 @@ The following example saves a local Task and draft plan. It leaves project files
 
 ```sh
 task=$(munni task create --current --project "$PWD" --title "Search saved notes")
-munni plan update "$task" --stdin --reason "First draft" <<'PLAN'
-{
+munni plan update "$task" --reason "First draft" --plan-json '{
   "goal": "Search saved notes",
   "approach": "Build the API and search panel in parallel.",
   "phases": [
@@ -40,8 +39,7 @@ munni plan update "$task" --stdin --reason "First draft" <<'PLAN'
   ],
   "prs": [],
   "tests": []
-}
-PLAN
+}'
 ```
 
 Open **Tree** and select **Search API**. You should see the two tasks on the same level and the selected summary in **Plan**. The Dev node explains how to configure a Compose project. You can leave it unconfigured.

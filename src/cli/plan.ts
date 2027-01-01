@@ -8,7 +8,7 @@ import { linkedTask } from '../shared/task-link'
 import { runGroupGit } from './plan-git'
 import { currentLink, currentPane, agentIdentity } from './caller'
 import { maxReportBytes } from '../shared/inbox'
-import { boolean, parse, parseRevision, readInput, request, string, UsageError } from './common'
+import { boolean, parse, parseRevision, readInput, readJsonObject, request, string, UsageError } from './common'
 
 const planUsage = {
   'dev-link': 'dev-link <task-id> --revision <number> [--file <dev.json>] [--json]\n  Read or attach local Dev settings to a completed plan without groups. Does not deploy or change the reviewed plan.',
@@ -18,7 +18,7 @@ const planUsage = {
   dispatch: 'dispatch <task-id> <worker-id> --session <session-id> --revision <number> [--json]\n  Deliver the reviewed plan from its author. Managed workers require an idle, verified conversation. Check uncertain delivery before retrying.',
   launch: 'launch <task-id> <worker-id> --revision <number> [--json]\n  Open the assigned worker with the Tree model and effort, or return its existing managed tab.',
   tests: 'tests <task-id> [--json]',
-  update: 'update <task-id> (--file <path> | --stdin) [--current] [--reason <text>] [--json]\n  Submit goal, approach, ordered phases, prs and tests. Use groups for review units and dev for the local Compose project. Include the latest revision when editing. Use --file - for stdin.\n  In the implementation string use ## sections, ### changes and #### Implementation Details for collapsible technical paragraphs.\n  For diagrams, pair @flow titles in pipeline.asIs and pipeline.toBe. Use one path per line (A -> B or A -> B | condition).',
+  update: 'update <task-id> (--plan-json JSON | --file <path> | --stdin) [--current] [--reason <text>] [--json]\n  Submit goal, approach, ordered phases, prs and tests. Use groups for review units and dev for the local Compose project. Include the latest revision when editing. Use --file - for stdin.\n  In the implementation string use ## sections, ### changes and #### Implementation Details for collapsible technical paragraphs.\n  For diagrams, pair @flow titles in pipeline.asIs and pipeline.toBe. Use one path per line (A -> B or A -> B | condition).',
   confirm: 'confirm <task-id> --revision <number> [--assign [--dependencies <JSON phase ID map>]] [--json]',
   'phase-status': 'phase-status <task-id> <phase-id> --status pending|in_progress|completed|blocked --revision <number> [--json]',
   'commit-status': 'commit-status <task-id> <commit-id> --status pending|in_progress|completed|blocked --revision <number> [--json]',
@@ -34,7 +34,7 @@ export async function planCommand(command: string | undefined, args: string[]) {
   const progress = command === 'commit-status' || command === 'phase-status'
   const { values, positionals } = parse(args, {
     help: boolean, json: boolean,
-    ...(command === 'update' ? { file: string, stdin: boolean, reason: string, current: boolean } : {}),
+    ...(command === 'update' ? { 'plan-json': string, file: string, stdin: boolean, reason: string, current: boolean } : {}),
     ...(progress ? { status: string } : {}),
     ...(command === 'confirm' ? { assign: boolean, dependencies: string } : {}),
     ...(command === 'git' ? { 'allow-push': boolean } : {}),
@@ -95,15 +95,9 @@ export async function planCommand(command: string | undefined, args: string[]) {
 
   let result
   if (command === 'update') {
-    if (Boolean(values.stdin) === (values.file !== undefined)) throw new UsageError(help)
-    const file = values.file as string | undefined
-    const source = file === undefined || file === '-' ? process.stdin : createReadStream(file)
-    const raw = await readInput(source, planByteLimit)
-    let plan: unknown
-    try { plan = JSON.parse(raw) }
-    catch (error) { throw new UsageError(`Invalid plan JSON: ${(error as Error).message}`) }
+    const plan = await readJsonObject(values, 'plan-json', help, planByteLimit)
     // Check new diagrams even when connected to a compatible older server.
-    if (plan && typeof plan === 'object' && 'phases' in plan && Array.isArray(plan.phases)) {
+    if ('phases' in plan && Array.isArray(plan.phases)) {
       for (const phase of plan.phases) {
         const pair = phase?.pipeline
         if (typeof pair?.asIs !== 'string' || typeof pair.toBe !== 'string') continue

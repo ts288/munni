@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs'
+import { createReadStream, existsSync, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { connectSocket, runtimePaths } from '../runtime/paths'
@@ -64,6 +64,31 @@ export async function readInput(stream: NodeJS.ReadableStream = process.stdin, l
     chunks.push(bytes)
   }
   return Buffer.concat(chunks).toString('utf8')
+}
+
+// An inline document needs neither a shell redirection nor a temporary file.
+// Validate the source before opening a file, waiting for stdin or contacting Munni.
+export async function readJsonObject(
+  values: Record<string, string | boolean | undefined>,
+  option: 'edit-json' | 'plan-json',
+  usage: string,
+  limit = maxInput,
+) {
+  const inline = values[option]
+  const file = values.file
+  if ([inline, file, values.stdin].filter(value => value !== undefined).length !== 1)
+    throw new UsageError(usage)
+  const raw = typeof inline === 'string' ? inline :
+    await readInput(typeof file === 'string' && file !== '-' ? createReadStream(file) : process.stdin, limit)
+  if (Buffer.byteLength(raw) > limit) throw new UsageError(`Input exceeds ${limit / 1024} KiB`)
+  let data: unknown
+  try { data = JSON.parse(raw) }
+  catch {
+    // JSON.parse errors can include the user's text.
+    throw new UsageError(option === 'edit-json' ? 'Invalid discussion edit JSON' : 'Invalid plan JSON')
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new UsageError('Expected one JSON object')
+  return data
 }
 
 export const boolean = { type: 'boolean' } as const

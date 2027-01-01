@@ -26,9 +26,7 @@ Select a linked terminal to view its Plan and Tests in the right sidebar. The [M
 
 ```sh
 munni plan show "$task" --json
-munni plan update "$task" --stdin --reason "First draft" <<'PLAN'
-{"goal":"Support refresh","approach":"Rotate tokens atomically","phases":[{"id":"rotate","title":"Implement rotation"},{"id":"verify","title":"Verify reuse"}],"prs":[],"tests":[]}
-PLAN
+munni plan update "$task" --reason "First draft" --plan-json '{"goal":"Support refresh","approach":"Rotate tokens atomically","phases":[{"id":"rotate","title":"Implement rotation"},{"id":"verify","title":"Verify reuse"}],"prs":[],"tests":[]}'
 munni plan show "$task" --json
 munni plan tests "$task" --json
 ```

@@ -102,7 +102,7 @@ Run this command from the assigned Tree worker. Munni identifies the original ma
 munni plan report "Unit tests passed. See context event 42." --key rev3-unit-1 --json
 ```
 
-Use `--stdin` for multiline text. Each report can contain up to 8 KiB. Use a new key for each result and reuse the same key when retrying it. The receipt contains the saved ID and `created`. The same key and content return the existing ID. The receipt confirms storage only.
+For multiline text pass one quoted argument or use `--stdin` with an existing input stream. Each report can contain up to 8 KiB. Use a new key for each result and reuse the same key when retrying it. The receipt contains the saved ID and `created`. The same key and content return the existing ID. The receipt confirms storage only.
 
 Munni saves reports in `work/inbox.json` in its data directory. The Codex App Server carries both the assigned work and the return message. Once the main agent is idle and its input is clear, Munni sends the reports in a new turn. When no independent work remains, the main agent should end its turn. If the main conversation closes, pending reports stay with that conversation until it resumes. Older reports without a verified destination remain in the file as history.
 

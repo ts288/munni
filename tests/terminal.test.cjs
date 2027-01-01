@@ -4718,6 +4718,60 @@ test('reviewed close never reports a removed PTY with unconfirmed exit as closed
   assert.deepEqual(result.retained, [pane.sessionId])
 })
 
+test('standalone CLI edits the linked plan with filesystem writes denied to the client', async t => {
+  const { dir, shells, service, restart } = fixture(t)
+  const { id } = await request('task.create', { title: 'Read-only CLI', projectId: dir })
+  const pane = await request('tab.create', { cwd: dir, taskId: id })
+  shells[0].process = 'codex'
+  await request('agent.bind', { ...pane, provider: 'codex', conversationId: 'author', source: 'startup' })
+
+  // The CLI runs in a separate process. Only the server fixture can persist data.
+  const runtimeDir = mkdtempSync('/tmp/munni-json-')
+  const socket = require('node:net').createServer(peer => service.server.emit('connection', peer))
+  t.after(() => {
+    socket.close()
+    rmSync(runtimeDir, { recursive: true, force: true })
+  })
+  socket.listen(join(runtimeDir, 'terminal.sock'))
+  await require('node:events').once(socket, 'listening')
+  const exec = require('node:util').promisify(require('node:child_process').execFile)
+  const env = { ...process.env, MUNNI_RUNTIME_DIR: runtimeDir, MUNNI_SESSION_ID: pane.sessionId,
+    MUNNI_PANE_ID: pane.paneId, CODEX_THREAD_ID: 'author' }
+  const cli = async (args, stdin) => {
+    const proc = exec(process.execPath, ['--permission', '--allow-fs-read=*', join(__dirname, '../bin/munni'), ...args, '--json'],
+      { cwd: dir, env, timeout: 5000 })
+    // Leave stdin open for direct arguments. Any attempt to read it would hang.
+    if (stdin !== undefined) proc.child.stdin.end(stdin)
+    return JSON.parse((await proc).stdout)
+  }
+  const update = ['plan', 'update', id, '--current']
+  const input = { goal: '선택 유지', approach: '선택한 주문 필터링', phases: [], tests: [], prs: [] }
+  const plan = await cli([...update, '--plan-json', JSON.stringify(input)])
+  assert.equal(plan.goal, input.goal)
+  const edited = await cli([...update, '--file', '-'], JSON.stringify({ ...plan, approach: '필터 검증' }))
+  assert.equal(edited.approach, '필터 검증')
+  const final = await cli([...update, '--stdin'], JSON.stringify({ ...edited, approach: '검증 후 저장' }))
+  assert.equal(final.approach, '검증 후 저장')
+  restart()
+  assert.deepEqual(await request('plan.show', { taskId: id }), final)
+})
+
+test('JSON commands reject missing, conflicting, malformed or oversized input before contacting Munni', async t => {
+  fixture(t)
+  const update = (...args) => planCommand('update', ['task', ...args])
+  for (const [run, flag] of [[update, '--plan-json']]) {
+    await assert.rejects(run(), /--stdin/)
+    await assert.rejects(run(flag, '{}', '--stdin'), /--stdin/)
+    await assert.rejects(run(flag, ''), /Invalid .* JSON/)
+    await assert.rejects(run(flag, '{broken'), /Invalid .* JSON/)
+    for (const data of ['null', '[]', 'false']) await assert.rejects(run(flag, data), /Expected one JSON object/)
+  }
+  await assert.rejects(update('--file', 'missing', '--plan-json', '{}'), /--plan-json/)
+  await assert.rejects(update('--file', '-', '--stdin'), /--stdin/)
+  await assert.rejects(update('--plan-json', '한'.repeat(1100000)), /exceeds 3072 KiB/)
+  assert.equal(runtime.connectSocket.mock.callCount(), 0)
+})
+
 test('u-boundary: worker reports enter only the owner conversation through the same App Server', { timeout: 15000 }, async t => {
   const { a, b, handlers, desktop, shells, last, dir, texts, events } = await boundary(t)
   const { sessionId } = a.main

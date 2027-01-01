@@ -22,12 +22,16 @@ export function runtimePaths() {
   const directory = resolve(process.env.MUNNI_RUNTIME_DIR || `/tmp/munni-${uid}`)
   const socket = join(directory, 'terminal.sock')
   if (Buffer.byteLength(socket) >= 104) throw new Error('Terminal socket path is too long')
-  try {
-    mkdirSync(directory, { mode: 0o700 })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  // Clients of a running server can be read-only, even for mkdir on an existing path.
+  let info = lstatSync(directory, { throwIfNoEntry: false })
+  if (!info) {
+    try {
+      mkdirSync(directory, { mode: 0o700 })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+    info = lstatSync(directory)
   }
-  const info = lstatSync(directory)
   if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077) !== 0) {
     throw new Error('Terminal runtime directory must be owned by the current user with mode 0700')
   }
